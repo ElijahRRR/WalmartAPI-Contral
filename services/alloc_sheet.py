@@ -165,7 +165,7 @@ def read_fixed_plan(path):
     return out
 
 
-def _read_csv_rows(path, need: set[str], what: str):
+def _read_csv_rows(path, need: set[str], what: str, allow_empty: bool = False):
     """输入:CSV 路径 + 必需表头 + 用途名 → 输出:(DictReader 行迭代结果列表[(行号, {表头: 值})])。
 
     与 `read_fixed_plan` 同一套宽容口径:表头去空格、Excel 留下的全空行跳过、
@@ -189,7 +189,7 @@ def _read_csv_rows(path, need: set[str], what: str):
                 out.append((rd.line_num, row))
     except UnicodeDecodeError as e:
         raise ValueError(f"{what}不是 UTF-8:Excel 请「另存为 → CSV UTF-8(逗号分隔)」") from e
-    if not out:
+    if not out and not allow_empty:
         raise ValueError(f"{what}为空")
     return out
 
@@ -232,3 +232,29 @@ def read_store_quota(path) -> dict[str, int]:
             raise ValueError(f"配额清单第 {line} 行重复店铺:{store}")
         out[store] = n
     return out
+
+
+#: 待上架清单「状态」列认的两个值(空 = 待上架)
+HELD_STATES = ("待上架", "在途")
+
+
+def read_held_pairs(path) -> dict[str, list[tuple[str, str]]]:
+    """输入:店铺/ASIN(/状态)CSV → 输出:{ASIN: [(店铺, 状态), …]}(同 ASIN 多店全留,有序)。
+
+    给 `alloc_plan -p held_csv=` 用:清单里的「店 + ASIN」已经在上架表里待上架、
+    或上架在途(口径由调用方按自己的缺口公式算好 —— 配额里扣掉的就是这一份)。
+    只有表头的空清单合法(此刻没有待上架的);店铺空、ASIN 非标准、状态不认识
+    → 整份拒绝并报行号。同一对重复出现合并,不算错(待上架与在途会重叠)。
+    """
+    from services import sku_asin
+    out: dict[str, dict[str, str]] = {}
+    for line, row in _read_csv_rows(path, {"店铺", "ASIN"}, "待上架清单", allow_empty=True):
+        store, asin = row["店铺"], row["ASIN"].upper()
+        state = row.get("状态") or HELD_STATES[0]
+        if not store or not sku_asin.is_standard_asin(asin):
+            raise ValueError(f"待上架清单第 {line} 行店铺或 ASIN 无效:{store}/{asin}")
+        if state not in HELD_STATES:
+            raise ValueError(f"待上架清单第 {line} 行状态无效:{state!r}"
+                             f"(只认 {' / '.join(HELD_STATES)},空 = 待上架)")
+        out.setdefault(asin, {}).setdefault(store, state)
+    return {a: sorted(m.items()) for a, m in out.items()}

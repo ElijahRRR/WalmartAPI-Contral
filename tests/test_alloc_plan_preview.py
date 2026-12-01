@@ -25,7 +25,8 @@ def _wire(monkeypatch, tmp_path, pool, seen):
         return {"pool": [(c["asin"],) for c in rows], "sales": {}, "refund": {},
                 "risk": {}, "risk_err": None}
     monkeypatch.setattr(wf.product_pool, "load", _load)
-    monkeypatch.setattr(wf.product_pool, "score_all", lambda data: (seen["scored"], {}))
+    monkeypatch.setattr(wf.product_pool, "score_all",
+                        lambda data, gated_by_asin=None: (seen["scored"], {}))
     monkeypatch.setattr(wf.store_perf, "load", lambda conn, win: {
         s: dict(rec_days=90, active_days=90, avg_online=100, orders=90,
                 gross=9000.0, refund=0.0, hist_rows=0, net=9000.0) for s in ("A", "B")})
@@ -134,3 +135,119 @@ def test_read_csv_helpers_validate(tmp_path):
         alloc_sheet.read_store_quota(p)
     p.write_text("店铺 , 配额\nA,12\n,\n", encoding="utf-8")
     assert alloc_sheet.read_store_quota(p) == {"A": 12}
+
+
+# ── 限定池逐款表(2026-12-01:几万款的清单要能逐款核对卡在哪)──────────────
+
+def _pool_table(tmp_path):
+    import csv
+    with open(tmp_path / "alloc_限定池逐款.csv", encoding="utf-8-sig", newline="") as fh:
+        return {r["ASIN"]: r for r in csv.DictReader(fh)}
+
+
+def test_pool_csv_writes_one_row_per_asin_with_reason_category(monkeypatch, tmp_path):
+    """清单里每个 ASIN 恰好一行;归属店的四种卡法必须分得开(处置完全不同)。"""
+    pool = [_c("B0AAAA0005", "helda", 95.0, cat="Fashion"),   # 品牌归 A,A 不收 Fashion
+            _c("B0AAAA0001", "free1", 90.0),                  # 自由流 → A
+            _c("B0AAAA0008", "helda", 85.0),                  # 品牌归 A,A 的配额已被填满
+            _c("B0AAAA0002", "free2", 80.0),                  # 自由流,能收它的店配额满
+            _c("B0AAAA0003", "heldb", 70.0),                  # 品牌归 B:在范围、本轮配额 0
+            _c("B0AAAA0004", "heldz", 70.0),                  # 品牌归 Z:不在分配范围
+            _c("B0AAAA0006", "helda", 60.0),                  # 品牌归 A,ASIN 却被 B 占位
+            _c("B0AAAA0009", "fz", 50.0, cat="Fashion"),      # 自由流 → C
+            _c("B0AAAA0007", "onl", 50.0)]                    # 已在架
+    seen = {}
+    _wire(monkeypatch, tmp_path, pool, seen)
+    monkeypatch.setattr(wf.store_targets, "load_targets", lambda: {
+        "A": {"categories": ["Home"], "channel": "FBA", "max_online": 5000,
+              "gmv": 400.0, "orders": 5.0},
+        "B": {"categories": ["Home"], "channel": "FBA", "max_online": 5000,
+              "gmv": 400.0, "orders": 5.0},
+        "C": {"categories": ["Fashion"], "channel": "FBA", "max_online": 5000,
+              "gmv": 400.0, "orders": 5.0},
+        "Z": {"categories": ["Home"], "channel": "FBA", "max_online": 0,
+              "gmv": 400.0, "orders": 5.0}})
+    monkeypatch.setattr(wf.stores_svc, "enabled_names", lambda: {"A", "B", "C", "Z"})
+    monkeypatch.setattr(wf.store_perf, "load", lambda conn, win: {
+        s: dict(rec_days=90, active_days=90, avg_online=100, orders=90,
+                gross=9000.0, refund=0.0, hist_rows=0, net=9000.0)
+        for s in ("A", "B", "C")})
+    monkeypatch.setattr(wf.claims, "load_active", lambda conn, kind: (
+        {"helda": "A", "heldb": "B", "heldz": "Z"} if kind == wf.claims.BRAND
+        else {"B0AAAA0006": "B"}))
+    monkeypatch.setattr(wf, "_listed_where",
+                        lambda conn, registered: {"B0AAAA0007": ["A"]})
+    p = _csv(tmp_path, "pool.csv", "ASIN\n" + "\n".join(
+        [c["asin"] for c in pool] + ["B0MISS0001"]) + "\n")
+    q = _csv(tmp_path, "quota.csv", "店铺,配额\nA,1\nB,0\nC,5\n")
+    out = wf.run({"pool_csv": p, "quota_csv": q, "execute": False})
+
+    t = _pool_table(tmp_path)
+    assert len(t) == 10 and "限定池逐款结局 10 款" in out      # 每个 ASIN 一行,不抽样
+    assert "对不上" not in out
+    assert (t["B0AAAA0001"]["结局"], t["B0AAAA0001"]["去向店"]) == ("已分配", "A")
+    assert (t["B0AAAA0009"]["结局"], t["B0AAAA0009"]["去向店"]) == ("已分配", "C")
+    cat = {a: r["原因类别"] for a, r in t.items()}
+    assert cat["B0AAAA0005"] == wf.CAT_CATEGORY and "占用店 A" in t["B0AAAA0005"]["原因"]
+    assert cat["B0AAAA0008"] == wf.CAT_OWNER_FULL and "占用店 A" in t["B0AAAA0008"]["原因"]
+    assert cat["B0AAAA0002"] == wf.CAT_QUOTA
+    assert cat["B0AAAA0003"] == wf.CAT_OWNER_NO_GAP and "配额为 0" in t["B0AAAA0003"]["原因"]
+    assert cat["B0AAAA0004"] == wf.CAT_OWNER_OUT
+    assert cat["B0AAAA0006"] == wf.CAT_CLAIM_CLASH and "已被 B 占位" in t["B0AAAA0006"]["原因"]
+    assert cat["B0AAAA0007"] == wf.CAT_LISTED and t["B0AAAA0007"]["去向店"] == "A"
+    assert cat["B0MISS0001"] == wf.CAT_ABSENT
+    # 入场时的占用原样带出,核对"为什么只能去那家店"
+    assert t["B0AAAA0003"]["品牌归属店"] == "B" and t["B0AAAA0006"]["产品占用店"] == "B"
+    assert all(r["原因"] for r in t.values() if r["结局"] != "已分配")
+
+
+def test_held_csv_removes_pending_pairs_before_deal_and_refills(monkeypatch, tmp_path):
+    """已待上架 / 在途的款在发牌**前**剔:它不占配额,配额由同一池里后面的款补上。"""
+    pool = [_c("B0AAAA0001", "pend", 95.0),      # 已在 A 的上架表里待上架,又被 A 占位
+            _c("B0AAAA0002", "next", 60.0),      # 同池里排在后面的款
+            _c("B0AAAA0003", "tran", 50.0)]      # 在 B 上架在途
+    seen = {}
+    _wire(monkeypatch, tmp_path, pool, seen)
+    monkeypatch.setattr(wf.claims, "load_active", lambda conn, kind: (
+        {"pend": "A"} if kind == wf.claims.BRAND else {"B0AAAA0001": "A"}))
+    p = _csv(tmp_path, "pool.csv", "ASIN\n" + "\n".join(c["asin"] for c in pool) + "\n")
+    q = _csv(tmp_path, "quota.csv", "店铺,配额\nA,1\n")
+    h = _csv(tmp_path, "held.csv", "店铺,ASIN,状态\nA,B0AAAA0001,待上架\n"
+             "B,B0AAAA0003,在途\nB,B0OTHER001,\n")        # 不在池里的行不碍事
+
+    out = wf.run({"pool_csv": p, "quota_csv": q, "execute": False})   # 对照:不给 held
+    t = _pool_table(tmp_path)
+    assert t["B0AAAA0001"]["结局"] == "已分配" and t["B0AAAA0002"]["结局"] != "已分配"
+
+    out = wf.run({"pool_csv": p, "quota_csv": q, "held_csv": h, "execute": False})
+    t = _pool_table(tmp_path)
+    assert "去掉已待上架 / 在途 ASIN" in out and "对不上" not in out
+    assert t["B0AAAA0001"]["原因类别"] == wf.CAT_HELD and "A 待上架" in t["B0AAAA0001"]["原因"]
+    assert t["B0AAAA0003"]["原因类别"] == wf.CAT_HELD and "B 在途" in t["B0AAAA0003"]["原因"]
+    assert (t["B0AAAA0002"]["结局"], t["B0AAAA0002"]["去向店"]) == ("已分配", "A")
+
+
+def test_held_csv_needs_pool_and_validates(monkeypatch, tmp_path):
+    seen = {}
+    _wire(monkeypatch, tmp_path, [], seen)
+    h = _csv(tmp_path, "held.csv", "店铺,ASIN\n")
+    assert alloc_sheet.read_held_pairs(h) == {}                 # 只有表头 = 此刻没有待上架的
+    with pytest.raises(ValueError, match="pool_csv"):
+        wf.run({"held_csv": h, "execute": False})
+    h = _csv(tmp_path, "held.csv", "店铺,ASIN,状态\nA,B0AAAA0001,已上架\n")
+    with pytest.raises(ValueError, match="状态无效"):
+        alloc_sheet.read_held_pairs(h)
+    h = _csv(tmp_path, "held.csv", "店铺,ASIN\nA,B0AAAA0001\nB,B0AAAA0001\nA,B0AAAA0001\n")
+    assert alloc_sheet.read_held_pairs(h) == {"B0AAAA0001": [("A", "待上架"), ("B", "待上架")]}
+
+
+def test_pool_only_keeps_room_and_quota_apart(monkeypatch, tmp_path):
+    """没给 quota_csv 时容量是真容量:「容量已满」不许被改记成「配额已满」。"""
+    outcome: dict = {}
+    g = {"key": "x", "brand": "x", "size": 1, "items": [_c("B0AAAA0001", "x", 9.0)]}
+    res = {"assign": [], "dir_out": [], "queued": [],
+           "unplaced": [{"group": g, "reason": wf.ae.NO_ROOM}]}
+    wf._post_deal(outcome, [], res, {}, {})
+    assert outcome["B0AAAA0001"]["cat"] == wf.CAT_ROOM
+    wf._post_deal(outcome, [], res, {}, {}, room_is_quota=True)
+    assert outcome["B0AAAA0001"]["cat"] == wf.CAT_QUOTA

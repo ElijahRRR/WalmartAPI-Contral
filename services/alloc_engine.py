@@ -490,8 +490,11 @@ def _prep_directed(orig: dict, here: dict, dir_out: list, all_stores: dict):
         return None, 0, None
     grp, trimmed, blocker = _fit_to_store(orig, st)
     if grp is None:
+        # ⚠ 整组剪光时**剪掉件数报 0**:这一组已经原样进了 `dir_out`,再把它的
+        #   件数算进 `dir_trim` 就是同一批货记两笔 —— 「取货去向」对账会多出
+        #   一组的件数,并印出"对不上取货…有一笔货在实现里丢了"的假警报
         dir_out.append((orig, f"占用店{blocker}不符"))
-        return None, trimmed, blocker
+        return None, 0, blocker
     if not _gate(grp, orig["store"], st):
         # 逐件筛过之后还过不了 = 组级的渠道闸(渠道整组同进退,剪不动)
         dir_out.append((grp, "占用店渠道不符"))

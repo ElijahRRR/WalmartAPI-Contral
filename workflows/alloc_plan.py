@@ -14,6 +14,8 @@
                               # 限定候选池(表头 ASIN)+ 覆盖每店配额(表头 店铺,配额):**只出预览**
   python cli.py alloc_plan -p pool_csv=pool.csv -p quota_csv=quota.csv -p held_csv=held.csv --dry-run
                               # 再剔掉已待上架 / 在途的「店 + ASIN」(表头 店铺,ASIN[,状态])
+  python cli.py alloc_plan -p pool_csv=pool.csv -p quota_csv=quota.csv -p keep_csv=prev.csv --dry-run
+                              # 上一版分配(表头 店铺,ASIN)仍成立的原样沿用,只补各店剩下的差额
 
 把候选池打分、组队、切批、发牌,产出**分配方案表**。真跑只多做一件事:
 把方案里的品牌与 ASIN 落成占用(`catalog.claims`)。上架表另说 —— 分配是
@@ -38,9 +40,9 @@
 
 **只写占用,不碰沃尔玛。** 上架由 list_new 按自己的节奏执行。
 
-## 限定池预览(`-p pool_csv=` / `-p quota_csv=` / `-p held_csv=`,2026-11-19 标准选品流程)
+## 限定池预览(`-p pool_csv=` / `-p quota_csv=` / `-p held_csv=` / `-p keep_csv=`,2026-11-19 标准选品流程)
 
-同一个引擎、同一套闸、同一份方案表,只换三样输入,**只许 dry-run**(真落占用
+同一个引擎、同一套闸、同一份方案表,只换四样输入,**只许 dry-run**(真落占用
 走 `-p from_csv=` 定向清单,那条路逐行过硬闸、整批成败):
 
 · `pool_csv`  —— 候选池只取清单里的 ASIN(池口在 SQL 里筛,与点名分配同一个
@@ -59,10 +61,23 @@
   就剔掉:不剔的话它会回占用店再占一个配额,等于同一件货占两个位;剔掉后配额
   由同一池里排在后面的款补上。清单里不在池里的行不碍事,只有表头的空清单合法。
 
+· `keep_csv`  —— (2026-12-05,须与 `pool_csv` 连用)**上一版预览的分配**(表头
+  `店铺,ASIN`,一个 ASIN 一行)。发牌之前先逐件核对:去向店还在范围且有余量、
+  品牌没有归别的店、产品没被别的店占位、类目 / 货期 / 渠道仍过那家店的闸 ——
+  都成立就**原样留下**(流别「沿用上版」),各店只拿「配额 − 沿用件数」去发牌。
+  不成立的回牌堆照常参与发牌,逐款表「沿用情况」列写明失效原因。
+  存在的理由:限定池预览每次都把整个池重发一遍,池子一长大,同一件货这一版在
+  A 店、下一版去了 B 店;W49 实跑里只剩一家店差 85 款,之后五版新增一万多个
+  候选,缺口却在 80~121 之间来回(那家店一版之间移出 1,051 款、移入 1,042 款)。
+  沿用之后,上一版分到的货只会因为**今天的事实变了**才离开原店,新候选只用来
+  补差额。判据唯一出处 `alloc_engine.keep_previous`(与发牌同一个 `_blocker`)。
+  ⚠ 给了它,方案表只含**这次新分的**;完整的本版分配看逐款表。
+
 **逐款表 `alloc_限定池逐款.csv`**(2026-12-01):给了 `pool_csv` 就多出这一张,清单里
 **每个 ASIN 恰好一行**,不抽样、不截断(方案表只有分到的,未入选表的排队只写
 头部)。列:结局 / 去向店 / 流别 / 原因类别 / 原因 / 品牌 / 品牌键 / 品牌归属店 /
-产品占用店 / 类目 / 渠道 / 配送天数 / 落地价 / 产品分。「原因类别」是固定词表
+产品占用店 / 类目 / 渠道 / 配送天数 / 落地价 / 产品分 / 上版去向店 / 沿用情况
+(后两列只有给了 `keep_csv` 才有值)。「原因类别」是固定词表
 (`CAT_*` 常量),按它筛就是每一类卡住的完整名单:
 
   不在候选池 · 硬闸 · 低于淘汰线 · 已在架 · 已待上架或在途 · 没有店的条件容得下
@@ -77,7 +92,7 @@
   写明是哪家店。给了 `quota_csv` 时容量就是配额,「容量已满」并入「配额已满」。
   归因与点名分配共用 `_pre_deal` / `_post_deal`(同一个 ASIN 不会有两个说法)。
 
-三者里后两个可单独省略。存在的理由:标准选品的缺口公式(有效目标 = min(单店最大在线数,
+四者里后三个可单独省略(`held_csv` / `keep_csv` 须与 `pool_csv` 连用)。存在的理由:标准选品的缺口公式(有效目标 = min(单店最大在线数,
 商品上限),扣有效待上架)与本工作流的配额口径不同,预览必须用前者;在仓外
 重组引擎就是第二套分配实现(conventions §六 双轨禁止)。
 
@@ -113,6 +128,8 @@ SOURCE_SHEET = "alloc_plan_sheet"
 #: 产品分配表「流别」列只写这三个值(所有者定稿 2026-09-17),细节全在
 #: 「未分配原因」列 —— 表上筛「流别 ≠ 未分配」就是要动手上架的那批。
 FLOW_FREE, FLOW_DIRECTED, FLOW_NONE = "自由流", "定向流", "未分配"
+#: 限定池预览 `-p keep_csv=` 才会出现的第四个流别:上一版分配今天仍然成立,原样留下
+FLOW_KEPT = "沿用上版"
 
 #: 限定池逐款表「原因类别」列的取值(2026-12-01,所有者:「拿着具体名单核对
 #: 几万款到底卡在哪里」)。**类别是给人筛选 / 透视用的枚举**,细节在「原因」列;
@@ -135,23 +152,28 @@ _UNPLACED_CAT = {ae.NO_CATEGORY: CAT_CATEGORY, ae.NO_LEAD: CAT_LEAD,
                  ae.NO_CHANNEL: CAT_CHANNEL, ae.NO_BRAND: CAT_OWNER_BLOCKED,
                  ae.NO_ROOM: CAT_ROOM, ae.NO_QUOTA: CAT_QUOTA,
                  ae.NO_STORE: CAT_NO_STORE}
+#: keep_csv 才有的定向流淘汰原因:占用店有配额,被**沿用的上一版分配**填满了。
+#: 引擎只看得见"余量 0"并报成容量已满 / 不接货(处置是"下架腾位"),`run` 在
+#: 报告前把这些行改记成这一条 —— 这家店有缺口、只是满了,什么都不用改
+DIR_OUT_KEPT_FULL = "占用店配额已被沿用款填满"
 #: 定向流淘汰原因(`alloc_engine._prep_directed` 的字面量)→ 类别
 _DIR_OUT_CAT = {"占用店容量已满": CAT_OWNER_NO_GAP, "占用店本批不接货": CAT_OWNER_NO_GAP,
                 "占用店类目不符": CAT_CATEGORY, "占用店货期不符": CAT_LEAD,
-                "占用店渠道不符": CAT_CHANNEL}
+                "占用店渠道不符": CAT_CHANNEL, DIR_OUT_KEPT_FULL: CAT_OWNER_FULL}
 
 # 认识的 -p 参数;不认识的**宁炸不吞**(与 product_audit 同款纪律)。
 # 这条闸是点名分配带来的:`-p from_sheet=1` 打错一个字(fromsheet / from_sheets),
 # 静默吞掉就退化成**全库分配并真落几千条占用**,而占用撤不回。
 _KNOWN_PARAMS = {"batch", "days", "sales_days", "as_of", "export",
                  "from_sheet", "cutoff", "from_csv", "pool_csv", "quota_csv",
-                 "held_csv"}
+                 "held_csv", "keep_csv"}
 # 定向清单(from_csv)不出方案表、不打分、不切批:这些参数在那条路上不起作用,
 # 带上了就炸 —— 静默忽略等于让人以为"窗口钉住了 / 导出了 / 封顶了"
 _CSV_EXCLUSIVE = ("from_sheet", "batch", "cutoff", "days", "sales_days",
-                  "as_of", "export", "pool_csv", "quota_csv", "held_csv")
-# 限定池预览的三个参数(只出预览,见模块头注「限定池预览」)
-_PREVIEW_KEYS = ("pool_csv", "quota_csv", "held_csv")
+                  "as_of", "export", "pool_csv", "quota_csv", "held_csv",
+                  "keep_csv")
+# 限定池预览的四个参数(只出预览,见模块头注「限定池预览」)
+_PREVIEW_KEYS = ("pool_csv", "quota_csv", "held_csv", "keep_csv")
 # 限定池里「流程没走完」的两类原因(`_why_absent` 原因文本的前缀):没采进库、
 # 没有审核结论(含 pending)。有一个就不出预览 —— 见 run() 里的拦截注释
 _UNREADY = ("不在库", "未审核")
@@ -294,7 +316,7 @@ def _flag(v) -> bool:
 
 
 def run(params: dict) -> str:
-    """输入:params(batch/days/sales_days/as_of/export/execute;from_sheet/cutoff;from_csv;pool_csv/quota_csv)→ 输出:方案摘要。"""
+    """输入:params(batch/days/sales_days/as_of/export/execute;from_sheet/cutoff;from_csv;pool_csv/quota_csv/held_csv/keep_csv)→ 输出:方案摘要。"""
     unknown = sorted(set(params) - _KNOWN_PARAMS - _CLI_INJECTED)
     if unknown:
         raise ValueError(
@@ -318,7 +340,7 @@ def run(params: dict) -> str:
         if preview:
             raise ValueError(f"from_sheet 不与 {preview} 混用:点名分配的池子来自产品分配表")
         return _run_sheet(params)
-    pool_asins = quota_over = None
+    pool_asins = quota_over = keep_want = None
     held_where: dict = {}
     if preview:
         if params.get("execute"):
@@ -339,6 +361,14 @@ def run(params: dict) -> str:
                 raise ValueError("-p held_csv= 只能与 -p pool_csv= 连用:它剔的是"
                                  "限定池里已经待上架 / 在途的 ASIN")
             held_where = alloc_sheet.read_held_pairs(params["held_csv"])
+        if "keep_csv" in params:
+            if pool_asins is None:
+                raise ValueError("-p keep_csv= 只能与 -p pool_csv= 连用:它沿用的是"
+                                 "上一版限定池预览的分配")
+            try:
+                keep_want = alloc_sheet.read_fixed_plan(params["keep_csv"])
+            except ValueError as e:
+                raise ValueError(f"keep_csv(上一版分配,表头 店铺,ASIN)读不了:{e}") from e
     if "cutoff" in params and pool_asins is None:
         raise ValueError("-p cutoff= 只能与 -p from_sheet=1 或 -p pool_csv= 连用:全库分配的"
                          "淘汰线是 product_score.CUTOFF(口径 #17b),不给临时覆盖")
@@ -458,11 +488,31 @@ def run(params: dict) -> str:
     bound = {a: s for a, s in held_prod.items()
              if a not in listed and a not in held_where}
 
+    # ── 沿用上一版(只有 `-p keep_csv=`)────────────────────────────────
+    # ★ 发牌**之前**先把上一版里今天仍然成立的分配原样留下,各店只拿剩下的差额去
+    #   发牌(所有者 2026-12-05:只剩一家店差 85 款,之后每出一版都把整个池重发
+    #   一遍,同一家店一版之间移出一千多款又移入一千多款,缺口在 80~121 之间来回)。
+    #   判据全在 `alloc_engine.keep_previous`(与发牌同一套闸);不给 keep_csv 时
+    #   下面三个量就是原值,发牌一个字不变
+    keep = None
+    deck, deal_stores, deal_owner = live, stores, held_brand
+    if keep_want is not None:
+        keep = ae.keep_previous(live, stores, keep_want, held_brand, bound)
+        deck = [c for c in live if c["asin"] not in keep["kept"]]
+        deal_stores, deal_owner = keep["stores"], keep["owner"]
+
     # ── 发牌:分片 → 片内组队 → 轮转(全在 alloc_engine 里,纯函数)──────
     # ★ 组队**不在这里**做了(所有者 2026-08-22 纠正)。旧版在这里全池组队、
     #   再按组分切口,于是"一个 95 分带四十个 41 分"的品牌整组排进前排。
     #   现在切口在产品层,组队挪进片内 —— 见 alloc_engine.deal 的 docstring。
-    result = ae.deal(live, stores, held_brand=held_brand, bound=bound)
+    result = ae.deal(deck, deal_stores, held_brand=deal_owner, bound=bound)
+    if keep:
+        kept_full = {s for s, v in deal_stores.items()
+                     if int(v["quota"]) <= 0 < int(stores[s]["quota"])}
+        result["dir_out"] = [
+            (g, DIR_OUT_KEPT_FULL if g["store"] in kept_full and w in (
+                "占用店容量已满", "占用店本批不接货") else w)
+            for g, w in result["dir_out"]]
     dir_out, dir_trim = result["dir_out"], result["dir_trim"]
     below_cut = result["queued"]
     free = [g for g in result["groups"] if not g.get("store")]
@@ -499,7 +549,9 @@ def run(params: dict) -> str:
          f"  实发 {placed_items:,} 个货位(定向流 {dir_items:,} = 补齐已占品牌"
          + (f",同轮续发 {rnd_items:,} = 品牌被切口切在两片" if rnd_items else "")
          + f",自由流 {placed_items - dir_items - rnd_items:,} = 拓新品牌)"
-         + (f";⚠ `-p batch={batch:,}` 把配额等比缩过" if batch else ""),
+         + (f";⚠ `-p batch={batch:,}` 把配额等比缩过" if batch else "")
+         + (f";另有 {len(keep['kept']):,} 个货位**沿用上一版**、不在这次发牌里"
+            f"(见下面「沿用上一版」一节)" if keep else ""),
          f"  取货 {taken:,} 件 / {result['params']['rounds']} 轮 × "
          f"{ae.SLICES} 片(每轮取「各店剩余差额之和」件,不够就再取一轮);"
          f"窗口 {win['day']} 往前 —— 店铺经营水平 {days} 天、"
@@ -529,10 +581,13 @@ def run(params: dict) -> str:
         L.append(f"  ⚠ product_risk 读不到({data['risk_err']}):黑历史罚分全为 0")
     L += brand_lines
 
-    L += _report_deal(result, acc, stores, basis)
-    L += _report_ratio_gap(acc, result, stores)
-    over = [s for s in stores if result["by_store"].get(s, {}).get("items", 0)
-            > stores[s]["quota"]]
+    if keep:
+        L.append("  ⚠ 下表的「剩余容量 / 本轮配额」是**扣掉沿用件数之后**的余量;"
+                 "「定向流(已占品牌)」里也含跟着沿用款回原店的同品牌货")
+    L += _report_deal(result, acc, deal_stores, basis)
+    L += _report_ratio_gap(acc, result, deal_stores)
+    over = [s for s in deal_stores if result["by_store"].get(s, {}).get("items", 0)
+            > deal_stores[s]["quota"]]
     if over:
         # 这不是 bug:组是原子的,配额在挑人**之前**判,所以最后一张牌可以把它
         # 顶过头(否则 40 件的组遇上剩 12 配额的店就永远发不出去)。不说破的话,
@@ -540,7 +595,7 @@ def run(params: dict) -> str:
         L.append(f"  ({len(over)} 家分到的货位多于配额:组是原子的,配额在挑人**之前**判,"
                  f"最后一张牌可以顶过头;真正不许越的是剩余容量)")
 
-    L += _report_unplaced(result, live, taken, below_cut)
+    L += _report_unplaced(result, deck, taken, below_cut)
     # ★ **「搭车上架」现在结构上不可能发生了**(2026-08-22 重排)。
     # 旧版的毛病:切口切在组这一层、组分取组内最高 ⇒ 一个 95 分的爆款能把
     # 同品牌四十个 41 分的货一起拉进牌堆,那些货位挤掉的是排队里更好的组。
@@ -577,11 +632,15 @@ def run(params: dict) -> str:
             # 两处漏斗本该逐件一致;对不上说明有人只改了其中一处的判据
             L.append("  ⚠ 逐款归因与上面的漏斗**对不上**(进牌堆的集合不同)—— "
                      "逐款表的原因可能有误,先报给维护者,别拿它下结论")
-        _post_deal(outcome, live, result, held_brand, stores, bound,
+        for a, st in (keep["kept"] if keep else {}).items():
+            outcome[a] = {"flow": FLOW_KEPT, "store": st}
+        _post_deal(outcome, deck, result, deal_owner, stores, bound,
                    owner_scope=in_scope.__contains__,
                    room_is_quota=quota_over is not None)
+        if keep:
+            L += _report_keep(keep_want, keep, outcome, result, stores)
         pool_rows = _pool_rows(pool_asins, outcome, scored, data, absent,
-                               held_brand, held_prod)
+                               held_brand, held_prod, keep_want, keep)
         n_cat = Counter(r[4] for r in pool_rows if r[1] == FLOW_NONE)
         L += ["", f"▍限定池逐款结局 {len(pool_rows):,} 款:已分配 "
               f"{sum(1 for r in pool_rows if r[1] != FLOW_NONE):,} · 未分配 "
@@ -617,6 +676,10 @@ def run(params: dict) -> str:
             L += [f"▍限定池逐款 {len(pool_rows):,} 行 → {p_pool}",
                   "  清单里**每个 ASIN 一行**(结局 / 去向店 / 原因类别 / 原因 / 品牌归属店 /"
                   " 产品占用店)。按「原因类别」筛就是每一类卡住的完整名单"]
+            if keep:
+                L.append("  ⚠ 给了 keep_csv:上面「要上架的」方案表**只含这次新分的**;"
+                         "完整的本版分配 = 逐款表里「结局 = 已分配」的全部行"
+                         f"(流别「{FLOW_KEPT}」的就是沿用的)")
         if n_brand:
             L += [f"▍横跨多个大类的品牌组 {n_brand:,} 组 → {p_brand}",
                   "  按**少数派件数**降序:排在最前面的就是"
@@ -949,6 +1012,10 @@ def _report_dir_out(dir_out: list) -> list[str]:
     blocked: Counter = Counter()
     slow: Counter = Counter()
     full: Counter = Counter()
+    kept_full = sum(g["size"] for g, w in dir_out if w == DIR_OUT_KEPT_FULL)
+    if kept_full:
+        L.append(f"  其中**{DIR_OUT_KEPT_FULL}**的 {kept_full:,} 件不用处理:"
+                 f"那家店有缺口、只是被沿用的上一版分配占满了,配置一个字都不用改")
     for grp, w in dir_out:
         if w == "占用店类目不符":
             blocked[(grp["store"], grp["category"] or "(未归类)")] += grp["size"]
@@ -1477,11 +1544,76 @@ def _post_deal(outcome: dict, live: list, result: dict, held_brand: dict,
 _POOL_HEADER = ["ASIN", "结局", "去向店", "流别", "原因类别", "原因",
                 "品牌", "品牌键", "品牌归属店", "产品占用店",
                 "商品大类(26类)", "商品品类(五大类)", "渠道", "配送天数",
-                "落地价", "产品分"]
+                "落地价", "产品分", "上版去向店", "沿用情况"]
+
+
+def _keep_note(a: str, oc: dict, keep_want: dict | None, keep: dict | None) -> tuple[str, str]:
+    """输入:ASIN + 它的结局 + 上一版分配 + 沿用结果 → 输出:(上版去向店, 沿用情况)。
+
+    沿用情况三种:「沿用」/「失效:<原因>」/ 空(上一版里没有它)。在牌堆里失效的,
+    原因取 `alloc_engine.keep_previous` 的;没进牌堆的(已在架、已待上架、硬闸…),
+    原因就是它在漏斗里的那个原因类别 —— 同一个 ASIN 不出两个说法。
+    """
+    prev = (keep_want or {}).get(a)
+    if prev is None or keep is None:
+        return "", ""
+    if a in keep["kept"]:
+        return prev, "沿用"
+    if a in keep["lost"]:
+        return prev, f"失效:{keep['lost'][a][1]}"
+    return prev, f"失效:{oc.get('cat') or oc.get('why') or '原因待查'}"
+
+
+def _report_keep(keep_want: dict, keep: dict, outcome: dict, result: dict,
+                 stores: dict) -> list[str]:
+    """输入:上一版分配 + 沿用结果 + 逐款结局 + 发牌结果 + 沿用前的店表
+    → 输出:▍沿用上一版 一节(总数、失效原因、逐店 上版/沿用/移出/移入/净变化/仍缺)。
+
+    「移出」= 上版在这家店、这一版不再沿用的(原因见逐款表「沿用情况」);
+    「移入」= 这一版新分到这家店的(新候选,或从别的店失效后改配过来的)。
+    """
+    prev_n: Counter = Counter(keep_want.values())
+    kept_n: Counter = Counter(keep["kept"].values())
+    new_n: Counter = Counter()
+    for a_ in result["assign"]:
+        new_n[a_["store"]] += int(a_["group"]["size"])
+    why: Counter = Counter()
+    off_pool = 0
+    for a in keep_want:
+        if a in keep["kept"]:
+            continue
+        if a in keep["lost"]:
+            why[keep["lost"][a][1]] += 1
+        elif a in outcome:
+            why[outcome[a].get("cat") or "原因待查"] += 1
+        else:
+            off_pool += 1
+    lost_n = len(keep_want) - len(keep["kept"])
+    L = ["", f"▍沿用上一版分配(keep_csv):上版 {len(keep_want):,} 行 · 沿用 "
+         f"{len(keep['kept']):,} · 失效 {lost_n:,};这次发牌只补各店剩下的差额",
+         "  失效按原因:" + (" · ".join(f"{k} {v:,}" for k, v in why.most_common())
+                             or "无")]
+    if off_pool:
+        L.append(f"  ⚠ 上版里有 {off_pool:,} 个 ASIN **不在这次的限定池清单里**"
+                 f"(pool_csv 应当包含上一版分配过的全部款;少了就是清单生成有问题),"
+                 f"它们按失效算、逐款表里没有行")
+    rows = []
+    for s in sorted(set(prev_n) | set(stores),
+                    key=lambda x: (-(prev_n[x] + new_n[x]), x)):
+        quota = int((stores.get(s) or {}).get("quota") or 0)
+        total = kept_n[s] + new_n[s]
+        out_n = prev_n[s] - kept_n[s]
+        rows.append([s, f"{quota:,}", f"{prev_n[s]:,}", f"{kept_n[s]:,}",
+                     f"{out_n:,}", f"{new_n[s]:,}", f"{new_n[s] - out_n:+,}",
+                     f"{total:,}", f"{max(0, quota - total):,}"])
+    L += textfmt.table(["店铺", "配额", "上版", "沿用", "移出", "移入", "净变化",
+                        "本版合计", "仍缺"], rows, align="<>>>>>>>>")
+    return L
 
 
 def _pool_rows(pool_asins: list, outcome: dict, scored: list, data: dict,
-               absent: dict, held_brand: dict, held_prod: dict) -> list:
+               absent: dict, held_brand: dict, held_prod: dict,
+               keep_want: dict | None = None, keep: dict | None = None) -> list:
     """输入:限定池清单 + 逐款结局 + 取数 → 输出:逐款表的行(清单序,每个 ASIN 一行)。
 
     「品牌归属店」「产品占用店」是**入场时**台账上的占用,不含本轮模拟出来的归属:
@@ -1508,7 +1640,8 @@ def _pool_rows(pool_asins: list, outcome: dict, scored: list, data: dict,
             resources.super_label(cat) if cat else "", f.get("channel") or "",
             "" if f.get("lead") is None else int(f["lead"]),
             "" if price is None or shipping is None else round(price + shipping, 2),
-            "" if f.get("score") is None else round(float(f["score"]), 1)])
+            "" if f.get("score") is None else round(float(f["score"]), 1),
+            *_keep_note(a, oc, keep_want, keep)])
     return rows
 
 

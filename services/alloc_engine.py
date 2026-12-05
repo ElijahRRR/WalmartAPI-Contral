@@ -46,7 +46,7 @@ import logging
 import math
 from collections import Counter
 
-from services import alloc_groups, store_targets
+from services import alloc_groups, brand_key, store_targets
 
 logger = logging.getLogger("services.alloc_engine")
 
@@ -276,6 +276,90 @@ def _fit_to_store(grp: dict, st: dict) -> tuple[dict | None, int, str | None]:
         grp["size"] - len(ok), None
 
 
+# 「沿用上一版」失效的原因(`keep_previous` 的 lost 值;报告与逐款表原样引用)。
+# 每一条都是**今天的事实**让上版那一行不再成立,不是引擎"想换个更好的"。
+KEEP_NO_STORE = "上版去向店本轮不接货(不在范围或配额为 0)"
+KEEP_BRAND = "品牌现在归另一家店"
+KEEP_BOUND = "产品现在被另一家店占位"
+KEEP_FULL = "上版去向店的配额已被排在前面的沿用款填满"
+_KEEP_GATE = {"category": "上版去向店现在不收这个类目",
+              "lead": "货期超出上版去向店现在的配送时长限制",
+              "channel": "渠道与上版去向店不符(或渠道未知)"}
+
+
+def keep_previous(products: list, stores: dict, want: dict,
+                  held_brand: dict | None = None,
+                  bound: dict | None = None) -> dict:
+    """输入:打过分的产品 + 店铺配额表 + 上一版分配 {ASIN: 店}(+ 已有占用)
+    → 输出:{kept, lost, stores, owner, by_store}。**纯函数**,发牌之前调。
+
+    ★ 为什么要有这一步(所有者 2026-12-05,选品第 3 轮起只剩一家店差 85 款,
+    之后五轮新增 11,463 个候选,最后反而差 93 款):限定池预览每次都把**整个池**
+    重新发一遍。池子一长大,切口、分片、轮转顺序全跟着变,同一件货这一版在 A 店、
+    下一版去了 B 店 —— 两版之间那家店移出 1,051 款、移入 1,042 款,新候选补进去的
+    几十款被重排吃掉。**上一版里今天仍然成立的分配原样留下,只拿各店剩下的差额
+    去发牌**,缺口才只减不增。
+
+    一行上版分配"仍然成立" = 下面每一条都过(按产品分降序逐件判,同分按 ASIN):
+
+    1. 去向店还在本轮的 `stores` 里,且配额、容量都还有余量(沿用也占配额);
+    2. 品牌没有主,或者主就是这家店(`held_brand` + 本函数前面已沿用的同品牌);
+    3. 产品没有被别的店占位(`bound`);
+    4. 类目、货期、渠道过这家店的闸 —— 与发牌同一个 `_blocker`,**逐件**判
+       (同定向流 `_fit_to_store` 的口径:去向店已定,不拿组的多数派连累单件)。
+
+    不在 `products` 里的上版行(已在架、已待上架、被硬闸或淘汰线挡下、不在池)
+    这里不出现 —— 它们在调用方的漏斗里已经有了结局。
+
+    返回:
+      kept     {ASIN: 店}            沿用的
+      lost     {ASIN: (上版店, 原因)}  在牌堆里、但不再成立的;它们留在牌堆里照常参与发牌
+      stores   扣掉沿用件数后的店表(`quota` / `room` 同减;减到 0 的店仍保留,
+               `deal` 自己会跳过它,定向流才报得出"占用店满了")
+      owner    `held_brand` + 沿用带来的品牌归属(喂给 `deal` 的 held_brand:
+               同品牌其余的货只能跟去同一家店,否则品牌排他当场失效)
+      by_store {店: 沿用件数}
+    """
+    owner = dict(held_brand or {})
+    bound = bound or {}
+    kept: dict = {}
+    lost: dict = {}
+    n: Counter = Counter()
+    for c in sorted(products, key=lambda x: (-float(x["score"]), str(x["asin"]))):
+        a = c["asin"]
+        store = want.get(a)
+        if store is None:
+            continue
+        st = stores.get(store)
+        if st is None or int(st.get("quota") or 0) <= 0:
+            lost[a] = (store, KEEP_NO_STORE)
+            continue
+        key = brand_key.brand_key(c.get("brand"), c.get("manufacturer"))
+        if key and owner.get(key, store) != store:
+            lost[a] = (store, KEEP_BRAND)
+            continue
+        if bound.get(a, store) != store:
+            lost[a] = (store, KEEP_BOUND)
+            continue
+        blocked = _blocker({"category": c.get("category"), "lead": c.get("lead"),
+                            "channel": c.get("channel")}, store, st)
+        if blocked is not None:
+            lost[a] = (store, _KEEP_GATE[blocked])
+            continue
+        if n[store] >= int(st["quota"]) or n[store] + 1 > int(st.get("room") or 0):
+            lost[a] = (store, KEEP_FULL)
+            continue
+        kept[a] = store
+        n[store] += 1
+        if key:
+            owner[key] = store
+    left = {s: {**v, "quota": max(0, int(v.get("quota") or 0) - n[s]),
+                "room": max(0, int(v.get("room") or 0) - n[s])}
+            for s, v in stores.items()}
+    return {"kept": kept, "lost": lost, "stores": left, "owner": owner,
+            "by_store": dict(n)}
+
+
 def deal(products: list, stores: dict, held_brand: dict | None = None,
          bound: dict | None = None, slices: int = SLICES,
          max_rounds: int = MAX_ROUNDS) -> dict:
@@ -490,8 +574,11 @@ def _prep_directed(orig: dict, here: dict, dir_out: list, all_stores: dict):
         return None, 0, None
     grp, trimmed, blocker = _fit_to_store(orig, st)
     if grp is None:
+        # ⚠ 整组剪光时**剪掉件数报 0**:这一组已经原样进了 `dir_out`,再把它的
+        #   件数算进 `dir_trim` 就是同一批货记两笔 —— 「取货去向」对账会多出
+        #   一组的件数,并印出"对不上取货…有一笔货在实现里丢了"的假警报
         dir_out.append((orig, f"占用店{blocker}不符"))
-        return None, trimmed, blocker
+        return None, 0, blocker
     if not _gate(grp, orig["store"], st):
         # 逐件筛过之后还过不了 = 组级的渠道闸(渠道整组同进退,剪不动)
         dir_out.append((grp, "占用店渠道不符"))

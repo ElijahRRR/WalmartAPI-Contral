@@ -175,3 +175,22 @@ app_token/table_id 走 `<DATA_ROOT>/.env` 登记(键名在 registry 声明,值�
    按 record_id 增量更新,用去重键字段对齐。
 3. 每张表建好后,把 app_token/table_id/字段清单登记进 registry 并更新本文档。
 4. 密钥类字段(ClientSecret、代理密码)只在店铺凭证表;该表访问权限收紧到最小人群。
+
+## eBay 扩展的配置表(2026-12-10;登记在 registry/ebay.py)
+
+eBay 的飞书表**不登记在 `registry/resources.py`**,而在 `registry/ebay.py`
+(eBay 的常量全部在那里,设计见 `docs/ebay_design.md` §九)。建表步骤与每列填法见
+`docs/ebay_runbook.md` 第二节。
+
+| 表 | 用途 | env 变量 | 字段常量 |
+|---|---|---|---|
+| eBay 应用表 | 一行 = 一个开发者应用在一个环境下的密钥与出口 | `FEISHU_EBAY_APP_TOKEN` + `FEISHU_EBAY_APPS_TABLE_ID` | `ebay.APPS.fields`:应用 / 环境 / AppID / CertID / RuName / 代理类型 / IP地址或域名 / 端口 / IP登录账号 / IP登录密码 |
+| eBay 账号表 | 一行 = 一个卖家账号 | `FEISHU_EBAY_APP_TOKEN` + `FEISHU_EBAY_ACCOUNTS_TABLE_ID` | `ebay.ACCOUNTS.fields`:账号 / 应用 / 环境 / 启用 / 站点 / 刊登容量 |
+
+- 读取只经 `services/ebay_accounts.read_tables`(走 `api/feishu.list_records` 标准通道);
+  程序只读这两张表,不写。
+- 「启用」是复选框,**缺省不启用**(从没勾过的复选框飞书整个字段不返回)。
+- 代理五个字段的名字与填法同「店铺凭证表」:三件套齐走代理、全空直连、半配拒跑。
+- eBay 账号名不得与沃尔玛店铺名相同(UPC 池按店名记归属)。
+- 定价表与结果表随上架链那一步再登记。
+

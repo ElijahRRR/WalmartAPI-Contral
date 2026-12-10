@@ -92,6 +92,14 @@ ARK_API_KEY=
 
 # db_init 创建只读角色 readonly 用(不填则跳过角色创建)
 #READONLY_DB_PASSWORD=
+
+# eBay 扩展(docs/ebay_runbook.md;变量名清单见 registry/ebay.py)
+# 环境:留空 = production(真跑);sandbox = 沙箱
+#EBAY_ENV=sandbox
+# 放「eBay 应用表」「eBay 账号表」的那个多维表格,以及两张表各自的 table_id
+FEISHU_EBAY_APP_TOKEN=
+FEISHU_EBAY_APPS_TABLE_ID=
+FEISHU_EBAY_ACCOUNTS_TABLE_ID=
 """
 
 

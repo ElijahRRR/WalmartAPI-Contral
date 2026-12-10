@@ -11,8 +11,8 @@
 
 - **做什么**:eBay 美站的**上架、同步价格、同步库存**,在一个 PR 里做完。
   开发期只用一个 eBay 账号,数据结构按「几十个账号、可分组」设计。
-- **不做什么**:订单/发货/售后/结算、下架与删除、变体、跟卖、推广、跨平台
-  UPC 复用、合规入站面。
+- **不做什么**:订单/发货/售后/结算、下架与删除、变体、跟卖、推广、与沃尔玛
+  复用同一个 UPC、合规入站面。
 - **怎么做**:eBay 的表和代码**全部新建**;对沃尔玛侧代码**只调用、不修改**;
   两个平台共享的只有产品数据和审核结果,eBay 只读。沃尔玛生产链路的行为一行不变。
 - **现在卡在哪**:所有者还没有 eBay 开发者账号。代码可以先写、先用假响应测;
@@ -33,7 +33,7 @@
 | D9 | 数量 | 每条刊登 5 件。亚马逊有货放 5,无货或不可售改 0;**不下架、不删除** |
 | D10 | 定价 | 落地价(亚马逊单价 + 亚马逊运费)× eBay 专用倍率。倍率表按账号分行,区间覆盖全部价格段(不存在出界) |
 | D11 | 运费 | eBay 运费为 0,价格含运费 |
-| D12 | UPC | 暂不复用:eBay 不碰 UPC 池(推翻 2026-08-30 的「跨平台复用」) |
+| D12 | UPC | eBay 用 UPC 池里的号上架,每个(账号, 产品)领一个。**不与沃尔玛复用**:同一产品两个平台各用各的号(2026-08-30 的「跨平台复用」暂缓) |
 | D13 | 变体 | 不做。同款不同规格各自按单品上;同一账号里发出去的内容完全相同的第二条不上 |
 | D14 | 同步频率 | 跑通后再定。本 PR 的同步工作流手动跑,不进调度表 |
 | D15 | 库存来源 | 各平台各自与亚马逊同步,没有跨平台扣减 |
@@ -87,11 +87,14 @@ DANGEROUS=是 的工作流缺省真跑,`--dry-run` 时不写库、不调 eBay �
 
 ### 3.1 三条规则
 
-1. **eBay 代码只对名字带 `ebay_` 的表做写入。** 沃尔玛侧的表一张都不写:
-   `catalog.claims`、`catalog.upc_pool`、`catalog.listing_sources`、
-   `catalog.product_events`、`ops.feed_log` / `ops.feed_items`、
-   `ops.dispositions`、`ops.rate_events` 等。理由:这些表的读方(风险追溯、
-   分配链、台账轮询、问题扫描)都不带平台条件,eBay 的行进去会被当成沃尔玛店。
+1. **eBay 代码自己的写入 SQL 只碰名字带 `ebay_` 的表。** 沃尔玛侧的表不写:
+   `catalog.claims`、`catalog.listing_sources`、`catalog.product_events`、
+   `ops.feed_log` / `ops.feed_items`、`ops.dispositions`、`ops.rate_events` 等。
+   理由:这些表的读方(风险追溯、分配链、台账轮询、问题扫描)都不带平台条件,
+   eBay 的行进去会被当成沃尔玛店。
+   **唯一例外是 UPC 池**(D12):eBay 要从同一个池领号,但只经池自己的三个函数
+   (领号 / 标已用 / 回收),不自己写池的 SQL。已核对池的各个读方都按
+   「(店名, ASIN)」找号,eBay 账号名与店名不重名(§4.1)就互不相干。
 2. **沃尔玛侧模块只读引用,不改一行。** 需要的函数直接 import 调用;如果现成
    函数的签名或行为不合用,eBay 自己写一份,**不去改它、不从里面抽公共层**。
 3. **沃尔玛侧代码不 import 任何 eBay 模块。** 依赖是单向的,删掉全部 eBay 文件
@@ -110,6 +113,8 @@ DANGEROUS=是 的工作流缺省真跑,`--dry-run` 时不写库、不调 eBay �
 | 落地价与倍率解析 | `pricing.landed_price` / `parse_multiplier` | 不调 `walmart_price`(它带沃尔玛的 300% 兜底) |
 | 文案 | `mp_mapper.scrub_brand` / `sort_images` / `clamp` | 只用公开函数 |
 | 品牌归一键 | `brand_key.brand_key` | |
+| UPC 池 | `upc_pool.claim` / `mark_used` / `release` | 唯一会改到共享表的调用;归属键是 (eBay 账号名, ASIN)(§6.2) |
+| 沃尔玛店名 | `stores.registered_names` | 只用来保证 eBay 账号名不与店名相同(§4.1) |
 | 退避 | `api/_client.backoff` | 全仓退避唯一出处 |
 | 飞书 | `api/feishu` 的 `sheet_values_rows` / `sheet_write_ranges` / `sheet_overwrite` / `list_records`,`services/sheet_layout` | 不写死列字母 |
 | LLM | `api/llm` + `services/llm_cache` | 不写死模型名 |
@@ -141,6 +146,10 @@ DANGEROUS=是 的工作流缺省真跑,`--dry-run` 时不写库、不调 eBay �
 密钥和出口都**按「应用」这个键去取**。现在只有一行;将来分组就是加行,代码不改。
 组与组之间还要不要别的隔离(D4)等第一个账号跑通再定,本 PR 不做任何跨组逻辑。
 
+**eBay 账号名不得与任何沃尔玛店名相同。** UPC 池按「(店名, ASIN)」记号的归属,
+沃尔玛的弃码烧号也按这个键找号;重名会让两边动到对方的号。账号表读入时核对,
+重名的账号拒绝加载并点名。
+
 ### 4.2 账号能不能用:顺序判断
 
 **在册 → 勾了启用 → 平台没判死 → 能调接口。** 判据只有一份,在
@@ -171,9 +180,10 @@ DANGEROUS=是 的工作流缺省真跑,`--dry-run` 时不写库、不调 eBay �
 - `ebay_authorize`:拼授权链接(带 `state`)→ 人在浏览器登录卖家账号同意 →
   把地址栏里的 `code` 和 `state` 一起粘回命令行 → 换令牌 → 落库。`state` 与
   账号不符直接报错(连着授权多个账号时防止把 A 的码落到 B 头上)。
-- 令牌落 `ops.ebay_tokens`,不放进程内存、不进飞书、不进 git。短期令牌到期前
+- 令牌落 `ebay_auth.ebay_tokens`,不放进程内存、不进飞书、不进 git。短期令牌到期前
   用长期令牌刷新;刷新响应里没有长期令牌,更新语句**不许带这一列**(否则写空)。
-- 令牌表三处防泄漏:备份排除该表数据、只读角色收回权限、日志不打印令牌。
+- 令牌表三处防泄漏:只读角色读不到(表所在的 schema 不在它的授权列表里)、
+  日志不打印令牌、备份是否排除该表数据在第 2 步定。
 - `ebay_account_health` 每次真发一次刷新来探活:回 `invalid_grant` = 授权已被
   撤销;长期令牌剩余不足 30 天在摘要首行预警,不足 7 天按失败处理。
 
@@ -206,11 +216,11 @@ eBay 自己的一份,规则与沃尔玛店维标准同形:单账号隔离 → �
 
 | 表 | 用途 | 关键列 |
 |---|---|---|
-| `ops.ebay_tokens` | 令牌 | 主键 (app, account, env, token_kind, scopes);应用令牌的 account 为空串 |
+| `ebay_auth.ebay_tokens` | 令牌 | 主键 (app, account, env, token_kind);应用令牌的 account 为空串。单独一个 schema:只读角色的授权覆盖不到,不用改 `db_init` |
 | `ops.ebay_api_usage` | 日配额计数 | 主键 (app, env, bucket, day) |
-| `ops.ebay_calls` | 写操作流水(§6.4) | account, sku, step, status, post_started_at, http_status, error_ids, raw, settled_by, close_basis |
+| `ops.ebay_calls` | 写操作流水(§6.4) | account, sku, step, status, target, post_started_at, http_status, error_ids, raw, settled_by, close_basis |
 | `catalog.ebay_accounts` | 账号在 eBay 侧的户口 | 主键 (account, env);app、站点、三份政策 id、仓位键、权限与额度原样、采样时刻、探活结论 |
-| `catalog.ebay_listings` | **刊登登记簿**(§5.2) | sku 主键;env, account, asin, brand_key, category_id, status, offer_id, listing_id, payload_sig, attempts, last_error, sent_price, sent_qty, sent_at |
+| `catalog.ebay_listings` | **刊登登记簿**(§5.2) | sku 主键;env, account, asin, upc, brand_key, category_id, status, offer_id, listing_id, payload_sig, attempts, last_error, sent_price, sent_qty, sent_at |
 | `catalog.ebay_brand_claims` | 品牌归属 | env, brand_key, account, status;(env, brand_key) 在 active 上唯一 |
 | `audit.ebay_categories` / `ebay_category_tree_versions` | 类目树与版本 | 叶子标记是硬闸列 |
 | `audit.ebay_aspects_cache` | 各类目的属性要求 | 键 (marketplace_id, category_id, tree_version);官方约束原样留存 |
@@ -223,8 +233,9 @@ eBay 自己的一份,规则与沃尔玛店维标准同形:单账号隔离 → �
 
 一张表承担三件事,避免三处各记一份对不上:
 
-- **SKU 身份**:SKU 是 eBay 自己的 12 位不透明码(字母数字,不含 ASIN——无货源
-  下把 ASIN 当 SKU 等于把货源写在明面上)。发码只有一个出口
+- **SKU 身份**:SKU 是 eBay 自己的码:`E` + 11 位随机字母数字,不含 ASIN(无货源
+  下把 ASIN 当 SKU 等于把货源写在明面上)。它与沃尔玛的 12 位码是两套码制,
+  首位不同,看一眼就分得开。发码只有一个出口
   `services/ebay_listings.mint`,**抽码与登记在同一事务**,不许先抽后补。
   不调沃尔玛的 `sku_codec.mint`(它会往沃尔玛登记簿写行)。
 - **产品占用**:`(env, asin)` 在 `status <> 'released'` 上唯一。一个产品在 eBay
@@ -272,9 +283,18 @@ reserved → item_ok → offer_ok → published
 
 ### 6.2 占位(一个事务)
 
-抽码 + 写登记簿 `reserved` 行 + 占品牌。唯一索引撞了就是别的账号先到,报出来、
-不重试。`--dry-run` 不写库,但要报出**将占位几条、将新占哪些品牌**——只报
-「查了多少」的空跑没法人眼确认。
+抽码 + 写登记簿 `reserved` 行 + 占品牌 + 领 UPC(`upc_pool.claim`,归属键是
+(eBay 账号名, ASIN))。唯一索引撞了就是别的账号先到,报出来、不重试。池里没号
+时这条不占位,点名「UPC 池余量不足」。`--dry-run` 不写库,但要报出**将占位几条、
+将新占哪些品牌、将领几个 UPC**——只报「查了多少」的空跑没法人眼确认。
+
+UPC 的去向只有三种,与沃尔玛侧同一套规则(池函数自己会拒绝别的原因):
+
+- **发布成功 → 标已用**;
+- **提交前失败 / 对账两次确认未达 / eBay 明确拒绝 → 回收**;
+- **结果不明 → 永不回收**(eBay 可能已经收下,回收再分配就是同号双上架)。
+
+同一个(账号, 产品)重试时池会给回原来那个号,不会每次用掉一个新号。
 
 ### 6.3 定价
 
@@ -348,9 +368,11 @@ eBay 上架是三次调用:建商品 → 建报价 → 发布。走**单条端�
   值。判不出条件形态时的方向是「不设限」,**永不拿占位值填**,填不出就不上。
 - **另一平台的标识符在出参处丢掉**:ASIN 不进 SKU、标题、描述、属性、MPN、
   ePID。靠出参拒绝清单丢弃并在摘要里计数,不靠「提示词里写了别填」。
-- **不带 UPC**(D12):商品标识按站点的官方替代文本填(从 `registry/ebay.py`
-  的站点表取,代码里不出现字面量)。个别类目可能强制要真实码,那些会被 eBay
-  拒绝并落 `rejected`,靠试点摸清是哪些类目。
+- **带 UPC**(D12):用 §6.2 领到的号。⚠ eBay 会按 UPC 去匹配它自己的商品目录,
+  匹配上了可能**自动改写**标题、描述、属性和图片;池里的号不是商品真实的码,
+  有匹配到别的商品的风险。所以建商品之后**回读核对**这四项有没有被改写,
+  被改写的不继续发布、点名(§十一 第 8 项先实测这个行为)。MPN 等其余标识按
+  站点的官方替代文本填(从 `registry/ebay.py` 的站点表取,代码里不出现字面量)。
 - **不传重量**:运费为 0 的固定运费政策下可以整个省略。
 - **同载荷检测**:发出前算「标题 + 落地属性」的签名(`payload_sig`),与本账号
   已有的行和本轮在途的行比。相同 = 重复刊登,**不上、点名**,不许改个形态再上。
@@ -436,7 +458,8 @@ eBay 上架是三次调用:建商品 → 建报价 → 发布。走**单条端�
 
 ## 十、eBay 红线(随代码写进 CLAUDE.md,每条配守门测试)
 
-1. eBay 代码只写 `ebay_` 表;沃尔玛侧模块只调用不修改;沃尔玛侧不 import eBay。
+1. eBay 代码只写 `ebay_` 表(UPC 池只经池自己的函数);沃尔玛侧模块只调用不修改;
+   沃尔玛侧不 import eBay。
 2. eBay 调用只走 `api/ebay/_client.py`;出口只由应用表决定,半配拒跑。
 3. 写调用先落流水再发请求;结果不明不重发,先对账。发布不幂等。
 4. 写操作永不自动兜底:不换接口重试、不自动建政策建仓、撞载荷不改形态再上。
@@ -446,6 +469,7 @@ eBay 上架是三次调用:建商品 → 建报价 → 发布。走**单条端�
 8. 「还在途吗」「账号能不能用」「有货没货」各只有一个判据出处。
 9. 不下架、不删除:本 PR 没有任何破坏性出口。
 10. 缺省即真跑;新代码先 `--dry-run`,人眼确认后才真跑。
+11. UPC 结果不明永不回收;eBay 账号名不与沃尔玛店名重名。
 
 ## 十一、验证
 
@@ -462,22 +486,35 @@ eBay 上架是三次调用:建商品 → 建报价 → 发布。走**单条端�
   5. 发布缺必填时的报错形状(是否点名到字段、子字段);
   6. 属性载荷形状;限定取值与不可改属性的表现;
   7. 「按 SKU 查报价」的参数面与分页;
-  8. **不带 UPC 时各类目是否放行**;
-  9. **数量改 0 后 listing 的状态**(预期变为缺货隐藏而不是结束,需证实;
-     若会结束,D9 的「不下架」要重新设计);
-  10. 批量改价改库存「25」数的是商品还是报价;逐条结果的形状;
+  8. **带 UPC 建商品后,eBay 是否按码自动改写标题、描述、属性、图片**
+     (决定回读核对怎么做);
+  9. **数量改 0 后 listing 的状态**。官方规范写明数量为 0 会得到「缺货的
+     listing」(不是结束),与 D9 一致;真账号上再证实一次;
+  10. 批量改价改库存「25」数的是商品还是报价(官方规范自己两处说法不一);
+      逐条结果的形状。每条要带 offerId,列表数量取「商品总量」与「报价数量」
+      的较小值,所以两处都要设;
   11. **eBay 额度按件数还是按条数计**(§5.3);
   12. 配额计数的归零时刻(读配额接口的实值);
   13. 沙箱类目树与生产是否一致(不一致则沙箱只能验调用形状)。
 - **生产首跑**:`ebay_list_new -p limit=10`,看结果表与 eBay 后台一致后再放开。
 
+### 官方资料与工具(2026-12-10 查证)
+
+- **官方接口规范**:三份 OpenAPI 原件已下载到 `refdata/specs/ebay/`(上架、
+  账号、类目),出处与版本记在同目录 `SOURCES.tsv`。测试据此核对端点是否
+  存在、校验请求体;字段以它为准,不凭记忆。
+- **eBay 官方 MCP**(`@ebay/npm-public-api-mcp`):需要开发者密钥;**不支持
+  沙箱**,生产上**只读**(只有 GET)。所以它帮不上「写上架链」和「沙箱测试」,
+  密钥到位后可用来只读核对生产数据。
+- **eBay 官方 Agent Skills**:是给旧接口迁移用的,与本项目(新建集成)无关。
+
 ## 十二、实施顺序(同一个 PR 内,小步提交)
 
 | 步 | 内容 | 做完能验证什么 |
 |---|---|---|
-| 1 | `registry/ebay.py`、全部建表语句、隔离守门测试 | `db_init` 幂等;沃尔玛套件全绿 |
+| 1 | `registry/ebay.py`、核心建表语句(令牌、配额计数、户口、登记簿、品牌归属、流水)、隔离守门测试、官方接口规范入库 | `db_init` 幂等;沃尔玛套件全绿 |
 | 2 | `api/ebay/_client.py` 与授权、`ebay_accounts`、`ebay_authorize`、`ebay_account_health`、操作手册 | 有密钥后能铸令牌、探活 |
-| 3 | `ebay_bootstrap_account`、`ebay_taxonomy_sync`、类目映射两条 | 账号户口齐、类目树入库、映射可放行 |
+| 3 | `ebay_bootstrap_account`、`ebay_taxonomy_sync`、类目映射两条(类目相关的表随这一步建) | 账号户口齐、类目树入库、映射可放行 |
 | 4 | 登记簿与占用、准入、定价、载荷收口、流水、`ebay_list_new`、`ebay_reconcile` | 沙箱端到端发布;残局对账 |
 | 5 | `ebay_sync` | 改价、清零、回补各一例 |
 | 6 | 飞书结果表投影;README、库表文档、飞书表文档、CLAUDE.md 红线 | 文档守门全绿 |
@@ -521,11 +558,11 @@ eBay 只调用不修改,只有 §3.2 清单里的函数变了才需要跟着改�
 
 | 旧稿 | 本文 |
 |---|---|
-| 占用表、UPC 池、提交台账、SKU 登记簿、事件表两平台共用,加平台字段 | eBay 全部自建表,不写沃尔玛侧任何表 |
+| 占用表、提交台账、SKU 登记簿、事件表两平台共用,加平台字段 | eBay 全部自建表,不写沃尔玛侧任何表 |
 | 从 `api/_client.py` 抽公共 HTTP 层;改 `store_retry` 三处 | eBay 自带客户端与账号失败处理 |
 | 从 `mp_mapper` / `pricing` 抽中立模块 | 只调用公开函数,不抽不改 |
 | SKU 用 `sku_codec.mint`,登记进 `listing_sources` | eBay 自己发码,登记进 `ebay_listings` |
-| UPC 双向复用,拆 `upc_usage` | 不带 UPC |
+| UPC 双向复用,拆 `upc_usage` | eBay 调用池的现成函数领号;不复用、不拆表 |
 | 全局一套应用密钥放 `.env` | 密钥与出口按应用取,放飞书应用表 |
 | 日上架条数闸 + 额度闸 | 无每日上限;每账号容量 1000 条 |
 | 价格出界不上 | 区间覆盖全段;缺口按配置错误报 |

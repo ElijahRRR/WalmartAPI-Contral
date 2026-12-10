@@ -17,6 +17,7 @@
 | `orders` | 订单域:订单、审核结果、结算、售后 | order_audit / returns_sync / settlement 相关工作流 |
 | `ops` | 运行域:运行记录、防重状态、游标 | cli.py 与各工作流 |
 | `audit` | 审核域:规则字典、审核结论明细(2026-08-13 批次 A 迁自 walmart-audit-system) | audit_import(一次性)/ risk_sync(镜像)/ product_audit(批次 B 起) |
+| `ebay_auth` | eBay 令牌(2026-12-10)。单独一个 schema 是为了躲开只读角色的授权,见文末「eBay 扩展」 | ebay_authorize / api/ebay(令牌刷新) |
 
 设计原则:
 - 同一业务域的表放同一 schema,跨域 JOIN 随便写,不再有跨库之苦。
@@ -1423,3 +1424,60 @@ orders.order_lines 汇总一致时更新，比较旧两列防并发覆盖，其�
 
 `ops.dedupe(scope='order_audit:screenshot')` 的 gone 标记可在采集端同批次同
 ASIN 恢复 done 且图片成功上传后升级为 file_token；已存在 file_token 不覆盖。
+
+## eBay 扩展(2026-12-10;设计 docs/ebay_design.md §五)
+
+**隔离原则**:eBay 的表全部新建、名字都带 `ebay_`;eBay 代码自己的写入 SQL 只碰
+这些表,沃尔玛侧的表一张不写(唯一例外是从 UPC 池领号,且只经
+`services/upc_pool` 的 `claim` / `mark_used` / `release`)。反过来,沃尔玛侧
+代码不读写这些表。建表语句在 `refdata/schema.sql` 的「eBay 扩展」段,该段不动
+任何已有对象;表名清单的唯一出处是 `registry/ebay.py` 的 `TABLES`
+(守门:`tests/test_ebay_schema.py`、`tests/test_ebay_isolation.py`)。
+
+所有带数据的表都有 `env` 列(`sandbox` / `production`):沙箱的行不占生产的位置。
+
+| 表 | 一行是什么 | 要点 |
+|---|---|---|
+| `ebay_auth.ebay_tokens` | 一个应用在一个环境下的一枚令牌 | 主键 (app, account, env, token_kind);应用令牌的 account 是空串。**含机密**:所在 schema 不在 `db_init` 给只读角色的授权列表里,只读角色读不到。刷新时的 UPDATE 不许带 `refresh_token` 列(刷新响应里没有它) |
+| `ops.ebay_api_usage` | 一个应用某天对某个接口族的调用次数 | 主键 (app, env, bucket, day);`day` 是 eBay 的配额日(`registry.ebay.quota_day`),不是库所在时区的日期 |
+| `catalog.ebay_accounts` | 一个卖家账号在 eBay 侧的户口 | 主键 (account, env)。只存从 eBay 拿回来或程序建出来的东西(三份政策 id、仓位键、权限与额度原样、探活结论);启用、所属应用、容量这些配置在飞书账号表 |
+| `catalog.ebay_listings` | 一条刊登 | **登记簿**,见下 |
+| `catalog.ebay_brand_claims` | 一个品牌归哪个账号 | (env, brand_key) 在 `status='active'` 上唯一;释放只改状态不删行 |
+| `ops.ebay_calls` | 一次对 eBay 的写调用 | **流水**,见下 |
+
+### catalog.ebay_listings(刊登登记簿)
+
+一张表承担三件事,避免三处各记一份对不上:
+
+- **SKU 身份**:`sku` 是 eBay 自己的码(`E` + 11 位随机,不含 ASIN;与沃尔玛的
+  12 位码是两套,首位就分得开),主键。发码唯一
+  出口 `services/ebay_listings.mint`,抽码与登记同一事务。
+- **产品占用**:`(env, asin)` 在 `status <> 'released'` 上唯一 —— 一个产品在 eBay
+  全平台同时只有一行,换账号也撞。**被 eBay 拒绝(`rejected`)的行照样占着**:
+  同一个产品不会被换个账号自动再试,要重上由人工释放。
+- **进度与已发送值**:`status`、`offer_id`、`listing_id`,以及最近一次**确认送达**
+  的 `sent_price` / `sent_qty`(同步工作流拿它算差异)。
+
+`status` 只有确认过的阶段:`reserved → item_ok → offer_ok → published`,外加
+`rejected`(终态)与 `released`(只有人工命令能写)。**「结果不明」不是这里的
+状态**,它记在 `ops.ebay_calls`。行永不 DELETE。
+
+账号已用容量 = 该账号 `reserved / item_ok / offer_ok / published` 的行数
+(`registry.ebay.LISTING_CAPACITY_STATUSES`)。
+
+### ops.ebay_calls(写操作流水)
+
+每次写调用**之前**先落一行(`status='pending'`),请求真正发出前写
+`post_started_at`,拿到响应后落定:
+
+| 状态 | 含义 | 能否重发 |
+|---|---|---|
+| `pending` 且 `post_started_at` 为空 | 确定没发出 | 可以直接重发 |
+| `pending` 且 `post_started_at` 有值 | 发出去了没拿到响应,**结果不明** | 不许重发,等对账 |
+| `success` / `failed` | eBay 给了结论(`failed` 留错误码与原文) | — |
+| `no_verdict` | 对账也读不到 | 不许重发,等人看 |
+
+「还在途吗」只有一个判据:该 SKU 有 `pending` / `no_verdict` 的流水行
+(`registry.ebay.CALL_OPEN_STATUSES`)。首次落定即定稿,落定的 UPDATE 带旧状态条件。
+
+类目树、类目属性、类目映射的表随对应工作流那一步再加。

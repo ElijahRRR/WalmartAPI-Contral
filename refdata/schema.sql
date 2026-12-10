@@ -2222,3 +2222,151 @@ CREATE TABLE IF NOT EXISTS audit.replay_results (
     created_at        timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (run_tag, asin)
 );
+
+
+-- ══ eBay 扩展 开始 ═══════════════════════════════════════════════════
+-- 设计:docs/ebay_design.md §五。隔离原则:eBay 的东西全部是新表,**本段不动
+-- 任何已有的表、索引、视图**;eBay 代码的写入 SQL 也只碰本段建的这些表
+-- (守门:tests/test_ebay_isolation.py、tests/test_ebay_schema.py)。
+-- 表名清单的唯一出处是 registry/ebay.py 的 TABLES,加表时两边一起改。
+-- 所有带数据的表都有 env 列:沙箱的行不许占住生产的位置。
+
+-- 令牌单独一个 schema。db_init 给只读角色的授权只覆盖
+-- catalog/listing/orders/ops/audit,放在外面只读角色就读不到,不必改 db_init。
+CREATE SCHEMA IF NOT EXISTS ebay_auth;
+
+-- 令牌(设计 §4.4)。一行 = 一个应用在一个环境下的一枚令牌。
+-- 卖家令牌:account = 卖家账号名,存长期令牌(refresh)与当前短期令牌(access)。
+-- 应用令牌:没有卖家,account = 空串,只有短期令牌。
+-- ⚠ 刷新响应里**没有** refresh_token:刷新时的 UPDATE 不许带这一列,否则写空。
+CREATE TABLE IF NOT EXISTS ebay_auth.ebay_tokens (
+    app                text NOT NULL,             -- 开发者应用名(飞书 eBay 应用表)
+    account            text NOT NULL DEFAULT '',  -- 卖家账号名;应用令牌为空串
+    env                text NOT NULL,             -- sandbox / production
+    token_kind         text NOT NULL,             -- user / application
+    scopes             text NOT NULL,             -- 这枚令牌的授权范围(排序后空格连接)
+    access_token       text,
+    access_expires_at  timestamptz,
+    refresh_token      text,
+    refresh_expires_at timestamptz,
+    updated_at         timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (app, account, env, token_kind)
+);
+
+-- 每日调用计数(设计 §4.5)。上限在 registry/ebay.py 的 QUOTAS;
+-- day 是配额日(registry.ebay.quota_day),不是数据库所在时区的日期。
+CREATE TABLE IF NOT EXISTS ops.ebay_api_usage (
+    app    text NOT NULL,
+    env    text NOT NULL,
+    bucket text NOT NULL,              -- 接口族
+    day    date NOT NULL,
+    calls  integer NOT NULL DEFAULT 0,
+    PRIMARY KEY (app, env, bucket, day)
+);
+
+-- 账号在 eBay 侧的户口(设计 §5.1)。启用、所属应用、容量这些**配置**在飞书
+-- 账号表;这里只存程序从 eBay 拿回来或自己建出来的东西。
+CREATE TABLE IF NOT EXISTS catalog.ebay_accounts (
+    account                 text NOT NULL,
+    env                     text NOT NULL,
+    app                     text NOT NULL,
+    marketplace_id          text NOT NULL DEFAULT 'EBAY_US',
+    payment_policy_id       text,
+    return_policy_id        text,
+    fulfillment_policy_id   text,
+    merchant_location_key   text,
+    opted_in_at             timestamptz,   -- 业务政策开通时刻
+    privileges_json         jsonb,         -- 权限与额度,eBay 响应原样
+    privileges_sampled_at   timestamptz,
+    health                  text,          -- alive / revoked;NULL = 没探过
+    health_checked_at       timestamptz,
+    created_at              timestamptz NOT NULL DEFAULT now(),
+    updated_at              timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (account, env)
+);
+
+-- 刊登登记簿(设计 §5.2)。一张表承担三件事:SKU 身份、产品占用、进度与
+-- 最近一次**确认送达**的价格数量。行永不 DELETE;释放只有人工命令能写。
+-- status 只有确认过的阶段:reserved → item_ok → offer_ok → published,
+-- 以及 rejected(eBay 明确拒绝,终态)、released(人工释放)。
+-- 「结果不明」不是这里的状态,它记在 ops.ebay_calls。
+CREATE TABLE IF NOT EXISTS catalog.ebay_listings (
+    sku             text PRIMARY KEY,       -- eBay 自己的码:E + 11 位随机,不含 ASIN
+    env             text NOT NULL,
+    account         text NOT NULL,
+    marketplace_id  text NOT NULL DEFAULT 'EBAY_US',
+    asin            text NOT NULL,
+    upc             text,                   -- 从 UPC 池领的号(池里的归属键是 (account, asin))
+    brand_key       text,
+    category_id     text,
+    status          text NOT NULL DEFAULT 'reserved',
+    offer_id        text,
+    listing_id      text,
+    payload_sig     text,                   -- 「标题 + 落地属性」签名,同载荷检测用
+    attempts        integer NOT NULL DEFAULT 0,
+    last_error      jsonb,                  -- 最近一次失败的错误码与原文
+    sent_price      numeric(12, 2),         -- 最近一次确认送达的价格
+    sent_qty        integer,                -- 最近一次确认送达的数量
+    sent_at         timestamptz,
+    workflow        text,                   -- 占位的工作流
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    published_at    timestamptz,
+    updated_at      timestamptz NOT NULL DEFAULT now(),
+    released_at     timestamptz,
+    released_reason text
+);
+-- 产品占用:一个产品在 eBay 全平台同时只有一行,换账号也撞。
+CREATE UNIQUE INDEX IF NOT EXISTS ebay_listings_asin_live_uidx
+    ON catalog.ebay_listings (env, asin) WHERE status <> 'released';
+-- 账号容量计数、同步选行。
+CREATE INDEX IF NOT EXISTS ebay_listings_account_idx
+    ON catalog.ebay_listings (env, account, status);
+-- 同载荷检测。
+CREATE INDEX IF NOT EXISTS ebay_listings_sig_idx
+    ON catalog.ebay_listings (env, account, payload_sig) WHERE payload_sig IS NOT NULL;
+
+-- 品牌归属(设计 §5.3):一个品牌在 eBay 同时只归一个账号。
+CREATE TABLE IF NOT EXISTS catalog.ebay_brand_claims (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    env             text NOT NULL,
+    brand_key       text NOT NULL,          -- services/brand_key 的归一键
+    account         text NOT NULL,
+    status          text NOT NULL DEFAULT 'active',   -- active / released
+    workflow        text,
+    claimed_at      timestamptz NOT NULL DEFAULT now(),
+    released_at     timestamptz,
+    released_reason text
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ebay_brand_claims_active_uidx
+    ON catalog.ebay_brand_claims (env, brand_key) WHERE status = 'active';
+
+-- 写操作流水(设计 §6.4)。**每次写调用前先落一行**,请求真正发出前再写
+-- post_started_at,拿到响应后落定。
+--   pending 且 post_started_at 为空 = 确定没发出,可以直接重发;
+--   pending 且 post_started_at 有值 = 发出去了没拿到响应,结果不明,不许重发;
+--   success / failed = eBay 给了结论;no_verdict = 对账也读不到,等人看。
+-- 首次落定即定稿,落定的 UPDATE 要带旧状态条件。
+CREATE TABLE IF NOT EXISTS ops.ebay_calls (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    env             text NOT NULL,
+    account         text NOT NULL,
+    sku             text NOT NULL,
+    step            text NOT NULL,          -- item_put / offer_create / offer_publish / price_qty
+    status          text NOT NULL DEFAULT 'pending',
+    batch_id        text,                   -- 批量调用同批同值
+    target          jsonb,                  -- 这次要送达的值(price_qty:价格与数量)
+    workflow        text,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    post_started_at timestamptz,
+    finished_at     timestamptz,
+    http_status     integer,
+    error_ids       text[],                 -- eBay 错误码
+    raw             jsonb,                  -- eBay 响应原文(截断)
+    settled_by      text,                   -- response / reconcile / manual
+    close_basis     text                    -- 落定的事实依据(人话)
+);
+CREATE INDEX IF NOT EXISTS ebay_calls_sku_idx ON ops.ebay_calls (sku, id DESC);
+-- 「还在途吗」的选行面:未落定的行。
+CREATE INDEX IF NOT EXISTS ebay_calls_open_idx
+    ON ops.ebay_calls (env, account, step) WHERE status IN ('pending', 'no_verdict');
+-- ══ eBay 扩展 结束 ═══════════════════════════════════════════════════

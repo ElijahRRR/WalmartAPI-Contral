@@ -256,6 +256,23 @@ ACCOUNTS = Bitable(
 )
 
 
+# 一行 = 一个账号的一个落地价区间及其倍率(一个账号有几个区间就有几行)。
+# 区间由所有者在表里自己定:「落地价起」≤ 落地价 <「落地价止」;「落地价止」留空
+# 表示以上不封顶。程序会核对每个账号的区间从 0 起、首尾相接、最后一行不封顶,
+# 所以结构上没有缺口(所有者 2026-12-10:不存在出界的情况)。
+PRICING = Bitable(
+    name="eBay 定价表",
+    app_token=_EBAY_APP_TOKEN,
+    table_id=os.environ.get("FEISHU_EBAY_PRICING_TABLE_ID", ""),
+    fields=SimpleNamespace(
+        account="账号",
+        low="落地价起",
+        high="落地价止",               # 留空 = 不封顶
+        multiplier="倍率",             # 2.5 / 250% 都认
+    ),
+)
+
+
 def accounts_snapshot_file() -> Path:
     """输入:无 → 输出:eBay 应用与账号的本地快照路径(含密钥,写入后 chmod 600,不进 git)。"""
     return paths.cache_dir() / "ebay_accounts_snapshot.json"

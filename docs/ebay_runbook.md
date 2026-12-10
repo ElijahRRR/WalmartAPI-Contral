@@ -125,7 +125,54 @@ EBAY_ENV=sandbox python cli.py ebay_account_health -p account=<账号名>
 | 网络未达 | 直连出口不通 | 本机网络 |
 | 其他 | 以上都不是 | 日志全文 |
 
-## 六、定价表
+## 六、开通账号(每个账号一次)
+
+eBay 规定:用接口上架之前,卖家要先开通「业务政策」,并且每条刊登都要带付款、退货、
+物流三份政策和一个发货仓位。这一步把它们建好,编号记进账号户口。
+
+要先定好这几个经营上的值(**程序不替你定默认值,少一个就报缺什么**):
+
+| 参数 | 含义 | 例 |
+|---|---|---|
+| `handling_days` | 处理时效:买家付款后几个工作日内发货 | `2` |
+| `shipping_service` | 物流服务码(eBay 预定义的 shippingServiceCode) | 见下 |
+| `shipping_carrier` | 承运商码(可选) | |
+| `returns_accepted` | 是否接受退货:`1` 或 `0` | `1` |
+| `return_days` | 退货期限(天);接受退货时必填 | `30` |
+| `return_payer` | 退货运费谁付:`BUYER` 或 `SELLER`;接受退货时必填 | `BUYER` |
+| `ship_from_zip` | 发货地邮编 | |
+| `ship_from_country` | 发货地国家,两位国家码 | `US` |
+| `immediate_pay` | 是否要求立即付款(可选;不给就按 eBay 自己的缺省) | |
+
+物流服务码必须是 eBay 认识的值。官方说明:完整清单要用 Trading API 的
+`GeteBayDetails`(`DetailName=ShippingServiceDetails`)取;在 eBay 卖家后台手工建一份
+物流政策时下拉框里选的服务,对应的也是这些码。填错了 eBay 会拒绝,摘要里会原样
+带出它的报错。
+
+```
+EBAY_ENV=sandbox python cli.py ebay_bootstrap_account --dry-run -p account=<账号名> \
+    -p handling_days=2 -p shipping_service=<物流服务码> \
+    -p returns_accepted=1 -p return_days=30 -p return_payer=BUYER \
+    -p ship_from_zip=<邮编> -p ship_from_country=US
+```
+
+**先空跑**:它只读 eBay,告诉你每一项是「已有且一致」还是「将新建」,并打印将要
+发出的请求体。确认后去掉 `--dry-run` 真跑。
+
+要知道的几点:
+
+- **开通业务政策可能要等**。eBay 处理开通申请最长 24 小时。第一次跑如果提示
+  「等 eBay 开通业务政策」,过一阵用同样的参数重跑即可。
+- **可以放心重跑**。每一项都是先查后建:政策按名字查(名字固定为
+  `Standard payment` / `Standard returns` / `Free standard shipping`),仓位按键
+  `main` 查。查到且条款一致就直接采用,不会建出第二套。
+- **已有同名但条款不同**:程序不改 eBay 上现有的、也不采用它,只报出差在哪。要么
+  按现有条款的参数重跑,要么在 eBay 后台把那份政策改成想要的再重跑。
+- **仓位的邮编和国家建好后不能改**(eBay 的规定)。
+- 结果不明(建的时候超时等)不会重发,程序当场按名字反查一次;还查不到就如实报
+  「结果不明」,稍后重跑会再查。
+
+## 七、定价表
 
 在同一个多维表格里再建一张 **eBay 定价表**(一行 = 一个账号的一个落地价区间):
 
@@ -154,11 +201,11 @@ EBAY_ENV=sandbox python cli.py ebay_account_health -p account=<账号名>
 FEISHU_EBAY_PRICING_TABLE_ID=<eBay 定价表的 table_id>
 ```
 
-## 七、上架
+## 八、上架
 
-前提(缺哪一步,上架会拦下并说明缺什么):账号已授权(第四节);账号户口里有三份
-政策与发货仓位(`ebay_bootstrap_account`,**这条工作流还没写**,见第九节);类目树
-已同步、要上的类目已放行到「高」并同步了属性;定价表已填。
+前提(缺哪一步,上架会拦下并说明缺什么):账号已授权(第四节);账号已开通
+(第六节,户口里有三份政策与发货仓位);类目树已同步、要上的类目已放行到「高」
+并同步了属性;定价表已填(第七节)。
 
 ```
 EBAY_ENV=sandbox python cli.py ebay_list_new --dry-run                    # 先看
@@ -181,7 +228,7 @@ EBAY_ENV=sandbox python cli.py ebay_list_new -p account=<账号名> -p limit=10
 | 结局 | 含义 | 之后 |
 |---|---|---|
 | 发布 | 三步走完,拿到 listing 编号 | 完成 |
-| 结果不明 | 请求发出去了,没拿到可读的响应 | **不会重发**;跑第八节对账 |
+| 结果不明 | 请求发出去了,没拿到可读的响应 | **不会重发**;跑第九节对账 |
 | 被拒 | eBay 明确拒绝,或内容被 eBay 目录改写,或重试用尽 | 不再自动上;原因在摘要与登记簿的 `last_error` 里 |
 | 下轮再试 | eBay 自己的系统类错误 | 下一轮接着走;同一条最多 3 次 |
 
@@ -189,7 +236,7 @@ EBAY_ENV=sandbox python cli.py ebay_list_new -p account=<账号名> -p limit=10
 一个账号,第一行点名。出口连不上的账号会在全部账号跑完后再补试一遍。一个账号
 连续 3 条结果不明也会停下 —— 先对账,查清楚再继续。
 
-## 八、对账
+## 九、对账
 
 ```
 EBAY_ENV=sandbox python cli.py ebay_reconcile --dry-run       # 只查,不落定
@@ -206,12 +253,9 @@ EBAY_ENV=sandbox python cli.py ebay_reconcile [-p account=<账号名>]
 
 对账只读 eBay,自己不补交任何东西。
 
-## 九、要知道的几件事
+## 十、要知道的几件事
 
-- **还没写的部分**:`ebay_bootstrap_account`(给账号建付款 / 退货 / 物流三份政策和
-  发货仓位)要等三个业务值定下来(处理时效、退货条款、发货地)。在它写好之前,
-  账号户口里没有政策与仓位,`ebay_list_new` 真跑会被拦下并写明缺什么;空跑可以
-  照常看选品。价格与库存同步(`ebay_sync`)也还没写。
+- **还没写的部分**:价格与库存同步(`ebay_sync`)。
 - **令牌存在数据库里**(`ebay_auth.ebay_tokens`),不在飞书、不在 git。只读角色读不到这张表。
 - **数据库备份里包含这些令牌。** 好处是恢复数据库后不用让几十个账号重新授权;
   代价是备份文件要当密钥保管(与 `.env` 同等对待),不要随手外传。

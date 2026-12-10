@@ -402,6 +402,43 @@ def set_privileges(account: dict, privileges: dict) -> None:
                                           json.dumps(privileges, ensure_ascii=False)))
 
 
+_SETUP_COLS = ("payment_policy_id", "return_policy_id", "fulfillment_policy_id",
+               "merchant_location_key")
+
+_SQL_SET_SETUP = f"""
+INSERT INTO {ebay.ACCOUNTS_TABLE} AS a (account, env, app, marketplace_id, opted_in_at,
+    payment_policy_id, return_policy_id, fulfillment_policy_id, merchant_location_key)
+VALUES (%(account)s, %(env)s, %(app)s, %(marketplace)s,
+        CASE WHEN %(opted_in)s THEN now() END,
+        %(payment_policy_id)s, %(return_policy_id)s, %(fulfillment_policy_id)s,
+        %(merchant_location_key)s)
+ON CONFLICT (account, env) DO UPDATE SET
+    app = EXCLUDED.app,
+    opted_in_at = coalesce(a.opted_in_at, EXCLUDED.opted_in_at),
+    payment_policy_id = coalesce(EXCLUDED.payment_policy_id, a.payment_policy_id),
+    return_policy_id = coalesce(EXCLUDED.return_policy_id, a.return_policy_id),
+    fulfillment_policy_id = coalesce(EXCLUDED.fulfillment_policy_id, a.fulfillment_policy_id),
+    merchant_location_key = coalesce(EXCLUDED.merchant_location_key, a.merchant_location_key),
+    updated_at = now()
+"""
+
+
+def set_setup(account: dict, *, opted_in: bool = False, **ids) -> None:
+    """输入:账号 dict + 这次确认到的开通结果 → 输出:无(写进户口)。
+
+    `ids` 只收三份政策 id 与仓位键;**没给的不动**(不会把已有的值抹成空)。
+    `opted_in=True` 只在 eBay 确认业务政策已开通时传,首次开通时刻只记一次。
+    只在 eBay 明确确认(建成,或查到已有且条款一致)之后调。
+    """
+    unknown = set(ids) - set(_SETUP_COLS)
+    assert not unknown, unknown
+    params = {"account": account["name"], "env": account["env"], "app": account["app"],
+              "marketplace": account["marketplace"], "opted_in": bool(opted_in),
+              **{c: ids.get(c) for c in _SETUP_COLS}}
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_SQL_SET_SETUP, params)
+
+
 _SQL_ROW = f"""
 SELECT payment_policy_id, return_policy_id, fulfillment_policy_id, merchant_location_key
 FROM {ebay.ACCOUNTS_TABLE} WHERE account = %s AND env = %s

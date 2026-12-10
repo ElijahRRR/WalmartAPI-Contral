@@ -24,6 +24,7 @@ _NEEDED = {
         "getFulfillmentPolicies", "createFulfillmentPolicy",
         "getPaymentPolicies", "createPaymentPolicy",
         "getReturnPolicies", "createReturnPolicy",
+        "getFulfillmentPolicyByName", "getPaymentPolicyByName", "getReturnPolicyByName",
     },
     "commerce_taxonomy_v1_oas3.json": {
         "getDefaultCategoryTreeId", "getCategoryTree",

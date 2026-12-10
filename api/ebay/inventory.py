@@ -178,3 +178,40 @@ def bulk_update_price_quantity(ctx: dict, requests: list[dict]) -> list[dict]:
             f"{_client.VENDOR}返回 {resp.status} 但改价改库存的逐条结果读不懂"
             f"({ctx.get('name')}):{str(resp.data)[:200]}")
     return [r for r in rows if isinstance(r, dict)]
+
+
+# ── 发货仓位 ─────────────────────────────────────────────────────────
+
+def get_inventory_location(ctx: dict, key: str) -> dict | None:
+    """getInventoryLocation:`GET /location/{merchantLocationKey}`。
+
+    输入:账号 dict + 仓位键 → 输出:InventoryLocationResponse 原样;eBay 明确说没有
+    (404,或 400 带 25805「Not Found」)时返回 None。别的失败原样抛。
+    """
+    try:
+        data = _client.call(ctx, "GET", ebay.INVENTORY, f"/location/{_seg(key)}").data
+    except _client.EbayApiError as e:
+        if e.status == 404 or (e.status == 400 and ebay.ERR_LOCATION_NOT_FOUND in e.error_ids):
+            return None
+        raise
+    if not isinstance(data, dict) or not data.get("merchantLocationKey"):
+        raise _client.EbayUnreadableError(
+            f"{_client.VENDOR}返回 200 但仓位读不懂({ctx.get('name')} {key}):{str(data)[:200]}")
+    return data
+
+
+def create_inventory_location(ctx: dict, key: str, body: dict) -> bool:
+    """createInventoryLocation:`POST /location/{merchantLocationKey}`,成功码只有 204。
+
+    输入:账号 dict + 仓位键 + InventoryLocationFull 请求体 → 输出:True = 建成;
+    False = eBay 说这个键已经存在(409,或 400 带 25803「already exists」)。
+    规范:仓位键与地址「once set, these values can not be changed」。
+    """
+    try:
+        _client.call(ctx, "POST", ebay.INVENTORY, f"/location/{_seg(key)}", json_body=body,
+                     ok=(204,))
+    except _client.EbayApiError as e:
+        if e.status == 409 or (e.status == 400 and ebay.ERR_ALREADY_EXISTS in e.error_ids):
+            return False
+        raise
+    return True

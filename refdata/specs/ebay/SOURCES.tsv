@@ -1,6 +1,10 @@
 # eBay 官方 OpenAPI 规范原件。从 developer.ebay.com 下载,不手改;换版时整份替换并更新本表。
 # 用途:测试据此核对端点是否存在、校验请求体(与 refdata/specs 下沃尔玛规范同一做法)。
+# guide_*.html 是官方指南页的原样存档:接口规范 JSON 里有几个枚举取值只写了
+#   「refer to eBay API documentation」而没列出来,这些取值以指南页里的原文与请求示例为准。
 file	info_version	fetched	sha256	url
 commerce_taxonomy_v1_oas3.json	v1.1.1	2026-12-10	294c327d8484b172d81c29a23e3ab6c28f4ba679bdb7d7c1dca4df901574a14d	https://developer.ebay.com/api-docs/master/commerce/taxonomy/openapi/3/commerce_taxonomy_v1_oas3.json
 sell_account_v1_oas3.json	v1.9.3	2026-12-10	3f04cf1fd7c80160312d68be5afd7d0de00eb57fd32d508cbb5eeec526b8bfbb	https://developer.ebay.com/api-docs/master/sell/account/openapi/3/sell_account_v1_oas3.json
 sell_inventory_v1_oas3.json	1.18.5	2026-12-10	070e35efbc1e6b0c67c702d3bd9d8a4fb5046bcd948dca7170f1bc33d5a36a46	https://developer.ebay.com/api-docs/master/sell/inventory/openapi/3/sell_inventory_v1_oas3.json
+guide_business_policies.html	(官方指南页)	2026-12-10	4b07f24e14245365197cd4bf8dbd0de288365ba9acaaff8b8972f89d95f6a4d0	https://developer.ebay.com/api-docs/sell/static/seller-accounts/business-policies.html
+guide_worldwide_shipping.html	(官方指南页)	2026-12-10	d611744d9f4f59a92421e604269074c7ab312f9be3cd70e6ab470b25f286a265	https://developer.ebay.com/api-docs/sell/static/seller-accounts/ht_shipping-worldwide.html

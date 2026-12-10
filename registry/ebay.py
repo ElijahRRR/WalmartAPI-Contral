@@ -421,3 +421,35 @@ RECONCILE_CONFIRM_SECONDS = 5
 # 一个账号连续这么多条提交结果不明,本轮就停掉它:结果不明的提交占着位、占着 UPC 且
 # 不许回收,出口或 eBay 有问题时接着发只会越积越多。本仓自己的运行参数。
 UNKNOWN_STREAK_STOP = 3
+
+# ── 账号开通(设计 §二 ebay_bootstrap_account;2026-12-10 加)─────────────
+#
+# 每个取值后面注明出处;tests/test_ebay_bootstrap.py 直接读原件核对。
+# 接口规范 JSON 对其中几个枚举只写了「refer to eBay API documentation」而没列值,
+# 这几个以存档的官方指南页为准(refdata/specs/ebay/guide_*.html)。
+
+# 官方指南 business-policies:"you must opt-in to the SELLING_POLICY_MANAGEMENT
+# seller program using the optInToProgram call"。
+PROGRAM_SELLING_POLICY = "SELLING_POLICY_MANAGEMENT"
+# sell_account 规范 ReturnPolicyRequest.categoryTypes:"must be set to
+# ALL_EXCLUDING_MOTORS_VEHICLES for return business policies";三份政策统一用它。
+CATEGORY_TYPE_ALL = "ALL_EXCLUDING_MOTORS_VEHICLES"
+TIME_UNIT_DAY = "DAY"                 # 规范 ReturnPolicyRequest.returnPeriod:"set unit to DAY"
+SHIP_COST_FLAT = "FLAT_RATE"          # 规范 ShippingOption.costType:"FLAT_RATE ... or CALCULATED"
+SHIP_OPTION_DOMESTIC = "DOMESTIC"     # 官方指南 ht_shipping-worldwide 的请求示例
+RETURN_PAYERS = ("BUYER", "SELLER")   # 规范 returnShippingCostPayer:"either BUYER or SELLER"
+POLICY_NAME_MAX = 64                  # 规范各 *PolicyRequest.name:"Max length: 64"
+LOCATION_KEY_MAX = 36                 # sell_inventory 规范 merchantLocationKey:"Max length: 36"
+
+# 错误码(各操作的 x-response-codes)。
+ERR_ACCOUNT_NOT_FOUND = "20404"       # get*PolicyByName 400:"{fieldName} not found."
+ERR_ALREADY_EXISTS = "25803"          # optInToProgram 409 / createInventoryLocation 400:"{fieldName} already exists."
+ERR_LOCATION_NOT_FOUND = "25805"      # getInventoryLocation 400:"{fieldName} Not Found."
+
+# 本仓自己起的名字(不是 eBay 的规定)。**政策名就是可重入的凭据**:规范写明同一站点内
+# 政策名唯一,开通时先按名字查、查不到才建,所以这三个名字定了就别改 —— 改了会给
+# 已开通的账号再建一套。名字只有卖家自己在后台看得到。
+POLICY_NAMES = {"payment": "Standard payment", "return": "Standard returns",
+                "fulfillment": "Free standard shipping"}
+POLICY_KINDS = ("payment", "return", "fulfillment")
+LOCATION_KEY = "main"

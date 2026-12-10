@@ -2,8 +2,11 @@
 
 import contextlib
 import copy
+import pathlib
 import re
 from datetime import date as _date
+
+import pytest
 
 from api import feeds, feishu, inventory as inv_api, prices
 from registry import resources
@@ -113,7 +116,8 @@ class _DelConn(_Conn):
     """删除链假连接:偏移件与「连续无货/渠道不符」两条 SQL **列数不同**。
 
     ⚠ 2026-08-25 之前两条都返 5 列,测试就用一份 rows 喂两边 —— 那是巧合不是
-    契约。渠道维加进来之后 LONG_OOS 返 7 列,共用一份 rows 会当场 ValueError
+    契约。渠道维(2026-08-25)与二手维(2026-09-14)加进来之后 LONG_OOS 返 8 列,
+    共用一份 rows 会当场 ValueError
     (这次就是这么发现的),而列数万一又撞上就会**静默错位**。按 SQL 分开给。
     """
 
@@ -128,7 +132,8 @@ class _DelConn(_Conn):
 def _row(store="T1", sku="B0A", name="Steel Cup", pt="Cups", upc="012345678905",
          wm_price=20.0, avail_qty=10, amz_price=10.0, stock_count=7,
          delivery_days=3, slow=None, fulfillment="FBM", shipping=0.0,
-         outcome="ok", stock_status="In Stock", stock_state="in_stock"):
+         outcome="ok", stock_status="In Stock", stock_state="in_stock",
+         offer_condition="N/A"):
     """一行在线商品夹具(**dict,与 _rows 的真实产出同形**)。
 
     ⚠ 2026-08-16 从元组改成 dict:SQL 加了 outcome/stock_status/stock_state 三列,
@@ -143,7 +148,10 @@ def _row(store="T1", sku="B0A", name="Steel Cup", pt="Cups", upc="012345678905",
                     else {"title": "ACME Steel Cup", "brand": "ACME"},
             "fulfillment": fulfillment, "shipping": shipping,
             "outcome": outcome, "stock_status": stock_status,
-            "stock_state": stock_state}
+            "stock_state": stock_state,
+            # 缺省 N/A = **未知,不是全新**(采集契约:全新品的 buybox 不写品相)。
+            # 判据「未采到不算二手」正是靠这个缺省值在全部既有用例里被钉住
+            "offer_condition": offer_condition}
 
 
 _MULTS = {"T1": {"fbm_range1": "200%", "fbm_range2": "200%"}}
@@ -200,6 +208,70 @@ def test_inventory_intents_unknown_stock_goes_zero(monkeypatch):
     out = {i["sku"]: i["new"] for i in mi.inventory_intents(rows)}
     assert out == {"B0SYNC": 7, "B0OOS": 0, "B0UNKNOWN": 0, "B0LEAD9": 0,
                    "B0LEAD8": 0, "B0LEAD7": 50}
+
+
+def test_inventory_threshold_applies_to_every_store_and_cap_to_its_store():
+    """门槛决定卖不卖,最大库存决定卖多少(所有者定稿 2026-09-25):
+    亚马逊 <5 写 0,**所有店**(「库存维护也需要门槛5」—— 此前 1~4 件照写原数);
+    过了门槛写 min(亚马逊库存, 本店最大库存 N),没设 N 照原数。清零判据
+    (缺货/渠道/货期…)照旧排在前面。换算与上架同一个函数 `store_limits.stock_for`。"""
+    caps = {"T_CAP3": 3, "T_CAP20": 20}
+    rows = [
+        _row(store="T_FREE", sku="B0FOUR", avail_qty=4, stock_count=4),
+        _row(store="T_FREE", sku="B0FIVE", avail_qty=9, stock_count=5),
+        _row(store="T_CAP3", sku="B0BIG", avail_qty=50, stock_count=50),
+        _row(store="T_CAP3", sku="B0AT3", avail_qty=3, stock_count=99),  # 已是 3
+        _row(store="T_CAP3", sku="B0FOUR3", avail_qty=3, stock_count=4),
+        _row(store="T_CAP20", sku="B0TWELVE", avail_qty=20, stock_count=12),
+        _row(store="T_CAP20", sku="B0NULL", avail_qty=20, stock_count=None),
+        _row(store="T_CAP3", sku="B0OOS", avail_qty=3, stock_count=50,
+             stock_state="out_of_stock"),
+    ]
+    got = {i["sku"]: (i["new"], i["code"])
+           for i in mi.inventory_intents(rows, stock_caps=caps)}
+    assert got == {
+        "B0FOUR": (0, store_limits.QTY_BELOW_MIN),     # 没设 N 的店也卡门槛
+        "B0FIVE": (5, ""),                             # 没设 N:原样跟随
+        "B0BIG": (3, store_limits.QTY_CAPPED),         # 50 → 3
+        "B0FOUR3": (0, store_limits.QTY_BELOW_MIN),    # 4 件:过不了门槛
+        "B0TWELVE": (12, ""),                          # 12 < 20:写 12,不是 0
+        "B0NULL": (0, store_limits.QTY_NO_COUNT),
+        "B0OOS": (0, "out_of_stock"),                  # 清零判据在前
+    }
+    reasons = {i["sku"]: i["reason"]
+               for i in mi.inventory_intents(rows, stock_caps=caps)}
+    assert reasons["B0BIG"] == "按本店最大库存 3 写(亚马逊 50)"
+    assert reasons["B0FOUR"] == "亚马逊库存 4 低于门槛 5"
+    # 不传上限 = 不限(直接调本函数的排查不会静默拿到一份飞书读)
+    assert {i["sku"]: i["new"] for i in mi.inventory_intents(rows)}["B0AT3"] == 99
+
+
+def test_collect_all_reads_store_caps_once_for_the_amz_inventory_provider(
+        monkeypatch):
+    """「最大库存」只给跟随亚马逊的库存 provider;跟卖铺货与 stockzero 不受管
+    (所有者定稿 2026-09-25「跟卖不管」)。"""
+    conn = _Conn()
+    reads, seen = [], {}
+    monkeypatch.setattr(mi.store_limits, "stock_caps",
+                        lambda: reads.append(1) or {"T1": 3})
+    monkeypatch.setattr(mi.store_limits, "price_multipliers", lambda: {})
+    monkeypatch.setattr(st, "store_channels", lambda: {})
+    monkeypatch.setattr(mi, "_rows", lambda *a, **k: [])
+    monkeypatch.setattr(mi, "delete_intents", lambda *a, **k: [])
+    monkeypatch.setattr(mi, "title_intents", lambda rows: [])
+    monkeypatch.setattr(mi, "price_intents", lambda rows, m: [])
+
+    def inv(rows, mn=None, store_channels=None, stock_caps=None):
+        seen["caps"] = stock_caps
+        return []
+
+    monkeypatch.setattr(mi, "inventory_intents", inv)
+    monkeypatch.setattr(mi, "zero_intents", lambda c, sz, mn=None, only=None: [])
+    monkeypatch.setattr(mi, "match_inventory_intents",
+                        lambda c, sz, mn=None, only=None: [])
+    monkeypatch.setattr(mi, "drop_recent", lambda c, i: (i, 0))
+    mi.collect_all(conn, [])
+    assert reads == [1] and seen["caps"] == {"T1": 3}
 
 
 def test_channel_mismatch_zeroes_the_inventory(monkeypatch):
@@ -314,7 +386,8 @@ def test_long_oos_live_cte_carries_the_identity_key():
     assert "o.asin = live.sku" not in q
     assert "GROUP BY live.store, live.sku, live.asin, live.want" in q
     # 最终输出仍是 (store, sku, …):身份键只用来接快照,不外泄
-    assert "SELECT store, sku, obs, first_seen, last_seen, wrong_ch_obs, want" in q
+    assert ("SELECT store, sku, obs, first_seen, last_seen, wrong_ch_obs, "
+            "want, used_obs" in q)
 
 
 def test_variant_offset_intents_gates_and_store_cap(monkeypatch):
@@ -374,7 +447,7 @@ def test_long_oos_delete_sql_guards():
     # 2. 至少一条**明确**卖不了的观测(缺货 或 确定是另一个渠道)
     #    ——防"15 天全是 unknown(采不全)"被当成缺货
     assert "stock_state = 'out_of_stock'" in q
-    assert "oos_obs + wrong_ch_obs > 0" in q
+    assert "oos_obs + wrong_ch_obs + used_obs > 0" in q
     # 3. 窗口两端都有观测——防"两头各采一次、中间断 13 天"被当连续
     assert "interval '36 hours'" in q and "last_seen >= now()" in q
     # 降级采集的 fast 段基本是空的,拿它判缺货是冤案
@@ -410,7 +483,7 @@ def test_long_oos_window_is_evaluated_per_channel():
 
 def test_long_oos_intents_carry_reason(monkeypatch):
     out = mi.delete_intents(
-        _DelConn(oos=[("T1", "B0DEAD", 15, None, None, 0, "")]), [],
+        _DelConn(oos=[("T1", "B0DEAD", 15, None, None, 0, "", 0)]), [],
         oos_days=15)
     assert [(i["sku"], i["code"], i["label"]) for i in out] == [
         ("B0DEAD", "连续无货15天", "删除(连续无货15天)")]
@@ -421,13 +494,161 @@ def test_long_oos_intents_carry_reason(monkeypatch):
 def test_wrong_channel_delete_has_its_own_reason_code(monkeypatch):
     """渠道不符走到头 ≠ 货源断了:原因码分开,删除预览按码分组才说得清。"""
     out = mi.delete_intents(
-        _DelConn(oos=[("T1", "B0WRONG", 15, None, None, 12, "FBA"),
-                      ("T1", "B0DEAD", 15, None, None, 0, "FBA")]), [],
+        _DelConn(oos=[("T1", "B0WRONG", 15, None, None, 12, "FBA", 0),
+                      ("T1", "B0DEAD", 15, None, None, 0, "FBA", 0)]), [],
         oos_days=15)
     assert {i["sku"]: i["code"] for i in out} == {
         "B0WRONG": "渠道不符15天", "B0DEAD": "连续无货15天"}
     why = {i["sku"]: i["reason"] for i in out}
     assert "本店渠道(FBA)" in why["B0WRONG"] and "12 次确认为另一渠道" in why["B0WRONG"]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  二手/翻新 offer(所有者定稿 2026-09-14:「对于二手商品,库存设置为 0,
+#  然后沿用 15 天无货就删除的逻辑」;采集侧字段 offer_condition,commit 9c70ce0)
+# ══════════════════════════════════════════════════════════════════════════════
+
+@pytest.mark.parametrize("value, want", [
+    ("Used - Like New", True), ("Used - Very Good", True),
+    ("Used - Good", True), ("Used - Acceptable", True),
+    ("Open Box", True), ("Collectible", True),
+    ("Renewed", True), ("Refurbished", True),
+    ("Used - Fair", True),          # 契约里还没有的新档位:反着写才认得
+    ("N/A", False), ("n/a", False), ("  N/A  ", False),
+    ("", False), (None, False),
+    ("New", False),                 # 契约说不会出现;真出现按字面读,不反判
+])
+def test_used_offer_reads_the_contract_backwards(value, want):
+    """判据**反着写**:除 N/A / 空 / New 之外都算非全新。
+
+    两条理由都在采集契约里:取值域全是非全新的档位;而**全新品也是 N/A 而不是
+    New**(全新 offer 的 buybox 根本不写品相)。所以 N/A = 未知 ≠ 全新。
+    反着写才对新增档位免疫 —— 正着列白名单会静默漏掉 `Used - Fair` 这种,
+    而漏掉的方向是"当成全新继续卖"。
+    """
+    assert mi.used_offer(value) is want
+
+
+def test_unknown_condition_never_counts_as_used():
+    """**方向题**:未采到一律不算二手(与 is_fba、定制品闸同向)。
+
+    反过来写的后果不是少清几条,是无辜商品先被清零、再被 15 天窗口删掉,
+    而删除不可逆。采集侧这个字段 2026-09-14 才上线且自称未经真实页面验证,
+    DOM 变了就会整批返回 N/A —— 那时这条判据是唯一的护栏。
+    """
+    assert mi.classify(offer_condition=None)[0] is None
+    assert mi.classify(offer_condition="N/A")[0] is None
+
+
+def test_used_offer_zeroes_and_outranks_channel_and_oos():
+    """二手 → 清零,且**排在渠道与无货三档之前**(顺序即优先级)。
+
+    三条都命中时动作一样(清零),差别只在原因码,而处置完全不同:二手是
+    "这个 offer 我们根本不该卖",渠道是"这家店做不了这个渠道",缺货是"等回货"。
+    排在后面就会被天天几百条的缺货盖住。
+    """
+    act, code, why = mi.classify(offer_condition="Used - Good",
+                                 channel_bad=True, channel_note="ch",
+                                 stock_state="out_of_stock")
+    assert (act, code) == ("inventory", "used_offer")
+    assert "Used - Good" in why          # 原因列要读得出是哪一档,机器码读不出
+    # 删除仍压过一切:该删的行不该先花配额去清零
+    assert mi.classify(outcome="not_found",
+                       offer_condition="Renewed")[0] == "delete"
+
+
+def test_inventory_provider_zeroes_used_offers():
+    out = mi.inventory_intents([_row(sku="B0USED", offer_condition="Open Box",
+                                     avail_qty=9, stock_count=9)], {})
+    assert [(i["sku"], i["new"], i["code"]) for i in out] == [
+        ("B0USED", 0, "used_offer")]
+    # 对照组:品相未知的行照常按亚马逊库存走,**不被误伤清零**
+    (same,) = mi.inventory_intents(
+        [_row(sku="B0NEW", offer_condition="N/A", avail_qty=0, stock_count=9)], {})
+    assert (same["sku"], same["new"], same["code"]) == ("B0NEW", 9, "")
+
+
+def test_price_provider_refuses_to_reprice_a_used_offer():
+    """二手**不改价** —— 这是 offer_condition 这个字段存在的头号理由。
+
+    采集契约原话:二手 offer 的 current_price 是**二手价**,与全新价不可混用
+    (实例 B0G449YVHD 采到 $20.70,卖家 Amazon Resale)。改价链的落地价正是
+    amz 现价 + 运费,拿二手价 × 全新倍率改线上价,算得出来、看着也正常、
+    没有任何一侧报错 —— 与"配送方式未知就不改价"同一条纪律。
+
+    ⚠ 这条必须单独钉:price_intents 只在 classify 判 **delete** 时才跳过,
+    而二手返回的是 `inventory` —— 只看 delete 拦不住它(本次接线前的真实状态)。
+    """
+    used = _row(sku="B0USED", offer_condition="Used - Very Good",
+                wm_price=40.0, amz_price=10.0)
+    assert mi.price_intents([used], _MULTS) == []
+    # 对照组:同样的价,品相未知 ⇒ 照常改价(证明拦住它的是品相,不是别的)
+    ok = _row(sku="B0OK", offer_condition="N/A", wm_price=40.0, amz_price=10.0)
+    assert [i["sku"] for i in mi.price_intents([ok], _MULTS)] == ["B0OK"]
+
+
+def test_long_oos_window_counts_used_as_unsellable_evidence():
+    """15 天窗口把二手接成**第三类观测**,与渠道那一维同一种改法。
+
+    最容易漏、且漏了不报错的一处:二手 offer 通常是**有货**的,不从
+    `sellable_obs` 里剔掉的话每条观测都算"卖得了",窗口永远熬不满 ⇒
+    清零了却永远删不掉。
+    """
+    q = mi._SQL_LONG_OOS
+    assert "WHERE o.has_stock AND NOT o.is_used" in q    # 二手不算卖得了
+    assert "count(*) FILTER (WHERE o.is_used) AS used_obs" in q
+    assert "oos_obs + wrong_ch_obs + used_obs > 0" in q  # 算一条明确的卖不了证据
+    # 采不到 ⇒ NULL ⇒ coalesce 成 false ⇒ 算"卖得了",挡住删除(方向题)
+    assert "false) AS is_used" in q
+
+
+def test_long_oos_used_predicate_is_same_source_as_the_python_one():
+    """SQL 谓词与 `used_offer()` **同源**:两处各写一份就是"清零按 A 判、
+    删除按 B 判",而且两边都不报错。键名同理,唯一出处在 registry。"""
+    q = mi._SQL_LONG_OOS
+    assert f"raw ->> '{resources.AMZ_OFFER_CONDITION_KEY}'" in q
+    assert f"NOT IN {mi._NOT_USED_CONDITIONS}" in q
+    # 取数那条 SQL 也走同一个键(否则 classify 永远收到 None)
+    assert f"raw ->> '{resources.AMZ_OFFER_CONDITION_KEY}' AS offer_condition" \
+        in mi._SQL_AMZ_JOIN
+    # 键名不许在 services/workflows 里写字面量(改名时会漏改,且闸恒放行)
+    for path in ("services/maintenance_intents.py", "workflows/maintenance_scan.py"):
+        src = pathlib.Path(path).read_text(encoding="utf-8")
+        # 拦的是 **SQL 里的字面量键名**(单引号那种):改键名时漏改一处,
+        # 闸恒放行且不报错。行 dict 的 `r["offer_condition"]` 是列名不是键名,
+        # 不在此列 —— 列名由本仓的 SQL 自己起,与采集侧改不改名无关。
+        assert "'offer_condition'" not in src, path
+
+
+def test_used_delete_has_its_own_reason_code_and_outranks_channel():
+    """二手走到头 ≠ 货源断了 ≠ 渠道不符:三个原因码分开,删除预览按码分组
+    才说得清该找谁。优先序与 classify 一致(二手 > 渠道 > 缺货)。"""
+    out = mi.delete_intents(
+        _DelConn(oos=[("T1", "B0USED", 15, None, None, 0, "", 9),
+                      ("T1", "B0BOTH", 15, None, None, 4, "FBA", 9),
+                      ("T1", "B0WRONG", 15, None, None, 12, "FBA", 0),
+                      ("T1", "B0DEAD", 15, None, None, 0, "", 0)]), [],
+        oos_days=15)
+    assert {i["sku"]: i["code"] for i in out} == {
+        "B0USED": "二手15天", "B0BOTH": "二手15天",
+        "B0WRONG": "渠道不符15天", "B0DEAD": "连续无货15天"}
+    why = {i["sku"]: i["reason"] for i in out}
+    assert "9 次确认为二手/翻新 offer" in why["B0USED"]
+
+
+def test_scan_summary_names_the_used_rows():
+    """摘要单列一行:补救动作与其余四档都不同(等 buybox 换回全新,或这个品
+    根本不该继续跟卖),而且它会顺着 15 天窗口走到不可逆的删除。"""
+    from workflows import maintenance_scan as ms
+    zeroing = [{"store": "T1", "sku": "A", "code": "used_offer", "reason": "二手"},
+               {"store": "T1", "sku": "B", "code": "used_offer", "reason": "二手"},
+               {"store": "T2", "sku": "C", "code": "used_offer", "reason": "二手"},
+               {"store": "T2", "sku": "D", "code": "out_of_stock", "reason": "缺货"}]
+    lines = ms._used_lines(zeroing)
+    assert "二手/翻新清零 3 行" in lines[0]
+    assert "T1×2" in lines[0] and "T2×1" in lines[0]
+    assert "15 天" in lines[-1]
+    assert ms._used_lines([zeroing[3]]) == []      # 没有二手就不占版面
 
 
 def test_delete_intents_actually_binds_the_store_channels(monkeypatch):
@@ -518,7 +739,8 @@ def test_doomed_skus_dropped_from_other_kinds(monkeypatch):
         {"store": "T1", "sku": "B0A", "kind": "price", "old": 9.9, "new": 11.0},
         {"store": "T1", "sku": "B0B", "kind": "price", "old": 9.9, "new": 11.0}])
     monkeypatch.setattr(mi, "inventory_intents",
-                        lambda rows, mn=None, store_channels=None: [
+                        lambda rows, mn=None, store_channels=None,
+                        stock_caps=None: [
                             {"store": "T1", "sku": "B0A", "kind": "inventory",
                              "old": 5, "new": 0}])
     monkeypatch.setattr(mi, "zero_intents",
@@ -673,7 +895,8 @@ def _scan_wire(monkeypatch, intents, sz=("T1",), capped=(), absent=()):
     calls = {"suggest": [], "withdraw": [], "collect": []}
     monkeypatch.setattr(ms.store_limits, "stockzero_stores", lambda: list(sz))
     # 默认没有店配「维护仓库」= 现状;要钉受管仓的用例自己覆盖这一项
-    monkeypatch.setattr(ms.store_limits, "managed_nodes", lambda: ({}, {}))
+    monkeypatch.setattr(ms.store_limits, "managed_nodes",
+                        lambda conn=None, stats=None: ({}, {}))
     monkeypatch.setattr(ms.store_absence, "stale_stores",
                         lambda conn, since=None, hours=None: list(absent))
     # ⚠ 桩**故意不理会 only**(照旧返回全部意图):workflow 里的 Python 侧过滤
@@ -683,14 +906,36 @@ def _scan_wire(monkeypatch, intents, sz=("T1",), capped=(), absent=()):
                             calls["collect"].append(only),
                             list(intents), list(capped))[1:])
     _fake_db(monkeypatch, _Conn())
+    calls["order"] = []
+    calls["settle_result"] = {"confirmed": 0, "ineffective": 0}
+    calls["expired"] = 0
+    monkeypatch.setattr(ms.dispositions, "settle_maintenance",
+                        lambda conn: (calls["order"].append("settle"),
+                                      dict(calls["settle_result"]))[1])
+    monkeypatch.setattr(ms.dispositions, "expire_executing",
+                        lambda conn: (calls["order"].append("expire"),
+                                      calls["expired"])[1])
     monkeypatch.setattr(ms.dispositions, "suggest_many",
-                        lambda conn, rows: (calls["suggest"].extend(rows),
-                                            len(rows))[1])
+                        lambda conn, rows: (calls["order"].append("suggest"),
+                                            calls["suggest"].extend(rows),
+                                            len(rows))[2])
+    calls["withdraw_why"] = []
+    calls["closed_wd"] = 0
     monkeypatch.setattr(ms.dispositions, "withdraw_stale",
                         lambda conn, src, keep, why, store=None,
                         exclude_stores=None: (
                             calls["withdraw"].append(
-                                (src, keep, store, exclude_stores)), 0)[1])
+                                (src, keep, store, exclude_stores)),
+                            calls["withdraw_why"].append(why),
+                            calls["closed_wd"] if not keep and store else 0)[2])
+    # 缺省:本轮出现的店都在营、都没终止 = 改造前的行为;钉剔店规则的用例自己覆盖
+    calls["enabled"] = ({i["store"] for i in intents}
+                        | {c["store"] for c in capped} | {"T1", "T2"})
+    calls["terminated"] = set()
+    monkeypatch.setattr(ms.stores_svc, "enabled_names",
+                        lambda: set(calls["enabled"]))
+    monkeypatch.setattr(ms.kpi, "terminated_stores",
+                        lambda conn: set(calls["terminated"]))
     monkeypatch.setattr(ms.dispositions, "count_open",
                         lambda conn, sources=None: len(calls["suggest"]))
     monkeypatch.setattr(ms.dispositions, "count_suppressed",
@@ -821,6 +1066,26 @@ def test_scan_first_line_carries_zeroing_count(monkeypatch):
     assert "清零 1" in out.splitlines()[0]     # 补货那条不算清零
 
 
+def test_scan_surfaces_store_cap_in_first_line_and_preview(monkeypatch):
+    """「最大库存」封顶的条数要进**首行**(链通知只发首行),预览里按店摊开 ——
+    非 0 的改库存在别处只有逐店总数,不单列就看不出上限生效了多少。"""
+    ms, _calls = _scan_wire(monkeypatch, [
+        {"store": "T1", "sku": "A", "kind": "inventory", "old": 50, "new": 3,
+         "code": store_limits.QTY_CAPPED, "reason": "按本店最大库存 3 写(亚马逊 50)"},
+        {"store": "T1", "sku": "B", "kind": "inventory", "old": 4, "new": 0,
+         "code": store_limits.QTY_BELOW_MIN, "reason": "亚马逊库存 4 低于门槛 5"}])
+    out = ms.run({"preview": "1"})
+    first = out.splitlines()[0]
+    assert "库存 2(清零 1,封顶 1;stockzero 店" in first
+    assert "按本店最大库存封顶 1 条:T1×1" in out
+    assert "清零合计 1 条,原因:below_min×1" in out
+    # 没有封顶时首行一个字不变(排版规范:只报真的发生了的)
+    ms, _calls = _scan_wire(monkeypatch, [
+        {"store": "T1", "sku": "B", "kind": "inventory", "old": 4, "new": 0,
+         "code": store_limits.QTY_BELOW_MIN}])
+    assert "(清零 1;stockzero 店" in ms.run({"preview": "1"}).splitlines()[0]
+
+
 def test_scan_store_filter_scopes_the_truncation_report_too(monkeypatch):
     """-p store=X 那一轮,别家的截断行不该混进本店摘要。
 
@@ -876,7 +1141,7 @@ def _disp(it, i):
 
 def _wire(monkeypatch, intents, stores=(STORE,), absent=()):
     calls = {"put_inv": [], "put_price": [], "feeds": [], "sheet": [],
-             "marked": [], "marked_by": set(), "settled": 0,
+             "marked": [], "marked_by": set(),
              "suppressed": 0}
     _fake_db(monkeypatch, _Conn())
     # 打 stale_stores 这一层:执行件调的 stale_or_note 是它的降级外壳,
@@ -893,11 +1158,13 @@ def _wire(monkeypatch, intents, stores=(STORE,), absent=()):
                         lambda conn: (_ for _ in ()).throw(
                             AssertionError("maintenance 不该落定破坏类"
                                            "——归 problem_product_cleanup")))
+    # 落定归 maintenance_scan(2026-10-19 前移):执行件再调一次 = 双轨
     monkeypatch.setattr(mw.dispositions, "settle_maintenance",
-                        lambda conn: (calls.__setitem__("settled",
-                                                        calls["settled"] + 1),
-                                      {"confirmed": 0, "ineffective": 0})[1])
-    monkeypatch.setattr(mw.dispositions, "expire_executing", lambda conn: 0)
+                        lambda conn: (_ for _ in ()).throw(
+                            AssertionError("执行件不该落定 —— 归 maintenance_scan")))
+    monkeypatch.setattr(mw.dispositions, "expire_executing",
+                        lambda conn: (_ for _ in ()).throw(
+                            AssertionError("执行件不该超期放行 —— 归 maintenance_scan")))
     monkeypatch.setattr(mw.dispositions, "count_suppressed",
                         lambda conn, actions=None: calls["suppressed"])
     monkeypatch.setattr(mw.dispositions, "mark_executing",
@@ -907,6 +1174,8 @@ def _wire(monkeypatch, intents, stores=(STORE,), absent=()):
     monkeypatch.setattr(mi, "record_submitted", lambda conn, items: len(items))
     monkeypatch.setattr(mw.stores_svc, "load_stores",
                         lambda names=None: list(stores))
+    # 默认没有店配「维护仓库」= 现状;要钉第二道闸的用例自己覆盖这一项
+    monkeypatch.setattr(mw.store_limits, "maint_nodes", lambda: {})
     monkeypatch.setattr(inv_api, "put_inventory",
                         lambda store, sku, qty, node=None: (
                             calls["put_inv"].append(
@@ -951,7 +1220,6 @@ def test_dry_run_shows_route_and_submits_nothing(monkeypatch):
     calls = _wire(monkeypatch, _zero(3))
     out = mw.run({"execute": False})
     assert calls["put_inv"] == [] and calls["feeds"] == [] and calls["sheet"] == []
-    assert calls["settled"] == 0                # dry-run 不落定
     assert "DRY-RUN" in out and "库存 3" in out and "路由 PUT" in out
     assert "'1→0'" in out                       # 逐 SKU 旧值→新值样本
 
@@ -1145,13 +1413,17 @@ def test_no_suggestions_points_at_the_scanner(monkeypatch):
     assert "maintenance_scan" in out and "顺序是硬约束" in out
 
 
-def test_settle_runs_before_claim_and_only_when_executing(monkeypatch):
-    calls = _wire(monkeypatch, _zero(1))
-    mw.run({"execute": True})
-    assert calls["settled"] == 1
-    calls2 = _wire(monkeypatch, _zero(1))
+def test_executor_never_settles(monkeypatch):
+    """落定归 maintenance_scan(2026-10-19):_wire 把两个落定函数桩成"一调就炸"。
+
+    执行件真跑与 dry-run 都走完 = 一次都没调。放回执行件开头就是复发"隔天
+    维护":扫描件先撞 executing 写不进,执行件才落定,今天的建议已经没了。
+    """
+    _wire(monkeypatch, _zero(1))
+    out = mw.run({"execute": True})
+    assert "生效确认在下一轮 maintenance_scan" in out
+    _wire(monkeypatch, _zero(1))
     mw.run({"execute": False})
-    assert calls2["settled"] == 0
 
 
 
@@ -1191,14 +1463,16 @@ def test_resync_sheet_backfills_only_missing_rows(monkeypatch):
     assert appended[0][_c("old_value")] == "" and appended[0][_c("new_value")] == ""
 
 
-def test_stale_rows_stop_pinning_the_cursor(monkeypatch):
-    """超 3 天未落定判「未查到」并推进水位:一行悬着会让每轮重读整段。"""
+def test_no_sheet_side_clock_old_rows_wait_for_the_ledger(monkeypatch):
+    """表侧 3 天时钟已删(所有者 2026-09-25):feed 按落定期限收口,台账每一行都会
+    在期限内拿到有依据的终态;本表只转述,不自己编「未查到」。老行台账已落「超期
+    未完成」⇒ 写这个词;台账仍 submitted ⇒ 照等,水位停在它身上。"""
     from registry.resources import Spreadsheet
     monkeypatch.setattr(resources, "MAINT_SHEET",
                         Spreadsheet(name="维护记录", token="TOK", sheet_id="SID",
                                     columns=resources.MAINT_SHEET.columns))
     conn = _Conn()
-    conn.cursor_value = {"next_row": 4, "unresolved_from": 2}
+    conn.cursor_value = {"next_row": 5, "unresolved_from": 2}
     _fake_db(monkeypatch, conn)
     monkeypatch.setattr(maint_sheet, "_today", lambda: _date(2026, 8, 9))
     monkeypatch.setattr(
@@ -1206,18 +1480,24 @@ def test_stale_rows_stop_pinning_the_cursor(monkeypatch):
         lambda sheet, c1, c2, rf, rt, **kw: [
             (2, _sheet_row("T1", "B0OLD", "价格", "", "", "F1",
                            "2026-08-01", "处理中")),
-            (3, _sheet_row("T1", "B0NEW", "价格", "", "", "F2",
+            (3, _sheet_row("T1", "B0WAIT", "价格", "", "", "F2",
+                           "2026-08-01", "处理中")),
+            (4, _sheet_row("T1", "B0NEW", "价格", "", "", "F3",
                            "2026-08-09", "处理中")),
         ])
-    monkeypatch.setattr(feed_track, "item_results", lambda fid: {"B0NEW": ("submitted", "")})
+    ledger = {"F1": {"B0OLD": ("overdue", "")},
+              "F2": {"B0WAIT": ("submitted", "")},
+              "F3": {"B0NEW": ("success", "")}}
+    monkeypatch.setattr(feed_track, "item_results", lambda fid: ledger[fid])
     monkeypatch.setattr(feed_track, "item_errors", lambda fid: {})
     written = []
     monkeypatch.setattr(maint_sheet.feishu, "sheet_write_ranges",
                         lambda sheet, ups: (written.extend(ups), len(ups))[1])
     out = maint_sheet.sync_from_ledger()
-    assert "超 3 天判未查到 1 行" in out
-    assert written[0][1][0][0] == "未查到"
-    # 老行放行后水位推进到第 3 行(新行仍未落定,停在它身上)
+    assert "未查到" not in out and not hasattr(maint_sheet, "STALE_DAYS")
+    texts = [vals[0][0] for _rng, vals in written]
+    assert texts == ["超期未完成", "成功"]          # 转述台账原词,不编结论
+    # 第 3 行台账仍在途:水位停在它身上(不再被 3 天时钟推过去)
     saved = [a for sql, a in conn.sqls if "ops.cursors" in sql][-1]
     assert '"unresolved_from": 3' in saved[1]
 
@@ -1298,9 +1578,8 @@ def test_maint_sheet_sync_from_ledger(monkeypatch):
     conn = _Conn()
     conn.cursor_value = {"next_row": 6, "unresolved_from": 2}
     _fake_db(monkeypatch, conn)
-    # 日期必须动态生成:反哺器有"超 STALE_DAYS 天判未查到"的墙钟规则,
-    # 写死日期的夹具会在三天后悄悄变成在测另一条分支(2026-08-11 实爆:
-    # 写死的 08-07 过期,四行全走了未查到,断言在测根本不该触发的兜底)。
+    # 日期动态生成:裁剪按 RETAIN_DAYS 的墙钟判(2026-08-11 实爆:写死的日期
+    # 过几天就悄悄变成在测另一条分支;表侧 3 天时钟 2026-09-25 已删)。
     today = maint_sheet._today().isoformat()
     sheet_rows = [
         _sheet_row("T1", "S1", "库存", "5", "0", "F1", today, "处理中"),
@@ -1872,52 +2151,144 @@ def _store(name="T1"):
             "proxy": None}
 
 
+class _NodeConn:
+    """ops.node_validations 的假连接:validated_at 按 age_hours 给(None=没认过)。"""
+
+    def __init__(self, age_hours=None):
+        self.age_hours = age_hours
+        self.writes = []            # (动词, 参数):INSERT / DELETE
+        self._last = ""
+
+    def cursor(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, args=None):
+        self._last = sql
+        verb = sql.strip().split()[0]
+        if verb != "SELECT":
+            self.writes.append((verb, args))
+
+    def fetchone(self):
+        from datetime import datetime, timedelta, timezone
+        if "FROM ops.node_validations" in self._last and self.age_hours is not None:
+            return (datetime.now(timezone.utc) - timedelta(hours=self.age_hours),)
+        return None
+
+
+def _node_wire(monkeypatch, age_hours=None, nodes=None, err=None):
+    """受管仓校验的三件桩:记忆年龄 / shipnodes 返回(或抛)/ 补试不睡。"""
+    from services import store_limits, store_retry
+
+    conn = _NodeConn(age_hours)
+    _fake_db(monkeypatch, conn)
+    calls = []
+
+    def _ship(store):
+        calls.append(store["name"])
+        if err is not None:
+            raise err
+        return nodes if nodes is not None else {}
+
+    monkeypatch.setattr(store_limits.settings, "list_ship_nodes", _ship)
+    monkeypatch.setattr(store_retry.time, "sleep", lambda s: None)
+    return conn, calls
+
+
 def test_resolve_node_returns_none_when_unconfigured(monkeypatch):
-    """没填「维护仓库」= 现状(Virtual Node):**根本不调沃尔玛**,零成本零变化。"""
+    """没填「维护仓库」= 现状(Virtual Node):**根本不调沃尔玛、不开连接**,零成本零变化。"""
     from services import store_limits
 
     monkeypatch.setattr(store_limits.settings, "list_ship_nodes",
                         lambda s: (_ for _ in ()).throw(
                             AssertionError("未配置的店不该调 shipnodes")))
+    monkeypatch.setattr(store_limits.db, "pg_conn",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("未配置的店不该开连接")))
     assert store_limits.resolve_node(_store(), {}) is None
     assert store_limits.resolve_node(_store(), {"别的店": "123"}) is None
 
 
-def test_resolve_node_accepts_a_known_fc_id(monkeypatch):
+def test_resolve_node_accepts_a_known_fc_id_and_remembers_it(monkeypatch):
+    """没认过 → 真调 shipnodes;认识 → 记一行(下次保鲜期内不再调)。"""
     from services import store_limits
 
-    monkeypatch.setattr(store_limits.settings, "list_ship_nodes",
-                        lambda s: {"91539778610008065": {"nodeType": "PHYSICAL"}})
+    conn, calls = _node_wire(monkeypatch, None,
+                             nodes={"91539778610008065": {"nodeType": "PHYSICAL"}})
     assert store_limits.resolve_node(
         _store(), {"T1": "91539778610008065"}) == "91539778610008065"
+    assert calls == ["T1"]
+    assert [w[0] for w in conn.writes] == ["INSERT"]
+    assert conn.writes[0][1][:2] == ("T1", "91539778610008065")
+
+
+def test_resolve_node_trusts_fresh_memory_without_calling_walmart(monkeypatch):
+    """多仓 §3 原句「校验结果缓存一天」:保鲜期内**一次沃尔玛调用都不发**。
+
+    这是根治的核心:常态店不再有那次"经代理、零重试、决定整店路由"的远程读。
+    """
+    from services import store_limits
+
+    conn, calls = _node_wire(monkeypatch, age_hours=1,
+                             err=AssertionError("保鲜期内不该调 shipnodes"))
+    assert store_limits.resolve_node(_store(), {"T1": "999"}) == "999"
+    assert calls == [] and conn.writes == []
 
 
 def test_resolve_node_fails_closed_on_unknown_id(monkeypatch):
     """⚠ 填错不回落 Virtual Node —— 那等于把新仓的货写到旧节点,而且不报错。
 
-    宁可这店今天不动:抛 NodeConfigError,调用方整店跳过并告警。
+    宁可这店今天不动:抛 NodeUnknownError(配置错),调用方整店跳过并告警;
+    记忆一并抹掉 —— 沃尔玛的**明确否定**是记忆唯一的失效条件。
     """
-    import pytest
-
     from services import store_limits
 
-    monkeypatch.setattr(store_limits.settings, "list_ship_nodes",
-                        lambda s: {"111": {}})
-    with pytest.raises(store_limits.NodeConfigError) as e:
+    conn, _calls = _node_wire(monkeypatch, age_hours=30, nodes={"111": {}})
+    with pytest.raises(store_limits.NodeUnknownError) as e:
         store_limits.resolve_node(_store(), {"T1": "999"})
     assert "999" in str(e.value) and "整店跳过" in str(e.value)
+    assert isinstance(e.value, store_limits.NodeConfigError)   # 老调用方照接
+    assert [w[0] for w in conn.writes] == ["DELETE"]
 
 
-def test_resolve_node_fails_closed_when_node_list_unreadable(monkeypatch):
-    """接口失败也算"认不出":同理宁可不动,不许因为查不到就放行。"""
-    import pytest
+def test_resolve_node_uses_stale_memory_when_list_unreadable(monkeypatch):
+    """读不到 ≠ 不认识(2026-09-19 根因):值没变、昨天刚认过,今天代理抖一下不改判。
 
+    此前这一条是"接口失败也算认不出",一次零重试的远程读就把整店从受管仓
+    改判成默认节点(09-17 三家店 SSL EOF,235 条库存写到旧节点)。
+    """
     from services import store_limits
 
-    monkeypatch.setattr(store_limits.settings, "list_ship_nodes",
-                        lambda s: (_ for _ in ()).throw(RuntimeError("HTTP 500")))
-    with pytest.raises(store_limits.NodeConfigError):
+    conn, calls = _node_wire(monkeypatch, age_hours=30,
+                             err=RuntimeError("shipnodes 查询失败,沃尔玛返回 None"))
+    node, how = store_limits._resolve(_store(), {"T1": "999"}, conn)
+    assert (node, how) == ("999", "memory_stale")      # 兜底要计数,how 就是计数键
+    assert calls == ["T1"] and conn.writes == []       # 试过、没成、记忆不动
+
+
+def test_resolve_node_fails_closed_when_unreadable_and_no_memory(monkeypatch):
+    """从没认过(新配置第一天)且读不到:仍然宁可不动 —— 但抛的是「读不到」,可补试。"""
+    from api import _client
+    from services import store_limits
+
+    cause = _client.StoreProxyError("client_id=abc…",
+                                    ConnectionError("Malformed reply"))
+    _node_wire(monkeypatch, None, err=cause)
+    with pytest.raises(store_limits.NodeUnreachableError) as e:
         store_limits.resolve_node(_store(), {"T1": "999"})
+    assert e.value.__cause__ is cause                 # 归类/补试判据看原始异常
+    assert "没有可沿用的校验记忆" in str(e.value)
+
+    # 记忆超上限也不沿用:一家店 API 整月不通,别的链早就天天喊了
+    _node_wire(monkeypatch, age_hours=24 * 31, err=cause)
+    with pytest.raises(store_limits.NodeUnreachableError) as e:
+        store_limits.resolve_node(_store(), {"T1": "999"})
+    assert "记忆已超 30 天" in str(e.value)
 
 
 # ── 多仓:维护链切受管仓(批次 2)──────────────────────────────────────────
@@ -1932,15 +2303,119 @@ def test_managed_nodes_splits_effective_from_skipped(monkeypatch):
 
     monkeypatch.setattr(store_limits, "maint_nodes",
                         lambda: {"T1": "111", "T2": "999", "T3": "222"})
+    _node_wire(monkeypatch, None)
     monkeypatch.setattr(store_limits.settings, "list_ship_nodes",
                         lambda s: {"T1": {"111": {}}, "T2": {"333": {}}}[s["name"]])
+    stats: dict = {}
     ok, skipped = store_limits.managed_nodes(
-        [_store("T1"), _store("T2")])          # T3 填了但不在可调用店铺列表里
+        [_store("T1"), _store("T2")], stats=stats)   # T3 填了但不在可调用店铺列表里
     assert ok == {"T1": "111"}
     assert set(skipped) == {"T2", "T3"}
     assert "不在可调用店铺列表里" in skipped["T3"]
-    note = store_limits.managed_note(ok, skipped)
+    note = store_limits.managed_note(ok, skipped, stats)
     assert "T1=111" in note and "整店跳过 2 家" in note
+    # 归类词跟着店名:填错改表、不可调用查凭证表 —— 只报店名等于让人翻日志
+    assert "T2(FC ID 不在列表)" in note and "T3(不可调用)" in note
+    assert "接口校验 1 家" in note and "沿用旧记忆" not in note
+
+
+def test_managed_nodes_retries_unreachable_stores_once_and_names_the_cause(monkeypatch):
+    """「读不到」走店维失败标准①:串行补试一遍(凭证死不补),归类词进摘要。
+
+    此前 managed_nodes 是全仓唯一不走这套标准的按店远程调用 —— 一次抖动就
+    整店改判,而摘要只说「校验失败」,人分不清该改表还是该等。
+    """
+    from api import _client
+    from services import store_limits
+
+    monkeypatch.setattr(store_limits, "maint_nodes",
+                        lambda: {"T1": "111", "T2": "222", "T3": "333"})
+    conn, calls = _node_wire(monkeypatch, None)
+    flaky = {"T1": 1}          # T1 首轮抖一次、补试成功;T2 一直代理坏;T3 凭证死
+
+    def _ship(store):
+        n = store["name"]
+        calls.append(n)
+        if n == "T1" and flaky["T1"]:
+            flaky["T1"] -= 1
+            raise _client.StoreProxyError("client_id=a…", ConnectionError("Malformed reply"))
+        if n == "T2":
+            raise _client.StoreProxyError("client_id=b…",
+                                          ConnectionError("Invalid username/password"))
+        if n == "T3":
+            raise _client.StoreDeadError("client_id=c…", 400)
+        return {"111": {}}
+
+    monkeypatch.setattr(store_limits.settings, "list_ship_nodes", _ship)
+    stats: dict = {}
+    ok, skipped = store_limits.managed_nodes(
+        [_store("T1"), _store("T2"), _store("T3")], stats=stats)
+    assert ok == {"T1": "111"}
+    assert calls == ["T1", "T2", "T3", "T1", "T2"]    # 补试串行;凭证死不补
+    assert set(skipped) == {"T2", "T3"}
+    assert stats["words"] == {"T2": "代理无效", "T3": "凭证失效"}
+    assert stats["retried"] == 3 and stats["fresh"] == 1
+    note = store_limits.managed_note(ok, skipped, stats)
+    assert "T2(代理无效)" in note and "T3(凭证失效)" in note and "补试 3 家" in note
+    assert [w[0] for w in conn.writes] == ["INSERT"]  # 只有真认过的才落记忆
+
+
+def test_managed_nodes_counts_stale_memory_fallback_in_the_note(monkeypatch):
+    """兜底(接口读不到沿用旧记忆)触发必须见人(conventions §六 三要件)。"""
+    from services import store_limits
+
+    monkeypatch.setattr(store_limits, "maint_nodes", lambda: {"T1": "111"})
+    _node_wire(monkeypatch, age_hours=48,
+               err=RuntimeError("shipnodes 查询失败,沃尔玛返回 503: x"))
+    stats: dict = {}
+    ok, skipped = store_limits.managed_nodes([_store("T1")], stats=stats)
+    assert ok == {"T1": "111"} and skipped == {}
+    assert stats["memory_stale"] == 1 and stats["retried"] == 0
+    assert "⚠ 接口读不到沿用旧记忆 1 家" in store_limits.managed_note(ok, skipped, stats)
+
+
+def test_managed_nodes_logs_the_uncallable_branch_in_fleet_mode(monkeypatch, caplog):
+    """2026-09-06 谭总22/23/24 走的就是这条无日志分支 —— 事后只能靠摘要里的店名猜。"""
+    import logging
+
+    from services import store_limits
+
+    monkeypatch.setattr(store_limits, "maint_nodes", lambda: {"T9": "111"})
+    _fake_db(monkeypatch, _NodeConn())
+    from services import stores as stores_mod
+    monkeypatch.setattr(stores_mod, "load_stores", lambda names=None: [])
+    with caplog.at_level(logging.WARNING, logger="services.store_limits"):
+        ok, skipped = store_limits.managed_nodes()
+    assert skipped == {"T9": "不在可调用店铺列表里"}
+    assert any("T9" in r.message and "不在可调用店铺列表里" in r.message
+               for r in caplog.records)
+
+
+def test_ship_nodes_empty_parse_raises_and_is_not_cached(monkeypatch):
+    """200 但没解析出节点:抛而不是返回空 —— 返回空会被判成「不在列表(认识的:(空))」
+
+    (瞬时故障伪装成配置错),而且空结果进 lru 缓存,整个进程再也不重打接口。
+    """
+    from api import _client, settings as settings_api
+
+    settings_api._cached_ship_nodes.cache_clear()
+    monkeypatch.setattr(_client, "rate_acquire", lambda b, c: 0.0)
+    monkeypatch.setattr(_client, "get_token", lambda *a: "tok")
+    monkeypatch.setattr(_client, "safe_get_ex",
+                        lambda *a, **k: (200, {}, None))   # 空体 / 非 JSON
+    with pytest.raises(RuntimeError, match="没解析出任何节点"):
+        settings_api.list_ship_nodes(_store())
+    assert settings_api._cached_ship_nodes.cache_info().currsize == 0
+    # 非 200 的文案要让 store_retry.diagnose 认得出(沃尔玛NNN / 网络未达)
+    from services import store_retry
+    monkeypatch.setattr(_client, "safe_get_ex", lambda *a, **k: (None, {}, None))
+    with pytest.raises(RuntimeError) as e:
+        settings_api.list_ship_nodes(_store("T2"))
+    assert store_retry.diagnose(e.value) == "网络未达"
+    monkeypatch.setattr(_client, "safe_get_ex", lambda *a, **k: (503, {}, None))
+    with pytest.raises(RuntimeError) as e:
+        settings_api.list_ship_nodes(_store("T3"))
+    assert store_retry.diagnose(e.value) == "沃尔玛503"
 
 
 def test_managed_nodes_costs_nothing_when_unconfigured(monkeypatch):
@@ -2011,7 +2486,8 @@ def test_scan_reports_which_stores_the_managed_node_took_effect_for(monkeypatch)
     """配置生效与否必须天天见人(计划 §6 第 6 条)。"""
     ms, _calls = _scan_wire(monkeypatch, _zero(1))
     monkeypatch.setattr(ms.store_limits, "managed_nodes",
-                        lambda: ({"T1": "111"}, {"T2": "认不出"}))
+                        lambda conn=None, stats=None: (
+                            {"T1": "111"}, {"T2": "认不出"}))
     out = ms.run({"preview": "1"})
     assert "T1=111" in out and "整店跳过 1 家" in out
 
@@ -2143,71 +2619,9 @@ def test_dry_run_records_no_round_event(monkeypatch):
     got = _capture_rounds(monkeypatch)
     mw.run({"execute": False})
     assert got == []
-# ── 旧节点清零(搬仓收尾,一次性)──────────────────────────────────────────
-
-def test_node_clear_refuses_to_clear_the_managed_node(monkeypatch):
-    """⚠ 拒绝清受管仓:自动链每轮都在维护它,清了下一轮就写回来。
-
-    两条规则互相拆台,而且没人看得出是谁在跟谁较劲 —— 停售整店走 stockzero。
-    """
-    from workflows import node_clear as nc
-
-    monkeypatch.setattr(nc.stores_svc, "load_stores",
-                        lambda filter_names=None: [_store("T1")])
-    monkeypatch.setattr(nc.store_limits, "maint_nodes", lambda: {"T1": "N_NEW"})
-    monkeypatch.setattr(nc.inv_api, "list_inventory_nodes",
-                        lambda s: (_ for _ in ()).throw(
-                            AssertionError("拒绝之前不该去读库存")))
-    out = nc.run({"store": "T1", "node": "N_NEW"})
-    assert "拒绝执行" in out and "受管仓" in out and "stockzero" in out
 
 
-def test_node_clear_dry_run_writes_nothing_and_lists_the_targets(monkeypatch):
-    """--dry-run 一件都不写,但要报出规模与最大的几个(人眼闸门)。"""
-    from workflows import node_clear as nc
-
-    monkeypatch.setattr(nc.stores_svc, "load_stores",
-                        lambda filter_names=None: [_store("T1")])
-    monkeypatch.setattr(nc.store_limits, "maint_nodes", lambda: {"T1": "N_NEW"})
-    monkeypatch.setattr(nc.inv_api, "list_inventory_nodes", lambda s: {
-        "B0A": {"N_OLD": 999, "N_NEW": 3},
-        "B0B": {"N_OLD": 5},
-        "B0C": {"N_NEW": 7},            # 旧节点没货 → 不在名单里
-        "B0D": {"N_OLD": 0},            # 旧节点是 0 → 不用清
-    })
-    monkeypatch.setattr(nc.inv_api, "put_inventory",
-                        lambda *a, **k: (_ for _ in ()).throw(
-                            AssertionError("dry-run 不许写")))
-    out = nc.run({"store": "T1", "node": "N_OLD", "dry_run": True})
-    assert "该节点上有货的 2 个,合计 1004 件" in out
-    # B0B 在受管仓没有行 ⇒ 未接管 ⇒ 跳过(只有 B0A 可清)
-    assert "尚未接管** 1 个" in out and "B0B" in out
-    assert "本轮待清 1 个" in out
-    assert "dry-run" in out and "1 个 SKU" in out
-
-
-def test_node_clear_names_the_failures(monkeypatch):
-    """失败必须点名:写 0 是幂等的,重跑即补;静默的话那批货还在旧节点上卖。"""
-    from workflows import node_clear as nc
-
-    monkeypatch.setattr(nc.stores_svc, "load_stores",
-                        lambda filter_names=None: [_store("T1")])
-    monkeypatch.setattr(nc.store_limits, "maint_nodes", lambda: {"T1": "N_NEW"})
-    monkeypatch.setattr(nc.inv_api, "list_inventory_nodes", lambda s: {
-        "B0A": {"N_OLD": 9, "N_NEW": 1}, "B0B": {"N_OLD": 8, "N_NEW": 2}})
-    seen = []
-
-    def put(store, sku, qty, node=None):
-        seen.append((sku, qty, node))
-        return (False, "节点 N_OLD status=FAILURE: 库存台账没有这一行") \
-            if sku == "B0B" else (True, "")
-
-    monkeypatch.setattr(nc.inv_api, "put_inventory", put)
-    out = nc.run({"store": "T1", "node": "N_OLD"})
-    assert seen == [("B0A", 0, "N_OLD"), ("B0B", 0, "N_OLD")]   # 都写 0,带节点
-    assert "清零成功 1/2" in out
-    assert "⚠ 失败 1 个" in out and "B0B" in out and "FAILURE" in out
-
+# 旧节点清零(node_clear)的用例在 tests/test_node_clear.py
 
 def test_suppress_key_separates_nodes_but_leaves_legacy_keys_byte_identical():
     """⚠ 受管仓意图的防重键要带 node;未配置店的键**一个字节都不许变**。
@@ -2223,59 +2637,6 @@ def test_suppress_key_separates_nodes_but_leaves_legacy_keys_byte_identical():
     # 同一件事写不同节点 = 两件事
     assert mi._suppress_key({**base, "ship_node": "N1"}) != \
         mi._suppress_key({**base, "ship_node": "N2"})
-
-
-def test_node_clear_only_clears_what_the_managed_node_took_over(monkeypatch):
-    """⚠ 只清**受管仓已接管**的 SKU:受管仓有库存行 = 维护链写过它 = 清完仍可售。
-
-    谭总12 搬仓当天实见:3680 个 SKU 里 112 个受管仓还没有行、83 个旧节点
-    还有货、107 个是 PUBLISHED —— 一把清完这批在两个节点都是 0,**直接断售**。
-    两类成因都不是"等下一轮"就能好的:非 amz 出身的行维护链根本不碰;
-    amz 行没产意图的有的下轮回来、有的不会。都不该由"清空旧仓"替它们决定。
-    """
-    from workflows import node_clear as nc
-
-    monkeypatch.setattr(nc.stores_svc, "load_stores",
-                        lambda filter_names=None: [_store("T1")])
-    monkeypatch.setattr(nc.store_limits, "maint_nodes", lambda: {"T1": "N_NEW"})
-    monkeypatch.setattr(nc.inv_api, "list_inventory_nodes", lambda s: {
-        "TAKEN": {"N_OLD": 999, "N_NEW": 3},    # 已接管 → 清
-        "UNTAKEN": {"N_OLD": 50},               # 受管仓没有行 → 跳过
-    })
-    wrote = []
-    monkeypatch.setattr(nc.inv_api, "put_inventory",
-                        lambda st, sku, qty, nd=None: (
-                            wrote.append((sku, qty, nd)), (True, ""))[1])
-    out = nc.run({"store": "T1", "node": "N_OLD"})
-    assert wrote == [("TAKEN", 0, "N_OLD")]          # UNTAKEN 一个字节都没碰
-    assert "尚未接管** 1 个" in out and "UNTAKEN" in out
-    assert "sources_backfill" in out                 # 给出补救路径,不只是拒绝
-
-    # 显式要清整个节点:放行,但把"两个节点都是 0 = 断售"摆在摘要里
-    wrote.clear()
-    out = nc.run({"store": "T1", "node": "N_OLD", "include_untaken": "1"})
-    assert sorted(s for s, _, _ in wrote) == ["TAKEN", "UNTAKEN"]
-    assert "照清" in out and "断售" in out
-
-
-def test_node_clear_refuses_when_takeover_cannot_be_judged(monkeypatch):
-    """没配「维护仓库」⇒ 判不出"接管与否" ⇒ **拒绝**,除非显式 include_untaken。
-
-    判不准就判活(CLAUDE.md 开工前两问):清空一个判不出接管状态的节点,
-    等于拿全店可售性赌一个没依据的假设。
-    """
-    from workflows import node_clear as nc
-
-    monkeypatch.setattr(nc.stores_svc, "load_stores",
-                        lambda filter_names=None: [_store("T1")])
-    monkeypatch.setattr(nc.store_limits, "maint_nodes", lambda: {})
-    monkeypatch.setattr(nc.inv_api, "list_inventory_nodes",
-                        lambda s: {"B0A": {"N_OLD": 9}})
-    monkeypatch.setattr(nc.inv_api, "put_inventory",
-                        lambda *a, **k: (_ for _ in ()).throw(
-                            AssertionError("拒绝时不许写")))
-    out = nc.run({"store": "T1", "node": "N_OLD"})
-    assert "拒绝执行" in out and "include_untaken=1" in out
 
 
 # ── 一次取数 + 单店下推(2026-09-03 性能定案;**零行为变化**是硬要求)──────────
@@ -2314,13 +2675,13 @@ class _ScanConn(_Conn):
         class _D:
             def __init__(self, name):
                 self.name = name
-        if "catalog.latest_snapshot" in self._last and self.amz:
+        if "FROM catalog.snapshots l" in self._last and self.amz:
             return [_D(k) for k in self.amz[0]]
         return []
 
     def fetchall(self):
         q = self._last
-        if "catalog.latest_snapshot" in q:              # _SQL_AMZ_JOIN
+        if "FROM catalog.snapshots l" in q:              # _SQL_AMZ_JOIN
             self.n_amz += 1
             cols = list(self.amz[0]) if self.amz else []
             return [tuple(r[c] for c in cols)
@@ -2344,8 +2705,8 @@ def _collect_conn():
              _row(store="T1", sku="B0I1", avail_qty=5, stock_count=0),
              _row(store="T2", sku="B0I2", avail_qty=5, stock_count=0)],
         offset=[("T1", "B0V1", 1, None, None), ("T2", "B0V2", 1, None, None)],
-        oos=[("T1", "B0O1", 15, None, None, 0, ""),
-             ("T2", "B0O2", 15, None, None, 0, "")],
+        oos=[("T1", "B0O1", 15, None, None, 0, "", 0),
+             ("T2", "B0O2", 15, None, None, 0, "", 0)],
         match=[("T1", "M1", 0, None), ("T2", "M2", 0, None)],
         zero=[("Z1", "S1", 5, None)])
 
@@ -2463,3 +2824,370 @@ def test_scan_pushes_the_store_filter_and_keeps_the_python_belt(monkeypatch):
     out = ms.run({"store": "T1", "preview": "1"})
     assert calls["collect"] == ["T1"]           # 下推了
     assert "T2" not in out and "B0B" not in out  # 双保险仍在
+
+
+# ── 多仓:校验失败整店跳过要真的跳过(2026-09-19 生产缺陷)────────────────────
+
+def test_scan_drops_every_intent_of_a_store_whose_node_failed_validation(monkeypatch):
+    """「校验失败整店跳过」此前只是摘要里一句话,意图一条没少。
+
+    managed_nodes() 把校验失败的店放进 skipped、不进 managed,于是 collect_all
+    给它算出的库存意图**不带 ship_node**,执行件拿到就走 legacy 通道写到默认
+    节点 —— 谭总23 2026-09-17 一天 235 条全部执行,受管仓值没变(ineffective)、
+    旧节点被写上货,双节点有货由此而来。整店剔除、首行点名、护住存量行。
+    """
+    intents = _zero(2) + [{"store": "T2", "sku": "X1", "kind": "inventory",
+                           "old": 3, "new": 0, "code": "out_of_stock",
+                           "reason": "亚马逊缺货", "ship_node": "222"}]
+    capped = [{"store": "T1", "kind": "inventory", "total": 9, "kept": 8,
+               "deferred_keys": [("T1", "S9", "inventory")]}]
+    ms, calls = _scan_wire(monkeypatch, intents, capped=capped)
+
+    def _mn(conn=None, stats=None):
+        stats.update(words={"T1": "代理波动"}, memory=1, fresh=0,
+                     memory_stale=0, retried=1, gate_note="")
+        return {"T2": "222"}, {"T1": "读不到"}
+
+    monkeypatch.setattr(ms.store_limits, "managed_nodes", _mn)
+    out = ms.run({})
+    first = out.splitlines()[0]
+    # 只有首行能到飞书:剔了多少条必须写在首行,且不回落默认节点;归类词跟着店名
+    # (「代理波动」等下轮、「FC ID 不在列表」改表 —— 只报店名人还得翻日志)
+    assert ("受管仓校验失败整店跳过 1 店:T1(代理波动)(2 条意图不产出,"
+            "不回落默认节点") in first
+    assert "记忆沿用 1 家" in out and "补试 1 家" in out
+    assert "维护意图 1 条" in first
+    assert "截断" not in first                   # 跳过店的截断顺延一并剔掉
+    assert [(r["store"], r["sku"]) for r in calls["suggest"]] == [("T2", "X1")]
+    # 跳过 ≠ 恢复正常:该店挂着的 suggested 不许被撤成「商品自己恢复正常了」
+    _src, keep, _store, excluded = calls["withdraw"][0]
+    assert "T1" in excluded
+    assert ("T1", "S9", "inventory") not in keep
+
+
+def test_executor_holds_nodeless_inventory_intents_of_a_configured_store(monkeypatch):
+    """第二道闸:填了「维护仓库」的店,库存建议不带节点就**不执行**。
+
+    来源只可能是修复前的存量行 / 扫描与执行之间改了配置 / provider 漏节点;
+    三种都不许走 legacy 写默认节点。留在 suggested 原地、表上一行「未执行」;
+    价格与节点无关照常;同店带节点的库存建议照常。
+    """
+    intents = _zero(2) + [
+        {"store": "T1", "sku": "P1", "kind": "price", "old": 9.0, "new": 8.0,
+         "code": "price_sync", "reason": "跟价"},
+        {"store": "T1", "sku": "S9", "kind": "inventory", "old": 1, "new": 0,
+         "code": "out_of_stock", "reason": "亚马逊缺货", "ship_node": "N1"}]
+    calls = _wire(monkeypatch, intents)
+    monkeypatch.setattr(mw.store_limits, "maint_nodes", lambda: {"T1": "N1"})
+    out = mw.run({"execute": True})
+    assert calls["put_inv"] == [("T1", "S9", 0, "N1")]     # 带节点的照常
+    assert calls["put_price"] == [("T1", "P1", 8.0)]        # 价格与节点无关
+    assert calls["feeds"] == []
+    assert "受管仓建议缺节点扣下 2 条(不写默认节点):T1×2" in out
+    held = [r for r in calls["sheet"] if mw.NODELESS_HELD in r]
+    assert len(held) == 2 and all("S0" in r or "S1" in r for r in held)
+    # 扣下的行没转 executing(留在 suggested 等扫描件重算)
+    marked = {i for ids, _ in calls["marked"] for i in ids}
+    assert marked == {102, 103}                      # _disp 的 id 从 100 起
+
+    # 全被扣下:没有可提交的,但扣下的行照样进表
+    calls = _wire(monkeypatch, _zero(2))
+    monkeypatch.setattr(mw.store_limits, "maint_nodes", lambda: {"T1": "N1"})
+    out = mw.run({"execute": True})
+    assert calls["put_inv"] == [] and calls["feeds"] == []
+    assert "没有待执行的维护建议" in out and "扣下 2 条" in out
+    assert sum(1 for r in calls["sheet"] if mw.NODELESS_HELD in r) == 2
+
+    # dry-run 也要说出来(人眼闸门看的就是它)
+    calls = _wire(monkeypatch, _zero(2))
+    monkeypatch.setattr(mw.store_limits, "maint_nodes", lambda: {"T1": "N1"})
+    out = mw.run({"execute": False})
+    assert "扣下 2 条" in out and calls["sheet"] == []
+
+    # 未配置店逐字节维持现状:不带节点就是正常的 legacy 路由
+    calls = _wire(monkeypatch, _zero(2))
+    monkeypatch.setattr(mw.store_limits, "maint_nodes", lambda: {"T9": "N1"})
+    out = mw.run({"execute": True})
+    assert calls["put_inv"] == [("T1", "S0", 0), ("T1", "S1", 0)]
+    assert "扣下" not in out
+
+
+def test_executor_node_gate_fails_open_but_loudly_when_config_unreadable(monkeypatch):
+    """配置读不到:不扣、只喊(与本件缺席避让同方向;扫描件刚按同一张表剔过)。"""
+    calls = _wire(monkeypatch, _zero(2))
+
+    def boom():
+        raise RuntimeError("feishu 503")
+
+    monkeypatch.setattr(mw.store_limits, "maint_nodes", boom)
+    out = mw.run({"execute": True})
+    assert calls["put_inv"] == [("T1", "S0", 0), ("T1", "S1", 0)]
+    assert "受管仓配置读不到(feishu 503)" in out
+
+
+# ── 落定前移到扫描件(2026-10-19 生产缺陷:天天要改的 SKU 隔天才维护一次)──────
+
+def test_scan_settles_before_it_writes_suggestions(monkeypatch):
+    """部分唯一索引下,撞上 executing 行的 upsert 是 no-op —— 落定必须在写建议之前。
+
+    此前落定在执行件 maintenance 开头、而链序是扫描件在前:D 日提交 → D+1
+    扫描件撞昨天的 executing 写不进 → 执行件才落定、今天的建议已没了 → D+2
+    才重新建议(谭总23/A9NV2CGP689D 09-09/11/13/15/17/19,恰好隔天)。
+    """
+    ms, calls = _scan_wire(monkeypatch, _zero(2))
+    calls["settle_result"] = {"confirmed": 5, "ineffective": 2}
+    calls["expired"] = 1
+    out = ms.run({})
+    assert calls["order"][:3] == ["settle", "expire", "suggest"]
+    assert "上一轮落定:生效 5,**未生效 2**" in out and "本轮已按现值重新建议" in out
+    assert "超期放行 1 条" in out
+    # 链通知只发首行:落定数必须在首行(此前它在执行件首行)
+    first = out.splitlines()[0]
+    assert "上一轮落定 生效 5/未生效 2" in first and "超期放行 1" in first
+    assert "全船队" not in first
+
+
+def test_scan_settles_fleet_wide_in_one_transaction_with_suggestions(monkeypatch):
+    """-p store=X 也按全船队落定(判据只看观测,单店重跑时别的店判了也对),
+    首行标「全船队」免得读成该店的数;落定与写建议同一连接 = 同一事务。"""
+    import contextlib
+
+    from registry import db
+
+    ms, calls = _scan_wire(monkeypatch, _zero(2))
+    calls["settle_result"] = {"confirmed": 1, "ineffective": 0}
+    conns = []
+
+    @contextlib.contextmanager
+    def _fresh():                       # 每次进入给一个新连接,才分得清是不是同一事务
+        c = _Conn()
+        conns.append(c)
+        yield c
+
+    monkeypatch.setattr(db, "pg_conn", _fresh)
+    seen = {}
+    monkeypatch.setattr(ms.dispositions, "settle_maintenance",
+                        lambda conn: (seen.__setitem__("settle", conn),
+                                      {"confirmed": 1, "ineffective": 0})[1])
+    monkeypatch.setattr(ms.dispositions, "suggest_many",
+                        lambda conn, rows: (seen.__setitem__("suggest", conn),
+                                            len(rows))[1])
+    out = ms.run({"store": "T1"})
+    assert seen["settle"] is seen["suggest"]
+    assert "(全船队)" in out.splitlines()[0]
+
+
+def test_scan_preview_settles_nothing(monkeypatch):
+    """preview / --dry-run 连建议行都不写,落定(改状态)同样不做。"""
+    ms, calls = _scan_wire(monkeypatch, _zero(2))
+    ms.run({"preview": "1"})
+    assert calls["order"] == []
+    ms.run({"dry_run": True})
+    assert calls["order"] == []
+
+
+# ── 不在营 / 已终止的店整店不维护(所有者 2026-10-22)──────────────────────────
+
+def _two_stores():
+    return (_zero(2) + [{"store": "C017", "sku": "X1", "kind": "inventory",
+                         "old": 3, "new": 0, "code": "out_of_stock",
+                         "reason": "亚马逊缺货"},
+                        {"store": "C017", "sku": "X2", "kind": "price",
+                         "old": 9.0, "new": 8.0, "code": "price_sync",
+                         "reason": "跟价"}])
+
+
+def test_scan_skips_stores_whose_credentials_are_not_enabled(monkeypatch):
+    """凭证没勾「启用」= 不在营(唯一判据 enabled_names)⇒ 整店不维护。
+
+    此前本工作流根本不看在营:catalog_sync 不扫停用店,它的在架行冻结;缺席
+    避让只看在营店 —— 于是天天拿冻结旧值算差异、建议,执行件再以凭证缺失
+    跳过,维护记录表天天一批「未执行」。存量建议整店撤销,原因写实,而且
+    不许混进通用撤销(那里写的是「商品自己恢复正常了」)。
+    """
+    ms, calls = _scan_wire(monkeypatch, _two_stores())
+    calls["enabled"] = {"T1"}
+    calls["closed_wd"] = 4
+    out = ms.run({})
+    assert {r["store"] for r in calls["suggest"]} == {"T1"}
+    assert "整店不维护:凭证未启用 1 店(C017)" in out and "2 条意图不产出" in out
+    assert "撤销不维护店的建议 4 条" in out
+    # 专门撤销:按店、空 keep、原因写实
+    closed = [(w, why) for w, why in zip(calls["withdraw"], calls["withdraw_why"])
+              if w[2] == "C017"]
+    assert closed and closed[0][0][1] == [] and "凭证未启用" in closed[0][1]
+    # 通用撤销把它排除在外
+    general = [w for w in calls["withdraw"] if w[2] != "C017"]
+    assert "C017" in general[0][3]
+
+
+def test_scan_skips_terminated_stores_even_if_enabled(monkeypatch):
+    """② 凭证启用了,再看终止:KPI 最近一次观测 TERMINATED ⇒ 整店不维护。"""
+    ms, calls = _scan_wire(monkeypatch, _two_stores())
+    calls["terminated"] = {"C017"}
+    out = ms.run({})
+    assert {r["store"] for r in calls["suggest"]} == {"T1"}
+    assert "店铺已终止 1 店(C017)" in out
+
+
+def test_store_gate_is_sequential_credentials_first(monkeypatch):
+    """顺序判断,不是并列(所有者 2026-10-22):① 凭证没启用 ⇒ 不维护、到此为止,
+    不再看终止(原因只记「凭证未启用」);① 启用 ⇒ ② 终止 ⇒ 不维护;都不中 ⇒ 维护。
+    ①判不出(名录读不到)按启用往下走 ②。"""
+    from api import feishu
+
+    ms, calls = _scan_wire(monkeypatch, _two_stores() + [
+        {"store": "Z9", "sku": "Z1", "kind": "inventory", "old": 1, "new": 0,
+         "code": "out_of_stock", "reason": "亚马逊缺货"}])
+    calls["enabled"] = {"T1", "Z9"}               # C017 没启用;Z9 启用但已终止
+    calls["terminated"] = {"C017", "Z9"}
+    out = ms.run({})
+    assert {r["store"] for r in calls["suggest"]} == {"T1"}
+    line = next(ln for ln in out.splitlines() if "整店不维护" in ln)
+    assert "凭证未启用 1 店(C017)" in line and "店铺已终止 1 店(Z9)" in line
+    assert "+" not in line.split("——")[0]        # 不再合写两条原因
+    assert line.index("凭证未启用") < line.index("店铺已终止")   # 按判断顺序报
+    why = dict(zip([w[2] for w in calls["withdraw"]], calls["withdraw_why"]))
+    assert why["C017"] == "店铺不维护(凭证未启用)"
+    assert why["Z9"] == "店铺不维护(店铺已终止)"
+
+    # ①判不出:按启用往下走②——终止的照旧剔,没终止的照常维护
+    ms, calls = _scan_wire(monkeypatch, _two_stores())
+    calls["terminated"] = {"C017"}
+
+    def boom():
+        raise feishu.FeishuError(503, "busy")
+
+    monkeypatch.setattr(ms.stores_svc, "enabled_names", boom)
+    out = ms.run({})
+    assert {r["store"] for r in calls["suggest"]} == {"T1"}
+    assert "店铺已终止 1 店(C017)" in out
+
+
+def test_scan_does_not_drop_stores_when_the_roster_is_unreadable(monkeypatch):
+    """名录(飞书)读不到:不剔、首行喊 —— 与缺席探测同向,抖一下不该全船队停维护。"""
+    from api import feishu
+
+    ms, calls = _scan_wire(monkeypatch, _two_stores())
+
+    def boom():
+        raise feishu.FeishuError(503, "busy")
+
+    monkeypatch.setattr(ms.stores_svc, "enabled_names", boom)
+    out = ms.run({})
+    assert {r["store"] for r in calls["suggest"]} == {"T1", "C017"}
+    assert "在营名录读不到(FeishuError)" in out.splitlines()[0]
+    assert "整店不维护" not in out
+
+    # 只接飞书错:编程错误照炸,不许被当成"名录读不到"天天静默放行
+    def bug():
+        raise AttributeError("renamed field")
+
+    monkeypatch.setattr(ms.stores_svc, "enabled_names", bug)
+    with pytest.raises(AttributeError):
+        ms.run({})
+
+    # 读回空集同样当读不到:一家在营店都没有不可能是真值(「启用」整列没返回)
+    ms, calls = _scan_wire(monkeypatch, _two_stores())
+    calls["enabled"] = set()
+    out = ms.run({})
+    assert {r["store"] for r in calls["suggest"]} == {"T1", "C017"}
+    assert "在营名录读回空集" in out.splitlines()[0]
+
+
+def test_scan_preview_reports_closed_stores_without_writing(monkeypatch):
+    ms, calls = _scan_wire(monkeypatch, _two_stores())
+    calls["enabled"] = {"T1"}
+    out = ms.run({"preview": "1"})
+    assert "整店不维护:凭证未启用 1 店(C017)" in out
+    assert "将撤销(preview 不写)" in out
+    assert calls["withdraw"] == [] and calls["suggest"] == []
+    # 补救文案:dead=1 只认「启用」,先取消勾选再 dry-run
+    assert "先在凭证表取消「启用」" in out and "--dry-run" in out
+
+
+def test_scan_single_store_run_on_a_closed_store(monkeypatch):
+    """-p store=X(链尾重赛 / 人工单店):X 不维护 ⇒ 只撤 X、通用撤销排除 X;
+    X 在营 ⇒ 一家店都不专门撤(不越出 only 范围)。"""
+    ms, calls = _scan_wire(monkeypatch, _two_stores())
+    calls["enabled"] = {"T1"}
+    out = ms.run({"store": "C017"})
+    assert calls["suggest"] == []
+    stores_wd = [w[2] for w in calls["withdraw"]]
+    assert stores_wd.count("C017") == 2                # 专门撤一次 + 通用(store=only)一次
+    assert "C017" in calls["withdraw"][-1][3]          # 通用那次把它排除
+    assert "整店不维护:凭证未启用 1 店(C017)" in out
+
+    ms, calls = _scan_wire(monkeypatch, _two_stores())
+    calls["enabled"] = {"T1"}
+    ms.run({"store": "T1"})
+    assert [w for w in calls["withdraw"] if not w[1] and w[2] != "T1"] == []
+
+
+def test_closed_store_is_not_named_again_as_absent_or_node_skipped(monkeypatch):
+    """停用店填了「维护仓库」会被受管仓判「不可调用」、已终止店可能缺席 ——
+    它们的推论,不在那两条名单里再点一次名(否则首行同一家店出现三遍)。"""
+    ms, calls = _scan_wire(monkeypatch, _two_stores())
+    calls["enabled"] = {"T1"}
+    monkeypatch.setattr(ms.store_limits, "managed_nodes",
+                        lambda conn=None, stats=None: ({}, {"C017": "不在可调用店铺列表里"}))
+    out = ms.run({})
+    first = out.splitlines()[0]
+    assert "受管仓校验失败" not in first and "C017" not in first
+    assert "整店不维护:凭证未启用 1 店(C017)" in out
+
+
+def test_terminated_stores_reads_the_latest_kpi_row_only():
+    """只认 TERMINATED(终局);SUSPENDED 可能恢复,照常维护;空 = 没拿到,判活。"""
+    from services import kpi
+
+    class _C:
+        def cursor(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, args=None):
+            self.sql = sql
+
+        def fetchall(self):
+            return [("A", "TERMINATED"), ("B", "terminated "), ("C", "SUSPENDED"),
+                    ("D", ""), ("E", None), ("F", "ACTIVE")]
+
+    c = _C()
+    assert kpi.terminated_stores(c) == {"A", "B"}
+    assert "DISTINCT ON (store)" in c.sql and "data_date DESC" in c.sql
+
+
+def test_withdraw_with_empty_keep_records_the_reason():
+    """空 keep 分支此前把 why 静默丢掉 —— 整店撤销的原因得落进 detail 才查得到账。"""
+    from services import dispositions
+
+    seen = {}
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, args=None):
+            seen["sql"], seen["args"] = sql, args
+
+        def fetchall(self):
+            return [("withdrawn",)]
+
+    class _C:
+        def cursor(self):
+            return _Cur()
+
+    dispositions.withdraw_stale(_C(), "maint", [], "店铺不维护(凭证未启用)", store="C017")
+    assert "withdrawn_reason" in seen["sql"] and "%(why)s::text" in seen["sql"]
+    assert seen["sql"] is dispositions._WITHDRAW_ALL_SQL   # 模块级常量,铸型守门扫得到
+    assert seen["args"]["why"] == "店铺不维护(凭证未启用)"
+

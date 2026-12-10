@@ -5,8 +5,8 @@
    "category": str|None,
    "price": float|None,          # amz 单价
    "shipping": float|None,       # 运费(定价输入 = 单价 + 运费;None≠0)
-   "stock": int|None,            # amz 可见库存(<5 淘汰,MIN_INVENTORY)
-   "lead_days": int|None,        # 配送时长(>12 天上架但库存写 0)
+   "stock": int|None,            # amz 可见库存(<5 淘汰,MIN_INVENTORY;换算 store_limits.stock_for)
+   "lead_days": int|None,        # 配送时长(超本店上限不上架 / 维护写 0)
    "channel": "FBA"|"FBM"|None,  # 定价区间路由
    "is_custom": bool,            # 定制品(定制产品不上架,2026-08-28 定稿)
    "images": [url, ...],         # 已按防御性排序(来源侧 set() 去重打乱顺序)
@@ -22,13 +22,16 @@
 
 import logging
 import os
+from dataclasses import dataclass
 
 from registry import db, resources
 
 logger = logging.getLogger("services.amz_source")
 
-MIN_INVENTORY = 5           # 库存 <5 不上架(旧 MIN_INVENTORY_THRESHOLD)
-MAX_LEAD_DAYS = 7           # 配送 >7 天:上架但库存写 0 / 维护时清零
+MIN_INVENTORY = 5           # 亚马逊库存 <5:上架不上、维护写 0(旧 MIN_INVENTORY_THRESHOLD;
+                            # 维护侧 2026-09-25 所有者定稿补回。换算唯一实现
+                            # store_limits.stock_for,门槛与「最大库存」都在那里)
+MAX_LEAD_DAYS = 7           # 配送 >7 天:上架不上(2026-08-16 起)/ 维护时清零
                             # 所有者两次收紧:12 →(08-09)8 →(08-15)7。
                             # ⚠ 改这个数会动**生产在线商品**:下一轮
                             # maintenance 会把货期超标行的库存清零。
@@ -47,7 +50,12 @@ FROM catalog.products p
 LEFT JOIN LATERAL (
     SELECT price, stock_state, stock_count, delivery_days, raw, shipping,
            raw ->> 'is_fba' AS fulfillment
-    FROM catalog.latest_snapshot ls
+    -- ⚠ 直接读 catalog.snapshots,不读 latest_snapshot 视图(2026-09-26 全仓慢查询排查):
+    --   视图是全表 DISTINCT ON,LATERAL 每探一次都把该 ASIN 全部历史快照读出来排序;
+    --   直接读走 snapshots_mkt_asin_scraped_idx,从最新往回摸到第一条非 mismatch 即停。
+    --   结果逐行相同:mismatch 只看 scrape_params(视图的分组键),全体非 mismatch
+    --   观测里最新那条必是它那一组的最新一条。
+    FROM catalog.snapshots ls
     WHERE ls.marketplace = p.marketplace AND ls.asin = p.asin
       AND coalesce(ls.scrape_params ->> 'zip_verify', '') <> 'mismatch'
     ORDER BY ls.scraped_at DESC
@@ -217,4 +225,56 @@ def fetch_products(asins: list[str]) -> dict[str, dict]:
         shown = ",".join(absent[:20]) + ("…" if len(absent) > 20 else "")
         logger.info("产品中心缺 %d/%d 个 ASIN 的可用数据(本轮跳过,采集后自动"
                     "续上):%s", len(absent), len(asins), shown)
+    return out
+
+
+# ── 快照新鲜度(所有者定稿 2026-09-10)────────────────────────────────────────
+#
+# 「12 小时内采过就不重推」是审核链补采(product_audit._plan_gap)与上架链刷新
+# (list_new._push_scrape)**共用**的一条口径,常量与判据只在这里出生:两边各写
+# 一份的话,改一处漏一处,表现是审核刚刷过的品两小时后上架又采一遍(烧配额),
+# 或者反过来一边认为新鲜一边认为过旧。
+# 快照**不分结局**:采到 not_found / blocked 也算"采过" —— 12 小时内再推大概率
+# 还是同一结果,这条同时就是失败重推的冷却期。新鲜与否在库端按 now() 算,
+# 不拿应用侧时钟比 timestamptz(时区一错就是 8 小时)。
+SNAPSHOT_FRESH_HOURS = 12
+
+
+@dataclass(frozen=True)
+class Seen:
+    """一个 ASIN 最近一次快照:时刻(从没采过为 None)、结局、是否在新鲜期内。"""
+    scraped_at: object
+    outcome: str | None
+    fresh: bool
+
+
+_SQL_LATEST_SEEN = """
+SELECT w.asin, s.scraped_at, s.outcome,
+       coalesce(s.scraped_at >= now() - make_interval(hours => %(fresh_h)s::int),
+                false) AS fresh
+FROM unnest(%(asins)s::text[]) AS w(asin)
+LEFT JOIN LATERAL (
+    SELECT scraped_at, outcome
+    FROM catalog.snapshots s
+    WHERE s.marketplace = %(mkt)s AND s.asin = w.asin
+    ORDER BY scraped_at DESC
+    LIMIT 1) s ON true
+"""
+
+
+def latest_seen(asins) -> dict[str, Seen]:
+    """输入:ASIN 列表 → 输出:{asin: Seen}(每个都有;从没采过的 scraped_at=None、fresh=False)。
+
+    走 (marketplace, asin, scraped_at DESC) 索引,几千个 ASIN 一次 LATERAL 就够。
+    """
+    want = sorted({str(a) for a in asins if a})
+    if not want:
+        return {}
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_SQL_LATEST_SEEN, {"asins": want, "mkt": MARKETPLACE,
+                                       "fresh_h": SNAPSHOT_FRESH_HOURS})
+        rows = cur.fetchall()
+    out = {r[0]: Seen(r[1], r[2], bool(r[3])) for r in rows}
+    for a in want:
+        out.setdefault(a, Seen(None, None, False))
     return out

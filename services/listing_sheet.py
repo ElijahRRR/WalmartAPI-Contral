@@ -61,18 +61,13 @@ from datetime import datetime
 
 from api import feishu
 from registry import db, resources
-from services import feed_track, kpi, sku_asin, sku_codec, upc_pool
+from services import feed_track, kpi, sheet_layout, sku_asin, sku_codec, upc_pool
 
 logger = logging.getLogger("services.listing_sheet")
 
 _APPEND_BLOCK = 500 # 单次写飞书的行数上限(一次裹上千行会被 90202 拒;
                     # 与 maint_sheet 同值,那边是实遇被拒后定的)
 PENDING_O = ("", "处理中", "ASYNC_PENDING")   # 上架结果列这些值反哺器继续跟
-#: 表头行往登记列数之外多扫几列 —— 只为发现"登记之外的新列"并告警。
-#: 多出的列不算错(所有者随时会加自己的列),但要说出来,免得下一个人
-#: 以为程序看得见它。
-_HEADER_SCAN_SLACK = 5
-
 #: 中文表头文字(字段名 → 表头原文)**只在 registry 出生**:
 #: `resources.LISTING_SHEET.headers`。审核链第三步曾把这张对照表抄一份放在
 #: 本文件(`_HEADER_NAMES` 字面量),那样它就有了第二个出生地 —— 表头一改要
@@ -92,15 +87,9 @@ def _header() -> tuple:
     return tuple(sheet.headers[c] for c in sheet.columns)
 
 
-class HeaderMismatch(LookupError, ValueError):
-    """表头行与 registry 登记对不上 —— 本轮拒绝一切读写。
-
-    **两个基类都要**(合并 2026-09-04):SKU 改造这一侧的调用方按
-    `LookupError` 捕(与 `Spreadsheet.require()` 的"表没登记"同一类失败,
-    heal_unknown / sync_from_ledger 的 except 就是这么写的);审核链第三步
-    的表头核验按 `ValueError` 捕。谁的 except 都不该在合并里被静默改掉。
-    """
-
+#: 表头认列的算法在 services/sheet_layout(2026-09-17 起与产品分配表共用);
+#: 消费方按它捕错,名字留在这里不动。
+HeaderMismatch = sheet_layout.HeaderMismatch
 
 #: 进程内列布局缓存:字段名 → **1-based 列号**。None = 还没读过表头行。
 #: 每进程读一次(表头不会在一轮跑里被改);测试与"表头刚改完"用
@@ -119,25 +108,8 @@ def reset_layout_cache() -> None:
 
 
 def _read_header_row() -> list[str]:
-    """输入:无 → 输出:表头行的单元格文本(已 strip,右侧多扫几列)。"""
-    sheet = resources.LISTING_SHEET.require()
-    width = len(sheet.headers) + _HEADER_SCAN_SLACK
-    last = feishu._col_letter(width)
-    got = feishu.sheet_values_small(sheet, f"A1:{last}1")
-    raw = (got or [[]])[0] or []
-    return [(str(c).strip() if c is not None else "") for c in raw]
-
-
-def _norm_head(s) -> str:
-    """输入:表头单元格 → 输出:比对用的规范形(去掉全部空白 + casefold)。
-
-    审核链第三步定的宽容口径,合并时原样保住:运营在表头里多敲一个空格、
-    把 walmart 写成 Walmart 都是常事,**为这个 fail-closed 停掉一整轮不值**;
-    真正要拦的是"少一列/多一列/两列重名"这种会让值写进别人列的漂移。
-    ⚠ 只在比对时规范化,报错与告警一律回显**表上的原文**,不然人对着
-    规范化过的字符串找不到自己那一格。
-    """
-    return "".join(str(s or "").split()).casefold()
+    """输入:无 → 输出:上架表表头行的单元格文本(已 strip,右侧多扫几列)。"""
+    return sheet_layout.read_header_row(resources.LISTING_SHEET)
 
 
 def _index_map() -> dict[str, int]:
@@ -146,44 +118,11 @@ def _index_map() -> dict[str, int]:
     **fail-closed**:registry 登记的表头只要缺一个、或在表头行里出现两次,
     直接抛 `HeaderMismatch` 拒绝一切读写 —— 宁可这一轮不跑,也不能把标题写进
     SKU 列(2026-09-02 重排之前那套硬编码字母,插一列就是全体静默错位)。
-    表头行里多出登记之外的列**只告警**:所有者随时会加自己的列,那不是错。
-    比对忽略大小写与空白(`_norm_head`):那种差别不会让值写错列。
+    判法在 `sheet_layout.resolve`(与产品分配表同一份),这里只管缓存。
     """
     global _LAYOUT
-    if _LAYOUT is not None:
-        return _LAYOUT
-    want = resources.LISTING_SHEET.headers
-    if not want:
-        raise LookupError("上架表未登记 headers(字段名→中文表头):"
-                          "按表头名定位列是本模块的前提,先补 registry")
-    cells = _read_header_row()
-    seen: dict[str, list[int]] = {}       # 规范形 → 1-based 列号们
-    raw_of: dict[str, str] = {}           # 规范形 → 表上原文(报错时回显)
-    for i, text in enumerate(cells, 1):
-        key = _norm_head(text)
-        if key:
-            seen.setdefault(key, []).append(i)
-            raw_of.setdefault(key, text)
-    known = {_norm_head(h) for h in want.values()}
-    missing = [h for h in want.values() if _norm_head(h) not in seen]
-    dupes = [h for h in want.values() if len(seen.get(_norm_head(h), ())) > 1]
-    extra = [raw_of[k] for k in seen if k not in known]
-    if extra:
-        logger.warning("上架表表头有登记之外的列 %s —— 程序看不见它们"
-                       "(要接线先登记 registry.LISTING_SHEET.headers)", extra)
-    if missing or dupes:
-        logger.warning("上架表表头对不上登记:缺失 %s;重复 %s", missing, dupes)
-        # 点名到列:缺的那几个说不出位置(压根没有),重复的把撞在一起的
-        # 列字母一并报出来 —— 光说"重复"人得自己一列列数过去。
-        where = {h: "/".join(feishu._col_letter(i)
-                             for i in seen[_norm_head(h)])
-                 for h in dupes}
-        raise HeaderMismatch(
-            f"上架表表头与 registry 登记对不上(缺失 {missing};"
-            f"重复 {where or dupes})——本轮**拒绝一切读写**:列认不准就会把值"
-            f"写进别人的列,而且不报错。表头行实际读到的是 {cells};"
-            f"请核对飞书表头行或 registry.LISTING_SHEET.headers")
-    _LAYOUT = {f: seen[_norm_head(h)][0] for f, h in want.items()}
+    if _LAYOUT is None:
+        _LAYOUT = sheet_layout.resolve(resources.LISTING_SHEET, _read_header_row())
     return _LAYOUT
 
 
@@ -199,7 +138,7 @@ def layout() -> dict[str, str]:
     (它还会按真实列号粘/拆段)。留两套推字母的路子就是双轨 —— 而且那套认的
     是登记顺序,不是表上真实位置,所有者一挪列两套就会给出不同答案。
     """
-    return {f: feishu._col_letter(i) for f, i in _index_map().items()}
+    return sheet_layout.letters(_index_map())
 
 
 def verify_header() -> None:
@@ -220,37 +159,32 @@ def _ranges(row_from: int, fields: list[str],
             rows_vals: list[list]) -> list[tuple[str, list[list]]]:
     """输入:起始行号 + 字段序列 + 每行的等长值序列 → 输出:[(A1范围, 值矩阵)]。
 
-    **列字母在这里出生,别处一律不许写字母**。列号相邻的字段粘成一段
-    (少一个飞书请求位),不相邻就拆多段 —— 所有者在中间插一列,同一批
-    写入会自动从一段变两段,值一个都不会落到隔壁列。
+    **列字母在 sheet_layout.ranges 里出生,别处一律不许写字母**。列号相邻的
+    字段粘成一段(少一个飞书请求位),不相邻就拆多段 —— 所有者在中间插一列,
+    同一批写入会自动从一段变两段,值一个都不会落到隔壁列。
     """
-    idx = _index_map()
-    unknown = [f for f in fields if f not in idx]
-    if unknown:
-        raise LookupError(f"上架表没有这些字段:{unknown}(先登记 registry)")
-    segs: list[list[int]] = []          # 每段 = fields 里的下标序列
-    for pos, f in enumerate(fields):
-        if segs and idx[f] == idx[fields[segs[-1][-1]]] + 1:
-            segs[-1].append(pos)
-        else:
-            segs.append([pos])
-    row_to = row_from + len(rows_vals) - 1
-    out = []
-    for seg in segs:
-        a = feishu._col_letter(idx[fields[seg[0]]])
-        b = feishu._col_letter(idx[fields[seg[-1]]])
-        out.append((f"{a}{row_from}:{b}{row_to}",
-                    [[vals[pos] for pos in seg] for vals in rows_vals]))
-    return out
+    return sheet_layout.ranges(resources.LISTING_SHEET, _index_map(),
+                               row_from, fields, rows_vals)
 
 
 def _row_ranges(updates: list[tuple[int, list]],
                 fields: list[str]) -> list[tuple[str, list[list]]]:
-    """输入:[(行号, 等长值序列)] + 字段序列 → 输出:逐行展开的 [(A1范围, 值矩阵)]。"""
-    out: list[tuple[str, list[list]]] = []
-    for rownum, vals in updates:
-        out += _ranges(rownum, fields, [list(vals)])
-    return out
+    """输入:[(行号, 等长值序列)] + 字段序列 → 输出:按段位次分组的 [(A1范围, 值矩阵)]。
+
+    分组是为了让写通道能把同列的连续行粘成一段(见 `sheet_layout.rows_ranges`);
+    多段写入时 `fields` 的顺序就是段的落地顺序。
+    """
+    return sheet_layout.row_ranges(resources.LISTING_SHEET, _index_map(),
+                                   updates, fields)
+
+
+def _rows_ranges(rows: list[tuple[int, list[str], list]]
+                 ) -> list[tuple[str, list[list]]]:
+    """输入:[(行号, 该行字段序列, 等长值序列)] → 输出:按段位次分组的 [(A1范围, 值矩阵)]。
+
+    给"每行字段不一定相同"的写入用(`write_submit_cols` 有的行带 SKU、有的不带)。
+    """
+    return sheet_layout.rows_ranges(resources.LISTING_SHEET, _index_map(), rows)
 
 
 def read_rows(upto: str | None = None) -> list[dict]:
@@ -303,7 +237,8 @@ def row_sku(r: dict) -> str:
             or str(r.get("asin") or "").strip())
 
 
-def append_assignments(pairs: list[tuple], execute: bool = True) -> tuple[int, int]:
+def append_assignments(pairs: list[tuple], execute: bool = True,
+                       *, pair_dedup: bool = False) -> tuple[int, int]:
     """输入:[(店铺, ASIN)] → 输出:(写入行数, 起始行号)。**只写 店铺/ASIN 两列。**
 
     分配器把定好的货追加进上架表,「审核结果」留空即「待审」—— 审核链下一轮
@@ -328,8 +263,14 @@ def append_assignments(pairs: list[tuple], execute: bool = True) -> tuple[int, i
         return 0, 0
     sheet = resources.LISTING_SHEET.require()
     have = read_rows(upto="asin")
-    seen = {r["asin"] for r in have if r["asin"]}
-    todo = [(st, a) for st, a in pairs if a not in seen]
+    # 定向模式已由 alloc_push 校验当前占用；其他店铺的历史表行只是参考，
+    # 不阻止派工给当前占用店。不改历史行，同店同 ASIN 仍去重。
+    if pair_dedup:
+        seen = {(r["store"], r["asin"]) for r in have if r["asin"]}
+        todo = [(st, a) for st, a in pairs if (st, a) not in seen]
+    else:
+        seen = {r["asin"] for r in have if r["asin"]}
+        todo = [(st, a) for st, a in pairs if a not in seen]
     if not todo:
         return 0, 0
     start = (max((r["rownum"] for r in have), default=1)) + 1
@@ -365,6 +306,9 @@ _SUBMIT_FIELDS = ["list_title", "amz_price", "stock", "walmart_price",
 _LISTED_FIELDS = ["listed", "feed_id", "list_date", "not_listed_reason"]
 #: 回执三列(反哺器的专属域)。
 _RECEIPT_FIELDS = ["list_result", "list_fail_reason", "feed_check_date"]
+#: 提交结果里「有新 feed 在途」的两种 是否上架 值:写它们时同一次清掉回执三列
+#: (见 write_submit_cols)。提交被拒(No)没有新 feed,回执三列不动。
+_FRESH_FEED_LISTED = ("Yes", "Unknown")
 #: 清列/自愈一次写满的七列 = 提交结果四列 + 回执三列。
 #: **不含 SKU**(清列不是弃码点)、不含人工域与审核域。
 _RECEIPT_CLEAR_FIELDS = _LISTED_FIELDS + _RECEIPT_FIELDS
@@ -382,6 +326,12 @@ def write_submit_cols(updates: list[tuple[int, list]], execute: bool = True) -> 
     分两次写,中间崩掉就留下「已提交但无码」的行,而回执反哺器正是靠 SKU 找行
     (row_sku),那一行的 上架结果/报错/feed查询日期 就永不回填。空值不写
     (不产生空段),批次 1 的调用方仍传八值,写出的 range 与改造前同形。
+
+    ★ 段按位次分组发出(2026-10-20,`_rows_ranges`):逐行交错时写通道一段都
+    粘不起来,2000 行要 40 个请求;分组后同列连续行粘成一段,1 个请求写完。
+    **SKU 排在字段最前**,所以含 SKU 的那一段整列先落地、「是否上架/feedid」
+    那一段后落地:写入跨多个请求时中途失败,最多留下"有码未标上架"的行,
+    不会出现"已标上架却没有码"。
     """
     if not updates:
         return 0
@@ -391,14 +341,23 @@ def write_submit_cols(updates: list[tuple[int, list]], execute: bool = True) -> 
         if len(updates) > 20:
             logger.info("[DRY-RUN] …另有 %d 行省略", len(updates) - 20)
         return 0
-    ranges = []
+    rows = []
     for r, vals in updates:
         sku = str(vals[8]).strip() if len(vals) > 8 and vals[8] else ""
         fields, row = list(_SUBMIT_FIELDS), list(vals[:8])
         if sku:
             fields, row = ["sku"] + fields, [sku] + row
-        ranges += _ranges(r, fields, [row])
-    feishu.sheet_write_ranges(resources.LISTING_SHEET, ranges)
+        if str(vals[4]).strip() in _FRESH_FEED_LISTED:
+            # 新 feed 已经(可能)在途:同一次写清掉上一轮的回执三列。
+            # 2026-10-24 生产实证(A109黄威威 装饰枕套):FAILED 行被 list_new
+            # 重排后又提交了两次,表上 feedid/上架日期 换成了新的,上架结果/报错/
+            # feed查询日期 却还是第一次的 —— 反哺器只跟 上架结果 ∈ PENDING_O 的行,
+            # 旧的 FAILED 挡在那里,后两次回执一条也没写回;行还一直读作 FAILED,
+            # 被 _retry_rows 反复重排直到次数上限。清空后 上架结果="" 即回到
+            # 反哺器的跟踪面,新回执照常落表。
+            fields, row = fields + _RECEIPT_FIELDS, row + [""] * len(_RECEIPT_FIELDS)
+        rows.append((r, fields, row))
+    feishu.sheet_write_ranges(resources.LISTING_SHEET, _rows_ranges(rows))
     return len(updates)
 
 
@@ -606,6 +565,15 @@ def clear_for_relist(rownums: list[int], execute: bool = True) -> int:
     return len(rownums)
 
 
+#: 三个"沃尔玛没给结论"终态在「报错」列里的一句话(台账的原话 error_desc 由
+#: 反哺器接在后面:合规审核的 pendingStatusDescription、读不到的原因)。
+_NO_VERDICT_WHY = {
+    "overdue": "到了落定期限沃尔玛仍未处理完(或明细里没有这一条)",
+    "unrecognized": "到了落定期限,沃尔玛给的逐条状态本系统不认识",
+    "unreadable": "到了落定期限后读不到 feed 明细",
+}
+
+
 def classify_receipt(status: str, error_code: str) -> tuple[str, str]:
     """输入:feed_items 的 (status, error_code) → 输出:(上架结果, 报错)。
 
@@ -635,6 +603,11 @@ def classify_receipt(status: str, error_code: str) -> tuple[str, str]:
         return "FAILED", code
     if status == "missing":
         return "MISSING", "终态明细查无此 SKU"
+    if status in feed_track.NO_VERDICT_STATUSES:
+        # 到了落定期限沃尔玛仍没给结论(所有者 2026-09-25 定稿的期限收口):
+        # 落中文原词(超期未完成 / 未知状态 / 无法查询),**不是失败** —— 不进
+        # FAILED 重试通道、不回收 UPC;在没在架归实际结果与上架表自愈(目录在架 ⇒ Yes)
+        return feed_track.RESULT_TEXT[status], _NO_VERDICT_WHY[status]
     return "处理中", ""
 
 

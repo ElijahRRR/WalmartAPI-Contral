@@ -4,6 +4,9 @@
 > 本文档是唯一的表结构事实来源:任何 AI 建表/改表必须同步更新这里。
 > 可执行同步产物是 `refdata/schema.sql`(幂等),执行走 `python cli.py db_init`。
 > 连接只准通过 `registry/db.py`;Metabase/NocoDB/MCP 用只读角色 `readonly`。
+> **每条连接带单条 SQL 超时**(2026-09-26,`registry/db.STATEMENT_TIMEOUT_S` = 30 分钟;`db_init`
+> 传 0 关掉):此前库里没设超时,一条缺索引的查询逐条全表扫了 44 分钟不报错。超时 = 那条 SQL 报错、
+> 工作流失败、cli 通知 —— 响亮失败好过无声卡死。附属步骤要更紧的在事务里自己 `SET LOCAL statement_timeout`。
 
 ## Schema 总览
 
@@ -174,6 +177,24 @@ CREATE INDEX item_node_inventory_node_idx ON catalog.item_node_inventory (ship_n
 -- 批次 3 O11),而且只给改码定案用:那时该 SKU 在沃尔玛侧已不存在,留着就是一条
 -- 永不更新的幽灵节点库存(维护链的受管仓判据照读不误)。与上面「本轮没扫到的行
 -- 不删」不冲突 —— 那条讲分页漏 SKU(行还在),这条讲我们自己把 SKU 改没了。
+```
+
+```sql
+-- ITEM 报表行(2026-09-08 所有者定稿:报表兜底真正在线的品)
+-- item_id_sync 真跑时整店替换(一店只留最近一份,探针不写);catalog_sync 扫店后拿
+-- publish_status='PUBLISHED' 而本轮没扫到的 SKU 单查补入,在线品不许因分页 / 切片漏掉。
+-- 依据:报表对在线品的覆盖 A109 实证 3355/3358;而 GET /v3/items 列表会把已删品当
+-- 在售返回(库里 235 行"ACTIVE/PUBLISHED"单查 232 行 404)。
+CREATE TABLE catalog.item_report_rows (
+    store text NOT NULL, sku text NOT NULL,   -- PK (store, sku)
+    item_id          text,                    -- 报表「Item ID」列(与 URL 尾段互校后)
+    lifecycle_status text,                    -- 报表 Lifecycle Status
+    publish_status   text,                    -- 报表 Publish Status
+    request_id       text NOT NULL,           -- 来自哪份报表(ops.report_requests.request_id)
+    reported_at      timestamptz NOT NULL     -- 报表提交时刻;兜底只认 48 小时内的
+);
+-- 唯一写入口 services/walmart_catalog.replace_report_rows;唯一读者 report_live_skus。
+-- **加表后须 `python cli.py db_init`**。
 ```
 
 ```sql
@@ -436,7 +457,7 @@ CREATE TABLE catalog.brand_err_hits (brand_key PK, brand, source,
 -- 怎么抖都不影响(店铺暂停、商品下架、从没上架成功,占用都不动)。排他性由
 -- 部分唯一索引 claims_active_uniq (kind, claim_key) WHERE status='active' 保证,
 -- 不靠代码自觉;released 行永久保留 —— 它是「这个品牌当初属于谁、什么时候为什么
--- 放出来」的唯一答案。读写唯一出处 services/claims.py;消费方含 list_new 占用闸。
+-- 放出来」的唯一答案。读写唯一出处 services/claims.py;消费方是分配链(alloc_plan / alloc_push 等)。list_new 的占用闸 2026-11-25 已撤,本表不再被上架链读。
 CREATE TABLE catalog.claims (
     id         bigint IDENTITY PRIMARY KEY,
     kind       text NOT NULL,            -- brand / product
@@ -482,6 +503,13 @@ CREATE TABLE catalog.product_events (
 --   taxonomy_version       增量谓词(同 audit_runs.audit_version 的套路)
 --   taxonomy_src           这一行的码是拿哪一级原文判的:records / items /
 --                          self(事件自己那份)/ keep(**没重判,原样留着**)
+--   atoms                  逐原子 [{code, policy_name, text}](2026-09-10,所有者:
+--                          「次要原子要落库」);主码只答"最重的是哪个",复合原文还带
+--                          哪些原子看这里。problem_scan._SQL_LAST_CAT 拿它的码集合
+--                          (去重、字典序、逗号拼)当归类事件"变没变"的签名,存量没
+--                          atoms 的事件退回 category
+--   recoverable            走向:原子集合 ⊆ error_taxonomy.RECOVERABLE_CODES ⇒ true
+--                          (不删,等它自己/运营恢复);2026-09-10 起
 -- ⚠ `detail.reason` 到 2026-09-04 为止被 `[:200]` 截过(判用全文、存留残文),
 --   所以回填**不许**拿它简单重判 —— 那次把 2,595 条判对的 PT_WRONG 改成了
 --   POLICY(可放 → 永久禁)。改法是 `error_source.restore`(候选须以事件自己
@@ -568,8 +596,8 @@ CREATE TABLE listing.sku_migrations (   -- 改码过程台账(2026-09-02,SKU 改
 -- 只有一个工作流看的过程列。两者的状态迁移必须**同一事务**完成(与
 -- retire_cooldown 之于 catalog.upc_pool 同款分工)。
 -- 状态(2026-09-07 起五个):pending(已落库,可能已发 feed)→ confirmed(catalog_sync
--- 观测到"新码在架且旧码缺席")/ rolled_back(回执失败或观测反证)/ stalled(超期判不准,
--- 点名人工)/ **double**(同店双挂:新码与旧码同时在架 —— 2026-09-07 所有者定稿,原话
+-- 观测到"新码在架且旧码缺席")/ rolled_back(回执失败)/ stalled(观测过了跟卖落定期限
+-- 新码仍未出现 —— 2026-09-25 起交人工不再自动回滚;或超期判不准,点名人工)/ **double**(同店双挂:新码与旧码同时在架 —— 2026-09-07 所有者定稿,原话
 -- 「双挂的就让他继续挂着,等到我其他的处理完了,我再回头处理他,中途不重复提交这种双挂
 -- 的就可以」)。double **不是终态**(不写 settled_at):它不进节奏闸的 open(`_SQL_STAGE`
 -- 只数 pending/stalled)⇒ 后续改码照发;不许再开第二条台账(候选判据「无未了结改码台账」
@@ -578,6 +606,12 @@ CREATE TABLE listing.sku_migrations (   -- 改码过程台账(2026-09-02,SKU 改
 -- 身份层 catalog.listing_sources **一个字不动**(旧行仍 replaced_by=新码,新码仍是活码)。
 -- ⚠ 部分唯一索引 sku_migrations_open_uidx(WHERE status='pending')**不覆盖 double 行**,
 -- 这是有意的取舍:防第二条台账靠上面那条候选判据。展开见 docs/sku_plan.md §9.14。
+-- ⚠ **2026-09-08 起 double 还有第二条自动出路**(判词 (a′)「影子双挂」,§9.15):
+-- 两码 **wpid 相同**(= 同一条 listing 原地换码)且**旧码单查 404**(`api.items.get_item`)
+-- ⇒ 直接定案 confirmed,后果与"旧码真缺席"那条逐字相同。起因是列表接口把已删档案照旧
+-- 吐回(僵尸列表,docs/backlog.md §十三),A131吕灿荣 43 条 double 里 41 条属于此类。
+-- 两条证据缺一不可;探不出来(凭证/GET 失败)一律 fail-closed 仍判 double。留在 double
+-- 里的是**真双挂**(wpid 不同,或旧码单查 200),仍等人工。
 -- sheet_synced_at:**2026-09-06 起不再使用**(所有者定稿:改码不回写上架表 ——
 -- 「我们批量修改在线产品的 sku 无需回填上架表行,上架表我经常会清理,我们的 sku
 -- 和对应的来源码已经填写到在线产品表格中了。上架表中的 sku 列由上架的填写即可。」)。
@@ -635,6 +669,8 @@ order_line_id = 'ol_' + sha256(po_id + '\x1f' + sku)[:24]
     "ship_days": 3, "seller": "Acme", "amz_title": "...",
     "shipping": 0.0, "shipping_raw": "FREE",      // NULL 表示没采到,不是免运费
     "scraped_at": "...",
+    "batch_name": "wm-audit-20261017-102105",     // 判定用的快照来自本链哪一批(截图沿它取,2026-10-17)
+    "source_id": "...",                           // 采集侧记录 ID,事后可追到那一条采集
     "supplier": "甲", "rate": 1.0,                // 本行实际套用的采购方与汇率
     "price_cap": 75.0, "cost": 54.0,
     "title_similarity": 0.9673,                   // →「标题相似度」列
@@ -705,12 +741,32 @@ CREATE TABLE ops.feed_log (         -- feed 防重(核心安全表):先落 pendi
     feed_id     text,               -- 提交成功后回填
     status      text NOT NULL,      -- pending / submitted / done / failed
     created_at  timestamptz NOT NULL DEFAULT now(),
-    updated_at  timestamptz NOT NULL DEFAULT now()
+    updated_at  timestamptz NOT NULL DEFAULT now(),
+    -- 以下 5 列 2026-09-25 加(pending 对账);存量行为 NULL / 0,不回填
+    item_count  integer,            -- 本片条数:反查按沃尔玛 feed 列表的 itemsReceived 精确匹配
+    skus        text[],             -- 本片 SKU 列表:候选 feed 明细的 SKU 集合须与它完全一致
+                                    -- 才收编;收编后按它补落 ops.feed_items
+    post_started_at timestamptz,    -- 请求真正发出前落(单独提交);pending 行上为空 = 确定没发出
+    recon_count integer NOT NULL DEFAULT 0,   -- 反查过几次(收口依据里要报)
+    close_basis text                -- 落 failed 的依据:未发出 / 沃尔玛拒收 HTTP 码 /
+                                    -- 反查未达补交未果 / 提交未确认…
 );
 CREATE UNIQUE INDEX ON ops.feed_log (feed_type, store, payload_key);
--- 启动对账:凡 status='pending'/'submitted' 的行,先查 Walmart 实际 feed 状态再决定补交
+CREATE INDEX feed_log_feed_id_idx ON ops.feed_log (feed_id);   -- 2026-09-25:在途口径
+-- (feed_track.IN_FLIGHT_SQL = 台账 submitted 且 feed_log 未收口)按 feed_id 反查
 -- 防重语义(2026-08-07 定稿):唯一索引拦的是在途行(pending/submitted);
--- 终态行(done/failed)被 _log_claim 重占回 pending 后同载荷可再发(不设时间防重窗)
+-- 终态行(done/failed)被 _log_claim 重占回 pending 后同载荷可再发(不设时间防重窗);
+-- 重占时 item_count / skus 换成这一笔的,post_started_at / recon_count / close_basis 清空。
+-- **pending 对账**(所有者 2026-09-25 批,推翻 08-16「不做对账器」;
+-- services/feed_track.reconcile_pending,feed_poll 每轮先跑它):pending = POST 结局
+-- 不确定、没拿到 feedId,**不等于没提交上**。每轮**只读**反查沃尔玛 feed 列表
+-- (按发送时刻开窗 + 条数 + 候选明细的 SKU 集合核对),期限起点 = post_started_at:
+--   查到 ⇒ 收编(转 submitted、补落 feed_items,时刻用发送时刻),下轮起按落定期限追踪;
+--   发送标记为空、原工作流已不在跑(运行锁空闲)⇒ failed「未发出」;
+--   落定期限内一直查不到 ⇒ failed「提交未确认」;反查一直查不动(或店铺不可调用)
+--   过了期限 + 24 小时 ⇒ 同上;存量行没记条数无法反查 ⇒ 期限 + 24 小时后同上。
+-- **不自动补交**:落 failed 只是解锁载荷(终态行可重占),再不再发由原业务工作流
+-- 下一轮按原方法决定(写操作永不自动兜底)。
 
 CREATE TABLE ops.feed_items (       -- feed 的 SKU 级台账(所有 feed 操作共用)
     feed_id     text NOT NULL,      -- 提交时由 api/feeds 落行(status=submitted)
@@ -718,16 +774,64 @@ CREATE TABLE ops.feed_items (       -- feed 的 SKU 级台账(所有 feed 操作
     workflow    text NOT NULL,
     store       text NOT NULL,
     feed_type   text NOT NULL,
-    status      text NOT NULL,      -- submitted / success / failed / missing
+    status      text NOT NULL,      -- submitted / success / failed / missing(汇总终态、明细里查无)
+                                    -- / overdue / unrecognized / unreadable(见下)
     error_code  text,
     error_desc  text,               -- 沃尔玛给的人话描述(+字段名):光有数字码
-                                    -- 无法诊断(2026-08-09 首跑 DATA_ERROR 教训)
+                                    -- 无法诊断(2026-08-09 首跑 DATA_ERROR 教训);
+                                    -- 合规审核中的行存 pendingStatusDescription,
+                                    -- unreadable 行存读不到的原话
     submitted_at timestamptz NOT NULL DEFAULT now(),
-    resolved_at  timestamptz,
+    resolved_at  timestamptz,       -- **首次**落定时刻,之后不再刷新(2026-09-25)
+    raw_status  text,               -- 沃尔玛原始 ingestionStatus;查无记「明细缺席」,
+                                    -- 读不到记归类(沃尔玛404 / 代理波动 / 店铺不可调用…)
+    settled_by  text,               -- head = 汇总终态时落 / deadline = 到期强制落 /
+                                    -- unreadable = 到期后读不到(存量行两列为 NULL)
     PRIMARY KEY (feed_id, sku)
 );
 -- 终态由 services/feed_track 轮询回写(feed_poll 工作流全局扫,业务工作流也可
 -- 单 feed 轮询);SKU 级状态权威在此,飞书驱动表的"结果"列只是投影。
+-- **落定期限**(所有者 2026-09-25 定稿,官方值不加余量,原句见 refdata/walmart_slas.tsv;
+-- 唯一出处 feed_track.FEED_DEADLINE_MINUTES):改价 15 分钟、库存 4 小时、建品/改品/跟卖
+-- 24 小时、停用 48 小时、删除 72 小时。汇总终态就读明细落定;到期不管汇总怎么说都读明细
+-- 强制落定:仍 INPROGRESS 或(汇总没收工时)明细里查无 ⇒ overdue,状态值不认识 ⇒
+-- unrecognized;到期后读不到明细 ⇒ 404 当场、其他失败宽限 24 小时后 unreadable。
+-- overdue / unrecognized / unreadable = **沃尔玛没给结论**(feed_track.NO_VERDICT_STATUSES),
+-- 不是失败:消费方不许拿它们回收 UPC、不许当失败定案;处置建议按 receipt_none 关单。
+-- **首次落定即定稿**:落账 UPDATE 一律带 `AND status = 'submitted'`,落过的行不改状态、
+-- 不刷 resolved_at(每轮重写会让 problem_scan 在途闸的「待观测」永远成立)。
+CREATE INDEX feed_items_submitted_at_idx ON ops.feed_items (submitted_at);  -- 实际结果回看一周
+
+CREATE TABLE ops.feed_effects (     -- feed 明细的**实际结果**(所有者 2026-09-25 定稿)
+    feed_id     text NOT NULL,
+    sku         text NOT NULL,
+    store       text NOT NULL,
+    feed_type   text NOT NULL,
+    workflow    text NOT NULL,
+    feed_status text NOT NULL,      -- 判定时的 feed 结果(success / missing / overdue /
+                                    -- unrecognized / unreadable;failed 不判)
+    effect      text NOT NULL,      -- effective(生效)/ not_effective(未生效),只有这两个
+    want        text,               -- 目标值(改价 / 改标题,取自处置建议 detail.new;库存不判)
+    observed    text,               -- 观测到的:现值 / 在架 / 缺席 / RETIRED / 仍在架
+    observed_at timestamptz,        -- 那次观测的时刻(观测与实际可能错开,人看时对时刻)
+    basis       text NOT NULL,      -- 判据(人话)
+    judged_at   timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (feed_id, sku)
+);
+CREATE INDEX feed_effects_review_idx ON ops.feed_effects (judged_at) WHERE effect = 'not_effective';
+-- 「feed 结果与实际结果……是两个东西,应该分开」:feed 结果在 ops.feed_items(沃尔玛说
+-- 它执行了什么),实际结果在这里(线上到底变没变)。两本账互不写对方。
+-- 写入方唯一 services/feed_effect.judge(catalog_sync 刷新观测之后调)。口径(所有者 2026-09-26,
+-- 取代「回看 7 天」):
+--   · **只在期限后的第一次观测判**:每店每轮只判落定期限落在 (该店上一次观测, 这一次观测]
+--     的明细,错过这一次的不再补判;上一次观测时刻记在 ops.cursors 'feed_effect:observed'
+--     ({店: 时刻},与判决同事务,空跑一起回滚);某店第一次出现只记基线、不判;
+--   · **观测前同一参数又改过就不判**(后续同参数 feed、单品 PUT 改价);
+--   · **库存不判**(订单随时在扣,快照对不上目标说明不了什么);
+--   · 判**一次**,之后不改(ON CONFLICT DO NOTHING)。
+-- 判据复用现有:改价/标题 = dispositions.maint_effective,删除 = product_events.GONE_SQL,
+-- 上架/跟卖 = 目录出现,停用 = RETIRED 或缺席。**不挂任何自动化**:复核清单(feed 成功 ∧
+-- 未生效,另列没给结论 ∧ 未生效)`python cli.py feed_poll -p review=1` 给人看。
 -- 停用/删除/设置到期日期 + 上架/改价/改库存/改标题 feed 全走这一套 —— 七种
 -- feedType 均已接线(DELETE_ITEM / RETIRE_ITEM / MP_MAINTENANCE / MP_ITEM /
 -- MP_ITEM_MATCH / price / inventory),载荷构造唯一出处 api/feeds.py。
@@ -766,7 +870,8 @@ CREATE TABLE ops.cursors (          -- 各同步任务的增量游标(替代旧�
 --   消费它,改了系统行为一个字节都不变 ⇒ 不产逐格事件;只在**首次出现/整体
 --   消失**时产一条 store_limits_columns_changed(store=NULL,表结构级)
 
--- 店铺日报域(daily_report 工作流;字段语义对齐旧飞书「店铺KPI」32 列)
+-- 店铺日报域(daily_report 工作流;字段语义对齐旧飞书「店铺KPI」32 列,
+--             2026-10-11 另加押款两列 ⇒ 看板 34 列)
 CREATE TABLE ops.rate_events (           -- 跨进程限速事件(api/_client 稀缺桶)
     client_id  text NOT NULL,            -- 店铺维度
     bucket     text NOT NULL,            -- 桶名(唯一出处 _client._RATE_BUCKETS)
@@ -802,6 +907,19 @@ CREATE TABLE ops.store_kpi_daily (
     payout_date      text,
     payment_processor text, settle_cycle text,
     no_hold          boolean,        -- 仅 ACTIVE 且 payout>=closing 时 true
+    hold_amount      numeric,        -- **押款额**(accountSummary.holdAmount)
+    hold_dates       text,           -- 押款区间**原文**,如 "2026-09-13 to
+                                     -- 2026-10-03" —— 是区间不是日期,故 text
+    -- ⚠ 三个余额列的关系(2026-10-06 拿两家店真实响应对卖家中心账单页实证,
+    --   推导全文见 services/kpi.extract_settlement 头注):
+    --     closing_balance **已经扣过**备用金(账单阶梯:期初 + 备用金 + 销售 +
+    --       退款 + 服务费 + 调整 − 已付给你 = 期末余额,两店都严丝合缝)
+    --     closing_balance **没有扣**押款(账单页「回款等待」那行不参与求和)
+    --   ⇒ payout = closing_balance − hold_amount。旧口径多减一次 reserve,而
+    --     接口回的 reserve 是**负数**,减负数=加回来,有备用金的店一律虚高。
+    --   ⚠ payout 是**保守值**:押款按单逐笔释放(发货满 7 天),接口只给总额、
+    --     不给"其中多少已到期",所以有押款的店会低于卖家中心的「待付款金额」
+    --     (A152 实测:本式 1516.31,账单页 2398.36)。宁可少报不虚高。
     prev_payout      numeric,        -- **已停用**(所有者 2026-08-31「这个字段
                                      -- 不需要」)。原口径 = 严格 -14 天那一期。
                                      -- 列不删(历史行的值是当时的真实观测),
@@ -1056,6 +1174,58 @@ CREATE INDEX report_requests_open_idx ON ops.report_requests (store, report_type
 读写只在 `services/item_reports.py`;`docs` 之外的判据(表头守门 / 两列互校 / 报表为准)
 也在那里。
 
+### ops.node_validations(受管仓校验记忆,2026-09-19)
+
+多仓 §3 所有者原句「校验结果缓存一天(节点不会天天变)」的落地——此前只有进程内
+lru,每天每进程从零校验,而校验 = 经该店代理换 token 再 `GET shipnodes` 的一次
+**零重试**远程读,读不到就被判成"不认识"、整店改走默认节点(2026-09-17 三家店
+SSL EOF、09-18 代理账号错,库存全写到了旧节点,`docs/multi_node_plan.md` 2026-09-19 节)。
+
+```sql
+CREATE TABLE ops.node_validations (
+    store         text NOT NULL,
+    node          text NOT NULL,          -- 「维护仓库」填的 FC ID(shipNode)
+    validated_at  timestamptz NOT NULL,   -- 最近一次被 shipnodes 列表认过的时刻
+    known_nodes   jsonb,                  -- 当时列表里的全部 shipNode(排障用)
+    PRIMARY KEY (store, node)
+);
+```
+
+**唯一读写者 `services/store_limits._resolve`**(各链经 `managed_nodes()` 进入)。
+判定四档:保鲜期内(`NODE_VALIDATION_TTL_HOURS`=24)直接用记忆、不调沃尔玛;过期
+才调 shipnodes,认识 ⇒ upsert 刷新;读不到 ⇒ 沿用 ≤`NODE_VALIDATION_MAX_AGE_DAYS`
+(30)天内的旧记忆并**计数进摘要**(兜底三要件);只有「200 且列表非空且不含该 ID」
+才 DELETE 行并判配置错。配置值变了 = 新 (store, node) 无行 = 必须真校验。
+两个常量只在 `store_limits` 出生。排障:`SELECT * FROM ops.node_validations ORDER BY validated_at`
+看每家配置店最近一次被认过的时间;行不存在 = 从没认过(新填 / 填错被抹)。
+
+### ops.ship_node_requests(建仓请求台账,2026-10-24)
+
+`node_create` 的防重状态(所有者定稿 2026-10-24 建仓转正,`docs/multi_node_plan.md` 同日节)。
+`POST shipnodes` 不幂等(重发 = 重名建两个仓),所以**先 INSERT pending 再调接口**。
+
+```sql
+CREATE TABLE ops.ship_node_requests (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    store           text NOT NULL,
+    ship_node_name  text NOT NULL,        -- 防重键(同店同名不重建)
+    payload         jsonb NOT NULL,       -- 发出去的 shipNode[] 元素原文
+    status          text NOT NULL,        -- pending / created / failed
+    ship_node       text,                 -- 沃尔玛生成的 FC ID(created 时有)
+    note            text,                 -- 被拒原文 / 反查结论
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    settled_at      timestamptz
+);
+CREATE INDEX ship_node_requests_open_idx ON ops.ship_node_requests (store, ship_node_name, status);
+```
+
+状态机:`pending → created | failed`。200 ⇒ created;4xx ⇒ failed(确认未达);网络中断 /
+5xx / 200 读不出节点 ⇒ **留 pending**。下次对同店同仓名重跑:先 `GET shipnodes` 反查,在册 ⇒
+收编 created;不在且超 `services/ship_nodes.PENDING_GRACE_MINUTES`(10 分钟)⇒ failed
+「反查未见」后才允许重发;期内 ⇒ 该店本轮按兵不动。**唯一读写者 `services/ship_nodes`**。
+排障:`SELECT * FROM ops.ship_node_requests ORDER BY id DESC` —— 一家店建过几次仓、哪次被拒
+为什么,全在 note。
+
 ### ops.dispositions(处置建议台账:「建议」与「执行」的分界面)
 
 两条链共用一张表:`maintenance_scan`/`problem_scan` 写建议,
@@ -1070,19 +1240,49 @@ CREATE INDEX report_requests_open_idx ON ops.report_requests (store, report_type
 | `action` | **该谁干**:delete/retire/relist → `problem_product_cleanup`;title/price/inventory → `maintenance` | 执行件按它领取(`claim(actions=…)`),与 source 无关 |
 | `executed_by` | 最终**是谁**提交的 feed | 2026-08-24 新增;此前只能靠 source 猜 |
 | `detail->>'ship_node'` | 这条建议要写**哪个发货节点**(多仓批次 2) | 未配置「维护仓库」的店**不带这个键**(建议行与改造前逐字节一致,执行件走 legacy 路径)。带了就决定两件事:写通道(分节点 PUT / MP_INVENTORY feed)与落定判据(按 `catalog.item_node_inventory` 而非 `walmart_items.avail_qty`) |
+| `detail->'atoms'` | 这条建议的逐原子归类 `[{code, policy_name, text}]`(2026-09-10,problem_scan 写) | 与 `problem_categorized` 事件同款;`category` 列只是主码,复合原文还带哪些原子(「End Date 过期; 禁售」)看这里。维护链的建议行不带这个键 |
 | `sources` | 每个支撑来源各一格:`{来源: {action, code, reason, at}}` | 展示用的 reason/category 由 `claim()` 按它现算(单来源逐字不变,多来源拼成「维护:… \| 审核:…」);`reason`/`category` 两列是**首次建议**的病历,不再被后写方覆盖 |
+| `detail->>'settled_by'` | **是谁判的**这条落定 | 破坏类三种来源(2026-09-09):`delete_verified`/`delete_not_effective` = 观测判;`receipt_gone` = 回执码 ∈ `registry.resources.WALMART_ERR_ITEM_GONE`(沃尔玛说这个 SKU 已经不在了 ⇒ confirmed,**不论回执 status** —— QARTH「No matching record」是 status=success 带回来的);`receipt_failed` = 回执 failed/missing(含 WFS 不许删等永久拒)⇒ ineffective;`receipt_none`(2026-09-25)= 回执**没给结论**(overdue / unrecognized / unreadable)⇒ ineffective 关单,不是失败。维护三类是 `observed`/`value_unchanged`,超期放行是 `expired`。同时并进 `detail` 的还有 `receipt_status`/`error_code`/`error_desc`(截 300),查账不用再回 `ops.feed_items` 翻 |
+| `detail->>'withdrawn_reason'` | **为什么撤**这条建议 | `withdraw_stale` 调用方传的原因原文:「本轮扫描不再建议(限 X)」= 商品自己恢复正常了;「店铺不维护(凭证未启用 / 店铺已终止)」(2026-10-22,维护链)/「店铺不处置(…)」(同日,问题商品链 scan / audit 来源)= 整店不维护。两个分支都写(空 keep 分支此前漏写)。⚠ 合并行只撤掉自己那一格、仍为 suggested 时也带这个键 —— 它不代表 status=withdrawn |
 
 改码(批次 3)只准经两个积木碰这张表:`dispositions.open_executing_count`
 (前置闸:改码前该店必须无 `executing` 行 —— 它等的观测判决会随身份列一起换掉,
-从此永远等不到)与 `dispositions.rekey_suggested`(把 `suggested` 行从旧码搬到
-新码,`asin` 列 coalesce 补上;新码名下已有同动作未落定行的**不迁不删只点名**,
-`executing` 行一概不碰)。工作流里裸写 `UPDATE ops.dispositions SET sku = …`
+从此永远等不到)与 `dispositions.rekey_open`(把旧码名下**未落定**的行搬到新码,
+`asin` 列 coalesce 补上、`detail` 留 `rekeyed_from`/`rekeyed_at`;新码名下已有同动作
+未落定行的**不迁不删只点名**)。⚠ 迁的面 2026-09-08 扩了一次(原名
+`rekey_suggested`,docs/sku_plan.md §9.15):**全部 `suggested` + 维护组
+(title/price/inventory)的 `executing`** —— 改码是同一个 item 上原地换码(同 wpid),
+维护三类的判决对象就是新码那一行;**破坏组(delete/retire)的 `executing` 仍一概不碰**
+(它们等的是「这个 SKU 不见了」,改码后旧码正好消失)。`executed_at` **不刷新**。工作流里裸写 `UPDATE ops.dispositions SET sku = …`
 即违规:它绕过状态机、撞得上下面那条部分唯一索引、还漏掉 asin 列。
+
+⚠ **回执落定是 2026-09-09 补的第二、三条路**(`dispositions._SETTLE_RECEIPT_SQL`)。
+此前破坏类**只有观测一条落定路径**,而观测流的起点是**成功**回执 —— 失败的回执
+一条都进不去,全船队约 800 条 delete/retire 停在 executing 数周,下面那条部分唯一
+索引又挡住同 SKU 再建议 ⇒ 永不重删(诊断与码表 `docs/backlog.md` §十三)。
+`receipt_gone` 只是**处置账的收尾,不是身份层的结论**:那条 SQL 不弃码、不改
+`catalog.walmart_items`、不记 `catalog.product_events`。「还建不建议」是另一个问题,
+由 `problem_scan` 按**最近一次**回执码判(`services/feed_track.receipt_blocked`)。
+
+索引(2026-09-26 补 `dispositions_feed_sku_idx`):主键 `id`;`dispositions_open_uidx (store, sku, action)`
+部分唯一(未落定);`dispositions_status_idx (status, suggested_at)`;`dispositions_feed_sku_idx (feed_id, sku)
+WHERE feed_id IS NOT NULL` —— 按 feed 反查处置行(实际结果取目标值等)。⚠ 没有它时每次反查都把整张表扫一遍:
+当天生产实见 1.88 万个候选逐条全表扫 65.8 万行,日报链卡 44 分钟不报错。**这张表只增不删,凡是逐行 / 逐候选
+反查它的 SQL,先确认过滤列有索引。**
 
 未落定唯一性是 `(store, sku, action)` 的部分唯一索引 —— **动作在键里不能去掉**:
 `problem_scan` 对顽固件同时建议 retire 与 delete(双 feed 齐发),合成一条会让
 其中一个的落定结果覆盖另一个。「破坏类存在即压制同 SKU 的维护类」不靠索引,
 靠 `claim()`(索引管不了跨行的条件,而且压制必须与两个扫描件谁先跑无关)。
+
+⚠ **这条索引决定了落定必须在写建议之前**(2026-10-19):同键已有 `executing` 行时
+`suggest_many` 的 upsert 是 no-op(`ON CONFLICT … DO UPDATE … WHERE status='suggested'`)。
+维护三类的落定(`settle_maintenance` + `expire_executing`)因此在 **`maintenance_scan`
+写建议之前、同一事务内**调;此前放在执行件 `maintenance` 开头(链序在扫描件之后),
+天天要改的 SKU 被砍成隔天一次(D 日提交 → D+1 扫描撞 executing 写不进 → 执行件才落定
+→ D+2 才重新建议)。破坏类的落定(`settle`)仍在 `problem_product_cleanup` 开头 ——
+删除不需要天天重发,观测核验期限内(删除 72h / 停用 48h,`feed_track` 期限表)挡住
+重复建议正是想要的;最坏只是把重删推迟一天(拿不准就不删)。
 
 ## audit — 审核域(2026-08-13 批次 A,迁自 walmart-audit-system)
 
@@ -1187,3 +1387,39 @@ has passed…」两条互相矛盾的理由(实见 B0FHPSYT8N)。收窄后已下
 
 顺带一个**语义收紧**:只看**当前**结论是 reject 的。曾经拒过、现在已经过了的
 不是冲突(那是审核改判,正常)——首版把它们捞进来既慢又答非所问。
+
+### ⚠ 同款第二次:日报链卡 44 分钟(2026-09-26 生产实遇,已修)+ 全仓排查
+
+`services/feed_effect` 的候选查询对 1.88 万个候选逐个 `LATERAL (… FROM ops.dispositions WHERE feed_id = …
+ORDER BY id DESC LIMIT 1)`,`feed_id` 上没有索引 ⇒ 每个候选把 65.8 万行扫一遍;库里没设查询超时,
+44 分钟不报错。与上面 08-14 那次**同一个形状**:逐行 / 逐候选去探一张大表,而探的列没有索引。
+当天全仓四路排查,按同一形状补修(沙箱按生产量级造数实测):
+
+| 位置 | 问题 | 修法 |
+|---|---|---|
+| `services/feed_effect`(catalog_sync) | 逐候选全表扫 `ops.dispositions` | 整批一次 join + `dispositions_feed_sku_idx (feed_id, sku)`;单店 5.0 秒 → 全部 100 店 0.6 秒 |
+| `list_new._SQL_ATTEMPTS`(每天) | 逐候选 LATERAL 按 store 扫该店整段事件史(event、detail 都没索引) | 最近一次弃码整批聚合一次(g CTE)+ `product_events_event_idx (event, occurred_at DESC)` |
+| `upc_pool.burn / retag_sku / claim`、撞库探查(catalog_sync、feed_poll、sku_migrate) | 按 (店, ASIN) 找号没有索引,烧号**逐对**调 ⇒ 一批几千次整池扫描 | `upc_pool_store_asin_idx (store, asin) WHERE status IN ('claimed','used')`;单次 35 ms → 0.3 ms |
+| 维护链 `_SQL_AMZ_JOIN`、上架链 `amz_source`、分配两处(product_pool / alloc_survey) | 逐行 LATERAL 读 `latest_snapshot` 视图 = 每行把该 ASIN 全部历史快照读出来排序(维护链 09-03 实测单条 2 分半) | 直接读 `catalog.snapshots` 走 `snapshots_mkt_asin_scraped_idx`,结果逐行相同 |
+| `order_audit._SNAP_SQL`(每小时) | 视图的新鲜度条件压不进去,每 ASIN 读全部历史 | 窗口放进 DISTINCT ON 之内直接读表,结果逐行相同 |
+| 维护链「连续 N 天缺货」(近 15 天全部观测) | 按时间窗扫快照没有可用索引 ⇒ 每天整表扫 | `snapshots_scraped_at_brin`(BRIN,几十 KB) |
+| `list_new._SQL_UNEXPLAINED`(每天) | 为几百行提示把整本事件账本按身份键聚合一遍 | 只问本轮待上架 ASIN,条件压进视图走 `product_events_identity_idx` |
+| `problem_scan._SQL_LAST_CAT`(每天) | 对全部历史归类事件逐条拆 atoms 再挑最新 | 先挑最新再拆;200 万事件 3.2 秒 → 0.8 秒 |
+| `sku_migrate._SQL_OBSERVE` | 逐行 EXISTS 按 store 扫目录(last_seen_at 无索引) | 整店最新观测时刻只算一次 |
+| `dispositions.destructive_executed_today`(每次清理) | 近 20 小时按 executed_at 取,无索引整表扫 | `dispositions_executed_at_idx` |
+
+兜底(防"不报错的慢"再次无声卡死):`registry/db` 每条连接带单条 SQL 超时 30 分钟、连接名
+`walmartapi:<工作流>`(`pg_stat_activity` 里认得出是谁的查询);附属步骤自带更紧的 `SET LOCAL`;
+`db_init` 不限语句时长但等锁 30 秒即退。**写逐行 / 逐候选关联之前,先确认被探的列有索引**;
+不许在 LATERAL 里读 `latest_snapshot` 视图(直接读 `catalog.snapshots`)。
+
+
+### 2026-11-15 日报订单历史修正（无 schema 变更）
+
+`ops.store_kpi_daily` 的 orders_count、sales_amount 允许由 daily_report 的
+orders_reconcile 阶段或每日最近 7 天复核校正。仅当完整 API 窗口与补齐后的
+orders.order_lines 汇总一致时更新，比较旧两列防并发覆盖，其余 KPI 原样保留。
+日期沿用报告日 06:30 截止的 24 小时窗口，详见 schedule_plan.md。
+
+`ops.dedupe(scope='order_audit:screenshot')` 的 gone 标记可在采集端同批次同
+ASIN 恢复 done 且图片成功上传后升级为 file_token；已存在 file_token 不覆盖。

@@ -2,9 +2,10 @@
 
 用法:
   python cli.py daily_report                       # **默认全链**:kpi(含影刀)→ board → 推送飞书
-  python cli.py daily_report -p phase=kpi          # 只采集 KPI
-  python cli.py daily_report -p phase=kpi -p yingdao=input  # 只产出影刀输入清单,不 spawn
-  python cli.py daily_report -p phase=kpi -p yingdao=1   # 含影刀链(停旧调度后才可开)
+  python cli.py daily_report -p phase=kpi          # 采集 KPI(**默认含影刀**,社区版/创业版每次扣一次影刀额度)
+  python cli.py daily_report -p phase=kpi -p yingdao=0      # 只采集 KPI,不接影刀
+  python cli.py daily_report -p phase=kpi -p yingdao=input  # 只产出影刀输入清单,不触发影刀
+  python cli.py daily_report -p phase=orders_reconcile -p dates=2026-11-11,2026-11-13 -p stores=店1,店2
   python cli.py daily_report -p phase=board [-p days=90]   # 只刷 KPI 看板(总览+历史)
   python cli.py daily_report -p phase=push -p push=1   # 生成日报并真正推送(飞书 webhook)
   python cli.py daily_report -p store=A085朱丽霖    # 单店(kpi 阶段)
@@ -20,22 +21,24 @@ report 端点,xlsx)+ 订单中心 perf_events 归 `workflows/perf_problems.py`,
 与旧系统的关键差异(设计决策见 docs/legacy_survey.md #daily_report 迁移建议):
 - PG 是权威(ops.store_kpi_daily / ops.perf_problem_orders),飞书降级为展示层
   ——消掉旧系统「清空飞书全表再重写,中途崩溃=历史全丢」的最大风险
-- KPI 看板(所有者定稿 2026-08-08):新表格两页——总览(每店最新一行全 32 列)
+- KPI 看板(所有者定稿 2026-08-08):新表格两页——总览(每店最新一行全 34 列)
   + 历史(全店合一近 90 天),整表重写可随时重建;旧「店铺KPI」表 72 张
   每店分页**停更归档**(仅剩两个角色:kpi_history_import 的只读导入源、
   yingdao=1 的影刀输入 A:H——影刀 RPA 内部读旧表,切换需先改 RPA 再换 env)
 - 在线商品/有库存/无库存 三列直接读 catalog.walmart_items(catalog_sync 的产出),
   不再翻页调 /v3/items——中央库复用,省 60/min 配额
 - 昨日出单/销售额两列改读 orders.order_lines(所有者认可 2026-08-08):当前为
-  双算对拍期——API 现拉仍是权威值,库算值只记日志差异;连续对平后摘除 API
-  拉取,order_sync 成为本工作流的调度前置
+  API 本轮完整拉取后先补齐订单库,再对拍;失败保留原 KPI、不写零。
+  每天复核最近 7 天历史差异,用同窗口 API 与库交叉确认后只校正单量/销售额
 - 影刀接入(-p yingdao=1;2026-08-08 接入,2026-08-15 改为文件衔接):
-  写 input.json 影刀输入清单(过滤空 sellerId 行——A147 事故防线)→ spawn 影刀
-  → 等 latest.json 新鲜 → 回填当日卖家名称/销售状态。
+  写 input.json 影刀输入清单(过滤空 sellerId 行——A147 事故防线)→ 经影刀本地
+  任务接口提交并跟踪到终态(2026-10-31 起;1.22.x 删了 shadowbot:Run 协议,见
+  services/yingdao)→ 核对 latest.json 新鲜 → 回填当日卖家名称/销售状态。
   **不再经飞书**:原「先把总览写飞书 → 影刀读飞书拿 sellerId」已删,新影刀
   应用直接读 paths.yingdao_input_file()。`-p yingdao=input` 是接入调试档:
-  只产出清单不 spawn,旧调度还开着时也能安全跑。默认关:切换期仍由旧系统 8 点驱动影刀,
-  **停旧 walmart-kpi-daily 之前严禁开启**(双 spawn 互抢,新鲜度校验会
+  只产出清单不触发影刀,旧调度还开着时也能安全跑。默认开(所有者定稿 2026-08-16;
+  社区版/创业版账号每提交一次扣一次每日额度,人工补跑也算),
+  **旧 walmart-kpi-daily 没停之前必须显式 -p yingdao=0 或 input**(两边各触发一次互抢,新鲜度校验会
   反复失败到超时);未开/超时时只读现有 latest.json(新鲜才用销售状态;
   卖家名称允许 stale 补 + 跨日延续)
 - **默认全链**(所有者定稿 2026-08-16 走进生产):不带参数 = kpi(含影刀)+ 看板 +
@@ -47,14 +50,14 @@ report 端点,xlsx)+ 订单中心 perf_events 归 `workflows/perf_problems.py`,
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 import httpx
 
 from api import _client, feishu, insights, orders as orders_api, reports
 from registry import db, paths, resources
-from services import kpi, order_lines, settlements, store_events, \
+from services import kpi, order_lines, order_reporting, settlements, store_events, \
     store_retry, stores as stores_svc, yingdao
 
 DANGEROUS = False
@@ -70,7 +73,8 @@ INSERT INTO ops.store_kpi_daily (
     orders_count, sales_amount, otd_rate, cancel_rate, vtr_rate, srr_rate,
     refund_rate, negative_rate, return_rate, inr_rate, period_sales, commission,
     refund_amount, closing_balance, reserve_to_date, payout, payout_date,
-    payment_processor, settle_cycle, no_hold, total_payout, updated_at)
+    payment_processor, settle_cycle, no_hold, hold_amount, hold_dates,
+    total_payout, updated_at)
 VALUES (%(store)s, %(data_date)s, %(seller_name)s, %(partner_id)s, %(seller_id)s,
         %(store_status)s, %(payment_status)s, %(sales_status)s, %(items_online)s,
         %(items_in_stock)s, %(items_out_stock)s, %(orders_count)s, %(sales_amount)s,
@@ -78,7 +82,7 @@ VALUES (%(store)s, %(data_date)s, %(seller_name)s, %(partner_id)s, %(seller_id)s
         %(negative_rate)s, %(return_rate)s, %(inr_rate)s, %(period_sales)s,
         %(commission)s, %(refund_amount)s, %(closing_balance)s, %(reserve_to_date)s,
         %(payout)s, %(payout_date)s, %(payment_processor)s, %(settle_cycle)s,
-        %(no_hold)s, %(total_payout)s, now())
+        %(no_hold)s, %(hold_amount)s, %(hold_dates)s, %(total_payout)s, now())
 ON CONFLICT (store, data_date) DO UPDATE SET
     -- 影刀两列:本轮为空不覆盖旧值(旧系统 A-H 保护语义的 PG 等价)
     seller_name = COALESCE(EXCLUDED.seller_name, ops.store_kpi_daily.seller_name),
@@ -98,6 +102,7 @@ ON CONFLICT (store, data_date) DO UPDATE SET
     payout_date = EXCLUDED.payout_date,
     payment_processor = EXCLUDED.payment_processor,
     settle_cycle = EXCLUDED.settle_cycle, no_hold = EXCLUDED.no_hold,
+    hold_amount = EXCLUDED.hold_amount, hold_dates = EXCLUDED.hold_dates,
     total_payout = EXCLUDED.total_payout, updated_at = now()
 """
 
@@ -169,14 +174,8 @@ def _pg_order_stats(store_name: str, win_start: str, win_end: str) -> tuple[int,
     订单数 = 窗口内下单的 PO 数(meta.totalCount 的库等价 = COUNT(DISTINCT po_id)),
     销售额 = 行 PRODUCT 费用合计(order_lines.product_amount 同源)。
     """
-    with db.pg_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            "SELECT count(DISTINCT po_id), coalesce(sum(product_amount), 0)"
-            " FROM orders.order_lines"
-            " WHERE store = %s AND order_date >= %s AND order_date < %s",
-            (store_name, win_start, win_end))
-        row = cur.fetchone()
-    return int(row[0]), round(float(row[1]), 2)
+    count, amount = order_reporting.pg_stats(store_name, win_start, win_end)
+    return count, float(amount)
 
 
 def _collect_store_kpi(store: dict, data_date, win_start: str, win_end: str,
@@ -206,15 +205,8 @@ def _collect_store_kpi(store: dict, data_date, win_start: str, win_end: str,
 
     settle = kpi.extract_settlement(reports.payment_statement(store))
 
-    stats: dict = {}
-    sales = 0.0
-    try:
-        for order in orders_api.iter_orders(store, created_start=win_start,
-                                            created_end=win_end, stats=stats):
-            sales += orders_api.order_product_sales(order)
-    except Exception as e:
-        logger.warning("店铺 %s 订单窗口拉取失败(单量/销售额置 0): %s", name, e)
-        stats["total"] = 0
+    # 同一轮完整 API 结果先落订单库,再对拍;失败向上抛,不拿 0 覆盖 KPI。
+    api_orders, sales = order_reporting.sync_window(store, win_start, win_end)
 
     online, in_stock, out_stock = _pg_item_counts(name)
 
@@ -222,8 +214,7 @@ def _collect_store_kpi(store: dict, data_date, win_start: str, win_end: str,
     orders_diff = None
     try:
         db_orders, db_sales = _pg_order_stats(name, win_start, win_end)
-        api_orders = stats.get("total", 0)
-        if db_orders != api_orders or abs(db_sales - sales) > 0.01:
+        if db_orders != api_orders or abs(Decimal(str(db_sales)) - sales) > Decimal("0.01"):
             orders_diff = (f"API {api_orders} 单/${sales:.2f}"
                            f" vs 库 {db_orders} 单/${db_sales:.2f}")
             logger.info("对拍[订单列] %s:%s", name, orders_diff)
@@ -245,7 +236,7 @@ def _collect_store_kpi(store: dict, data_date, win_start: str, win_end: str,
         "payment_status": settle["payment_status"],
         "items_online": online, "items_in_stock": in_stock,
         "items_out_stock": out_stock,
-        "orders_count": stats.get("total", 0), "sales_amount": round(sales, 2),
+        "orders_count": api_orders, "sales_amount": sales,
         "otd_rate": rates.get("otd"), "cancel_rate": rates.get("cancellations"),
         "vtr_rate": rates.get("vtr"), "srr_rate": rates.get("srr"),
         "refund_rate": rates.get("refunds"),
@@ -258,6 +249,7 @@ def _collect_store_kpi(store: dict, data_date, win_start: str, win_end: str,
         "payout_date": settle["payout_date"],
         "payment_processor": settle["payment_processor"],
         "settle_cycle": settle["settle_cycle"], "no_hold": settle["no_hold"],
+        "hold_amount": settle["hold_amount"], "hold_dates": settle["hold_dates"],
         # 累计回款 = 结算台账各账期之和(settlement_sync 维护)。
         # ⚠ 台账里没有这家店 ⇒ **留空,不写 0**:那是"还没同步过账期",
         # 与"确实一分钱没回"是两件事,写 0 会让人以为查过了。
@@ -270,7 +262,7 @@ def _collect_store_kpi(store: dict, data_date, win_start: str, win_end: str,
 _YINGDAO_MODES = {
     "": "",                                     # 不接影刀(默认)
     "0": "", "false": "", "no": "",
-    "input": "input",                           # 只产出 input.json,不 spawn
+    "input": "input",                           # 只产出 input.json,不触发影刀
     "1": "full", "true": "full", "yes": "full",  # 全链路
 }
 
@@ -278,23 +270,25 @@ _YINGDAO_MODES = {
 def _yingdao_mode(raw) -> str:
     """输入:-p yingdao 原值 → 输出:''(不接)/'input'(只产清单)/'full'(全链路)。
 
-    'input' 是接入调试档:写完清单就返回,**不 spawn**。用它可以在旧
-    walmart-kpi-daily 还开着的时候安全地跑——不 spawn 就没有双 spawn 互抢,
+    'input' 是接入调试档:写完清单就返回,**不触发影刀**。用它可以在旧
+    walmart-kpi-daily 还开着的时候安全地跑——不触发就没有两边各跑一次互抢,
     也就不会把旧系统那次影刀的新鲜度校验搅坏。
     """
     key = str(raw if raw is not None else "").strip().lower()
     if key not in _YINGDAO_MODES:
         raise ValueError(
-            f"yingdao 只接受 input(只产清单不 spawn)/1(全链路)/0(不接),收到:{raw!r}")
+            f"yingdao 只接受 input(只产清单不触发影刀)/1(全链路)/0(不接),收到:{raw!r}")
     return _YINGDAO_MODES[key]
 
 
-def _yingdao_refresh(rows: list[dict], data_date, do_spawn: bool = True) -> str:
-    """输入:当日已入库 KPI 行 + 是否 spawn → 输出:影刀链路结果行。
+def _yingdao_refresh(rows: list[dict], data_date, do_run: bool = True) -> str:
+    """输入:当日已入库 KPI 行 + 是否触发影刀 → 输出:影刀链路结果行。
 
     三步:①写 input.json 影刀输入清单(空 sellerId 行过滤——A147 事故:影刀打开
-    /seller//cp/shopall 会崩掉整条 RPA 循环)②spawn + 等 latest.json 新鲜
-    ③回填当日卖家名称/销售状态。任一步失败只降级不报错:已入库值有跨日延续兜底。
+    /seller//cp/shopall 会崩掉整条 RPA 循环)②经本地任务接口提交影刀并跟踪到
+    终态、核对 latest.json 新鲜(services/yingdao.run_robot)③回填当日卖家名称/
+    销售状态。任一步失败只降级不报错:已入库值有跨日延续兜底;失败类别与
+    taskId 原样进摘要,一眼看得出卡在"没开 / 没登录 / 被拒 / 跑挂 / 没写出"哪一步。
 
     ⚠ 输入清单只含**本轮真跑到的店**,不与任何历史合并 —— 旧的飞书投影会把
     上次的行保留下来(sheet 是长存的),于是单店跑 `-p store=X` 也会让影刀去抓
@@ -309,15 +303,14 @@ def _yingdao_refresh(rows: list[dict], data_date, do_spawn: bool = True) -> str:
     if st["unknown_status"]:     # 空状态照常纳入,但必须在摘要里看得见
         line += f",⚠ 状态为空仍纳入 {st['unknown_status']} 店(结算解析该查)"
     if not written:
-        return line + ",无可抓店铺,跳过 spawn"
-    if not do_spawn:        # -p yingdao=input:接入调试用,见下方 run() 注释
-        return line + ",仅产出清单(yingdao=input),未 spawn"
+        return line + ",无可抓店铺,未触发影刀"
+    if not do_run:          # -p yingdao=input:接入调试用,见下方 run() 注释
+        return line + ",仅产出清单(yingdao=input),未触发影刀"
 
     trigger = datetime.now(timezone.utc)
-    if not yingdao.spawn():
-        return line + ",spawn 失败/未配置,沿用旧值"
-    if not yingdao.wait_fresh(trigger):
-        return line + ",等待超时,沿用旧值(卖家名称跨日延续兜底)"
+    res = yingdao.run_robot(trigger)
+    if not res.ok:
+        return line + f",{res.line()},沿用旧值(卖家名称跨日延续兜底)"
 
     names, statuses = _load_frontend(fresh_within_hours=1)
     updated = 0
@@ -339,7 +332,7 @@ def _yingdao_refresh(rows: list[dict], data_date, do_spawn: bool = True) -> str:
                 " WHERE store = %s AND data_date = %s",
                 (new_name, new_status, row["store"], data_date))
             updated += cur.rowcount
-    return line + f",抓取新鲜,回填 {updated} 店"
+    return line + f",抓取新鲜,回填 {updated} 店({res.line()})"
 
 
 def _phase_kpi(store_list: list[dict], data_date, yingdao_mode: str = "") -> str:
@@ -402,7 +395,7 @@ def _phase_kpi(store_list: list[dict], data_date, yingdao_mode: str = "") -> str
     if yingdao_mode and rows_ok:
         try:
             line += "\n" + _yingdao_refresh(rows_ok, data_date,
-                                            do_spawn=yingdao_mode == "full")
+                                            do_run=yingdao_mode == "full")
         except Exception as e:
             logger.exception("影刀链路失败(已入库值不受影响): %s", e)
             line += f"\n影刀:链路失败({e}),沿用旧值"
@@ -417,7 +410,11 @@ _BOARD_HEADER = ["店铺", "日期", "卖家名称", "partnerId", "sellerId", "�
                  "昨日销售额($)", "准时送达(90%)", "取消率", "有效追踪(99%)",
                  "卖家回复率(95%)", "退款率", "差评率", "退货率", "未收到",
                  "账期销售额($)", "佣金", "退款金额", "期末余额", "迄今备用金($)",
-                 "回款", "回款日", "收款方", "结算周期", "无Hold", "累计回款"]
+                 "回款", "回款日", "收款方", "结算周期", "无Hold",
+                 # 押款两列(2026-10-11):期末余额里**没扣**押款,所以「回款」
+                 # 少掉的那笔就在这里;「回款等待期」是 "2026-09-13 to 2026-10-03"
+                 # 这样的区间原文,是文本不是日期,别给它配日期格式
+                 "等待回款($)", "回款等待期", "累计回款"]
 
 
 _DATE_EPOCH = datetime(1899, 12, 30).date()     # 飞书/Excel 日期序列起点
@@ -486,7 +483,7 @@ def _board_formats(n_rows: int) -> list[tuple[str, str]]:
                    "srr_rate", "refund_rate", "negative_rate", "return_rate",
                    "inr_rate", "period_sales", "commission", "refund_amount",
                    "closing_balance", "reserve_to_date", "payout",
-                   "total_payout"):
+                   "hold_amount", "total_payout"):
             items.append((f"{letter}2:{letter}{end}", "#,##0.00"))
     return items
 
@@ -591,14 +588,26 @@ def run(params: dict) -> str:
     # 默认全链(所有者定稿 2026-08-16):kpi + 影刀 + 看板 + 推送。
     # 调度里只写工作流名就是完整一轮,不必逐个 phase 拼命令。
     phase = str(params.get("phase", "all"))
-    if phase not in ("all", "kpi", "board", "push", "settle_debug"):
+    if phase not in ("all", "kpi", "board", "push", "settle_debug", "orders_reconcile"):
         if phase == "problems":     # 已摘出为独立工作流(2026-08-08)
             return "问题订单已独立:改跑 python cli.py perf_problems"
         if phase == "settlement":   # 已摘出为独立工作流(2026-08-10)
             return "对账明细已独立:改跑 python cli.py settlement_sync"
-        return ("phase 只接受 all/kpi/board/push/"
+        return ("phase 只接受 all/kpi/board/push/orders_reconcile/"
                 f"settle_debug,收到:{phase}")
     data_date = datetime.now(kpi.CN_TZ).date()
+
+    dry_run = bool(params.get("dry_run", False))
+    if dry_run and phase != "orders_reconcile":
+        return "DRY-RUN:日报将先补齐窗口订单、复核最近 7 天历史订单两列,再刷新看板;未执行写入"
+    if phase == "orders_reconcile":
+        names = [n.strip() for n in str(params.get("stores", params.get("store", ""))).split(",") if n.strip()]
+        store_list = stores_svc.load_stores(names or None)
+        dates = ([date.fromisoformat(d.strip()) for d in str(params["dates"]).split(",")]
+                 if params.get("dates") else None)
+        return order_reporting.reconcile_history(
+            store_list, data_date, dates=dates,
+            days=int(params.get("history_days", 7)), dry_run=dry_run)
 
     if phase == "settle_debug":     # 结算解析诊断:单店打点关键键全部出现位置
         if not params.get("store"):
@@ -625,6 +634,8 @@ def run(params: dict) -> str:
         except ValueError as e:
             return str(e)
         lines.append(_phase_kpi(store_list, data_date, mode))
+        lines.append(order_reporting.reconcile_history(
+            store_list, data_date, days=int(params.get("history_days", 7))))
     if phase in ("all", "board"):
         try:
             lines.append(_phase_board(int(params.get("days", 90))))

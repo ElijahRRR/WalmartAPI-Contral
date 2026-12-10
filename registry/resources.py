@@ -7,6 +7,7 @@
 - 新表建好后:在「表格清单」区补一个 Bitable 条目,并同步更新 docs/feishu_tables.md。
 """
 
+import datetime as _dt
 import os
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -102,6 +103,30 @@ def feishu_notify_to() -> str | None:
 # 解析天然认 "Yes")。⚠ 错键名 = 闸恒放行("明确真值才拦"方向),改名必须重探。
 AMZ_CUSTOM_FLAG_KEY = "is_customized"
 
+# 二手/翻新判据键(所有者定稿 2026-09-14:「对于二手商品,库存设置为 0,然后沿用
+# 15 天无货就删除的逻辑」)。采集侧 2026-09-14 新增(amazon-scraper-v4 commit
+# 9c70ce0「feat(asin_data): 新增 offer_condition 分辨二手/翻新」),随采集载荷
+# 落 snapshots.raw —— 与 is_customized / is_fba / stock_status 同款先例
+# (契约字段表未列为一等字段,但 `_raw()` 是"裁剪后的原样载荷",本键不在它的
+# 剔除清单里,所以确实到得了我们库里)。
+#
+# 取值域(采集契约 docs/erpapi_contract.md §4.3):
+#   Used - Like New / Used - Very Good / Used - Good / Used - Acceptable /
+#   Open Box / Collectible / Renewed / Refurbished;读不到一律 `N/A`。
+# ⚠ **全新品也是 `N/A` 而不是 `New`** —— 全新 offer 的 buybox 根本不写品相,
+#   所以 `N/A` 的含义是「未知」,不是「全新」。判据据此**反着写**(见
+#   services/maintenance_intents.used_offer),不许在别处正着列白名单。
+# ⚠ 它是**观测值不是产品属性**:同一个 ASIN 上可以同时挂全新与二手 offer,
+#   buybox 换人这个值就变。所以处置是可逆的清零,不是直接删除。
+# ⚠ 错键名 = 闸恒放行(与定制品闸同向:明确真值才拦),改名必须重探:
+#   SELECT raw ->> '<键名>', count(*) FROM catalog.latest_snapshot
+#   WHERE raw ? '<键名>' GROUP BY 1;
+# ⚠ 采集侧该功能**上线后需要一次真实验证**(其 commit 原话:开发环境没有
+#   Amazon 通道、无可回放语料;DOM 结构若已变,症状是**静默全部返回 N/A**)。
+#   在我们这侧的表现就是"一条二手都判不出来",所以首轮真跑要对着上面那条探针
+#   看命中数,别只看摘要没报错。
+AMZ_OFFER_CONDITION_KEY = "offer_condition"
+
 # SKU 身份|来源字母登记(所有者定稿 2026-09-02;sku_plan §2)。
 # ① 这里登记的是**所有者要拍的取值**(source_type → 12 位不透明码的首位字母),
 #    属外部配置,按铁律 3 收在 registry;工作流按自己的 source_type 查表,没人手填。
@@ -128,14 +153,26 @@ VARIANT_GROUP_LETTER = "G"
 #  沃尔玛 feed 规范(蓝图 §5.1 定稿;全项目唯一出处,旧系统同一版本号抄了 3 份)
 # ══════════════════════════════════════════════════════════════════════════════
 
-# ⚠ 官方版本表约 4-6 周滚动一版,需定期核对(2026-08-05 核验):
-#   DELETE_ITEM 的 5.0.20250919 仍是官方现值;MP_MAINTENANCE 用官方当前推荐值
-#   (旧系统在用的 5.0.20260304 已过时);RETIRE_ITEM 官方 guide 已消失仅存枚举,
-#   版本 1.0 为旧系统实测值,迁移 daily_cleanup 前必须实测端点仍可用。
+# ⚠ 官方版本表约 4-6 周滚动一版,需定期核对。各行核验日期不同:
+#   · 2026-08-05 核验:DELETE_ITEM 的 5.0.20250919 仍是官方现值;RETIRE_ITEM 官方
+#     guide 已消失仅存枚举,版本 1.0 为旧系统实测值,迁移 daily_cleanup 前必须实测
+#     端点仍可用。
+#   · 2026-10-25 核验(MP_ITEM / MP_MAINTENANCE):官方表 推荐 0829 / 上一版 0803 /
+#     不推荐 0703,我们在用的 0608 **已不在表上** —— 两个同日切到推荐版 0829。
 FEED_SPEC_VERSIONS = {
     "DELETE_ITEM": "5.0.20250919-16_45_47-api",
     "RETIRE_ITEM": "1.0",
-    "MP_MAINTENANCE": "5.0.20260608-18_15_07-api",
+    # 维护(weight_fix 在用;维护链的标题载荷也走它,标题意图目前整路停用)。
+    # 2026-10-25 与 MP_ITEM 同日 0608 → 0829(0608 已从官方表消失)。0829 实测
+    # 与摘录逐项对得上:Orderable
+    # 20 个属性名同序、required=[sku, productIdentifiers]、additionalProperties=
+    # false,sku/productIdentifiers/ShippingWeight 三个 schema 一字不差;无
+    # SkuUpdate/ProductIdUpdate(改码走 MP_ITEM_MATCH)。原件摘录
+    # `refdata/specs/MP_MAINTENANCE_5.0.20260829-12_49_39-api.orderable_excerpt.json`,
+    # 守门 tests/test_weight_fix.py:本串必须落在摘录 header 的 version enum 里。
+    # **不回退**:维护载荷用到的字段 0829 一字未变,没有回退的理由;0608 已不在官方表上,
+    # 摘录也已换成 0829(守门测试会拦只回一处)。
+    "MP_MAINTENANCE": "5.0.20260829-12_49_39-api",
     "price": "1.7",         # PriceFeed 无外层包装(加 PriceFeed 包装→ERROR,旧实证)
     "inventory": "1.4",     # InventoryFeed,Inventory 首字母大写(小写→0503009)
     # 分节点批量库存(多仓批次 2 启用)。⚠ **1.5 的 key 小写**
@@ -164,7 +201,27 @@ FEED_SPEC_VERSIONS = {
     #   顶层必填有变化的 PT 仅 48 个;**新增必填只有 center_bore、影响 1 个 PT**
     #   (轮毂中心孔径,汽车整顶级不做,实际影响为零);其余 5 个字段全是
     #   "不再必填"(partTerminologyID 24 / condition 20 / …),只放松不收紧。
-    "MP_ITEM": "5.0.20260608-18_15_07-api",
+    #
+    # 2026-10-25 从 20260608 切到 20260829(所有者:先升最新版、再做兼容修复;
+    # 0608 已从官方版本表消失)。所有者机器 `spec_split -p diff=1` 实测 0608→0829
+    # (2026-10-25,自检 6973/6973):PT 6951 → 6973(+22,样例多为汽配;零消失);
+    #   Orderable 23 → 23 字段、5 → 5 必填;顶层必填有变化的 PT 7 个 —— 新增必填
+    #   size 2 个 PT、vehicleType 1(汽配,不做)、metal_content / millesimal_fineness
+    #   各 1(Precious Metals);不再必填 vehicleType 2 / number_of_lugs 1 /
+    #   vehicleRimSize 1 / recommendedUses 1。
+    # Visible 层细节看沙箱里的**代理口径 0703→0829**(0608 原件不在沙箱):
+    #   PT 6967 → 6973(+6:Fashion Cover-Ups / Scarves / Fresh、Frozen 果蔬 4 个;
+    #   零消失零改名);Orderable 逐字节相同(23 字段 / 5 必填);顶层必填只有
+    #   Pool Chemicals.recommendedUses 放松;官方 0803→0829 差异报告为空。
+    #   Visible 层:新增可选字段 condition_notes(3454 个 PT,minLength 25,兼容
+    #   修复里不交给 LLM);Wristwatches / CD Recorders / Dog Waste Bag Dispensers
+    #   新增 anyOf 形条件必填(兼容修复:mp_conform.evaluate_if 支持 anyOf/allOf/not)。
+    # ⚠ 切换顺序:**先拆后切** —— 新版目录没拆好就改这个串,pt_spec 抛
+    # FileNotFoundError、上架链全停(已经这样了:spec_split -p base=<旧目录> 直接
+    # 拆进空目录,别手改本串)。应急回退:改回 0608 这一个串(0608 目录留在盘上);
+    # 但 0608 与 MP_MAINTENANCE 一样已不在官方表上,只作短期止血,长期回退版是
+    # 表上的 0803(先拆再改串)。
+    "MP_ITEM": "5.0.20260829-12_49_39-api",
 }
 
 # 沃尔玛错误码登记(蓝图 §5.4;业务代码禁止散落字符串字面量)
@@ -189,6 +246,47 @@ WALMART_ERR_ASYNC_REVIEW = ("EXT_DATA_ERROR_56026862530206",
 # 审查。O 列写 CONTENT_REJECTED,list_new 不再自动领;文案人工改好后
 # 清掉 O 列即可重回通道(与 PROHIBITED 的"永不"语义有别,故单列一类)。
 WALMART_ERR_CONTENT = frozenset({"EXT_DATA_ERROR_07705958490105"})
+
+# ── 破坏类回执的两个终局码集(所有者 2026-09-09 实证定稿;唯一出处)──────────
+# 背景:全船队约 800 条 delete/retire 处置停在 executing 数周,根因不是僵尸列表,
+# 是**回执失败之后没有任何落定路径** —— feed_poll 把 ops.feed_items 落成
+# failed/missing、product_events 也记了失败回执事件,而 dispositions.settle
+# 只认 delete_verified / delete_not_effective 两种**观测**事件。处置卡住 ⇒ 部分
+# 唯一索引 dispositions_open_uidx 挡住同 SKU 再建议 ⇒ 永不重删;同时 sku_migrate
+# 的「无未了结破坏建议」判据把这些 SKU 剔出改码面(A085朱丽霖 8 条实证)。
+# 两张表是**例外清单**:不在这两集合里的 failed / missing(含 NULL 码)一律按
+# **临时失败**办 —— 下一轮重新建议、重发。缺省即临时,所以**不为临时类建清单**
+# (建了就要维护两张会漂的表,而漏登记一个临时码的后果是永久停发)。
+#
+# 「沃尔玛说这个 SKU 已经不在了」:删了 / 退役了 / 停用了 / 匹配库里查无 ——
+# **破坏动作的目的已经达成**,再发一次也只会拿到同一句话。
+# ⚠ 这一档**不看回执 status**:QARTH 那个码是 `status=success` 带着它回来的
+# (backlog §十三 A085 611 条),只认 failed 就永远收不到它们。
+# 条数 = 2026-09-09 全船队回执分布实测。
+WALMART_ERR_ITEM_GONE = frozenset({
+    # ~450「[Invalid Item ID] Incoming Itemid does not exist in Matching」
+    "EXT_DATA_ERROR_01716105515970",
+    # ~200「[PCF] This SKU has been deleted/retired and cannot be updated」
+    "EXT_DATA_ERROR_56516760015174",
+    # ~55「Product set up error occurred as the product is already de-activated」
+    "EXT_DATA_ERROR_60706056565050",
+    # ~5「[ASSET] Duplicate URLs…; [Invalid Item ID] … does not exist in Matching」
+    #   (两句拼在一条回执里,后半句才是判据)
+    "EXT_DATA_ERROR_61685350666762",
+    # 数百「[QARTH] No matching record found for the SKU」—— **status=success
+    #   却带这个码**,正是 §十三 里 A085 那 611 条卡死的来源
+    "EXT_DATA_ERROR_60745664660159",
+})
+# 「重发必再拒,只能人工」:沃尔玛不是说做不到,是说**不给做**。自动链再试
+# 一万次也是同一句话,唯一出路是人去 Seller Center 处理(转出 WFS 等)。
+WALMART_ERR_DESTRUCTIVE_PERMANENT = frozenset({
+    # ~12「WFS eligible items can not be deleted」(2026-08-24 官方原话:
+    #   "The item you are trying to delete is WFS eligible. At this time, you
+    #    can not delete WFS eligible items.";DELETE_ITEM 仅 SFF/FBM 支持)
+    "ERR_EXT_DATA_0101218",
+    # ~30 RETIRE_ITEM 的通用异常(近 30 天全船队 RETIRE 三万余条几乎 100% 同款)
+    "ERR_PDI_0004",
+})
 
 # 每店 **item setup limit** 的缺省值(沃尔玛按「店内现有 item 数 + 本 feed 条数」
 # 对每店的上限做**整 feed 拒收**,报错挂在 feed 级 ingestionError 上,零逐条明细)。
@@ -539,7 +637,7 @@ KPI_SHEET = Spreadsheet(
 
 # 店铺KPI看板(新表格,所有者 2026-08-08 定稿):人看的投影全在这里,
 # 旧「店铺KPI」表 72 张分页停更归档。两个工作表同一 workbook:
-# 「总览」= 每店最新一行(全 32 列)、「历史」= 全店合一近 N 天窗口。
+# 「总览」= 每店最新一行(全 34 列)、「历史」= 全店合一近 N 天窗口。
 # 列序 = _KPI_BOARD_COLUMNS(与 ops.store_kpi_daily 字段一一对应,
 # 表头沿用旧表真实中文名,运营零学习成本)。整表重写,PG 权威可随时重建。
 #
@@ -554,6 +652,11 @@ _KPI_BOARD_COLUMNS = (
     "negative_rate", "return_rate", "inr_rate", "period_sales", "commission",
     "refund_amount", "closing_balance", "reserve_to_date", "payout",
     "payout_date", "payment_processor", "settle_cycle", "no_hold",
+    # 押款两列 2026-10-11 插在「无Hold」之后:回款/回款日/收款方/结算周期/无Hold/
+    # 等待回款/回款等待期 是同一组财务语义,放一起才读得懂;位移只影响末列
+    # 「累计回款」(AF→AH)。期末余额**不含**押款 ⇒ 回款 = 期末余额 − 等待回款,
+    # 推导见 services/kpi.extract_settlement 头注
+    "hold_amount", "hold_dates",
     # 末列 2026-08-31 由 prev_payout(上期回款)换成 total_payout(累计回款,
     # 所有者:「我需要累计回款,就沃尔玛总共已经付给我的钱」)。旧列在 PG 里
     # 保留不删(历史行的值仍是当时的真实观测),只是不再投影到看板
@@ -658,6 +761,50 @@ MATCH_SHEET = Spreadsheet(
 )
 
 
+# 产品分配表(**点名分配**的驱动表,所有者建表 2026-09-17;口径见
+# docs/allocation_plan.md 口径 #19):「产品中心」spreadsheet 内的工作表 —— 与
+# 「在线产品总表」/「上架表」是同一个飞书文件,token 复用 FEISHU_ONLINE_SHEET_TOKEN,
+# 这里只要 sheet_id(URL 的 ?sheet= 参数)。
+# 列权责:**运营只填 ASIN 一列**;其余 16 列全是机器域,`alloc_plan -p from_sheet=1`
+# 一次写满。「店铺」已填的行 = 上一轮处理过,重跑**跳过不读不写**(所有者定稿)。
+# 「流别」只写三个值:自由流 / 定向流 / 未分配,细节全在「未分配原因」列;
+# 「是否在线」写 是/否(已在架的点名品:店铺列写它所在的店,不再分配)。
+# ⚠ 读写一律**按表头名定位列**(services/sheet_layout,与上架表同一套):
+#   所有者挪列顺序代码不用改;表头缺列/重名 fail-closed 拒绝读写。
+#   表头文字只在这里出生(铁律三),业务代码不许写中文表头字面量。
+# 17 列今天的顺序(不是契约):A=店铺 B=ASIN C=品牌 D=产品分 E=罚分 F=罚分原因
+#   G=流别 H=未分配原因 I=商品品类(五大类) J=商品大类(26类) K=评分 L=评论数
+#   M=配送方式 N=配送天数 O=落地价 P=窗口销售额(毛额) Q=是否在线
+ALLOC_SHEET = Spreadsheet(
+    name="产品分配表",
+    token=os.environ.get("FEISHU_ONLINE_SHEET_TOKEN", ""),
+    sheet_id=os.environ.get("FEISHU_ALLOC_SHEET_ID", ""),
+    columns=("store", "asin", "brand", "score", "penalty", "penalty_why",
+             "flow", "unassigned_why", "super_category", "category",
+             "rating", "reviews", "channel", "lead", "landed_price",
+             "gross", "online"),
+    headers={
+        "store": "店铺",
+        "asin": "ASIN",
+        "brand": "品牌",
+        "score": "产品分",
+        "penalty": "罚分",
+        "penalty_why": "罚分原因",
+        "flow": "流别",
+        "unassigned_why": "未分配原因",
+        "super_category": "商品品类(五大类)",
+        "category": "商品大类(26类)",
+        "rating": "评分",
+        "reviews": "评论数",
+        "channel": "配送方式",
+        "lead": "配送天数",
+        "landed_price": "落地价",
+        "gross": "窗口销售额(毛额)",
+        "online": "是否在线",
+    },
+)
+
+
 # 黑名单中心两张新表(所有者定稿 2026-08-13:黑名单只维护一份,与品牌总表
 # 同一个黑名单 wiki 承载;取代旧审核系统的独立三列表)。镜像语义 = 单事务
 # TRUNCATE 全量重灌 + 空读/骤缩护栏(飞书删行必须跟着消失,残留即幽灵拦截)。
@@ -716,47 +863,146 @@ PT_TEMPLATE_SHEET = Spreadsheet(
     wiki=True,
 )
 
-# ── LLM 计价表(2026-08-21 加;单位 USD / 每 100 万 token)──────────────
+# ── LLM 计价表(2026-09-10 改;单位 **人民币元 / 每 100 万 token**)──────────
 # **DeepSeek 没有任何端点能查到单价或某次调用的花费**(核过官方文档:
 # `/user/balance` 只回余额;`/chat/completions` 的 usage 只回 token 数),
 # 所以单价只能落在本地。放这里是铁律 3:一切配置从 registry 取。
 #
-# 数据来源:api-docs.deepseek.com/quick_start/pricing,**2026-08-21 核**。
-# 官方会调价,对不上账时先来这里核一遍日期。
+# ⚠ **币种是人民币**(2026-09-10 改):官方定价页**只标人民币**,账也按人民币扣。
+#   此前这张表存的是按 7.14 折过的美元 —— 每次多折一道汇率、而汇率还在漂,
+#   对账对不上时第一嫌疑就是它。折算与渲染统一在 `services/llm_cost.money`,
+#   符号只从 LLM_PRICE_SYMBOL 取(别处写死 '$' 就是又一处暗坑)。
 #
-# ⚠ **峰谷价差整整一倍**,峰值时段(UTC)01:00–04:00 与 06:00–10:00
-#   —— 换算成北京时间就是 **09:00–12:00 与 14:00–18:00**;其余时段半价。
-#   所以十几万条的大重审排在**北京时间晚 18:00 到次日早 08:00**跑,直接省一半。
-LLM_PRICING_SOURCE = "api-docs.deepseek.com/quick_start/pricing(2026-08-21 核)"
+# 数据来源:官方定价页,**2026-09-10 15:21(北京)第三次复核时页面已追上线上**
+# (同日早些时候它还列着 v4-flash、更新日志最新一条是 8/21,所以判据当时只能
+# 靠 /models;现在两处一致,下面的数是逐格核对过的)。
+# ⚠ **模型名的唯一判据仍是 `GET /models` 的返回**(所有者 2026-09-10 实测):
+#     HTTP 200 {"data":[{"id":"deepseek-flash"},{"id":"deepseek-v4-pro"}]}
+#   定价页现在也只剩这两列(并发上限 2500 / 500)。`deepseek-flash` 就是
+#   V4.1 Flash 的正式 id(版本号被去掉了;它原生多模态,所以 vision-exp 一并
+#   退役)。文档页可以再滞后一次,**判据永远是 /models 的返回。**
+# ⚠ 官方注(1):「旧模型名 `deepseek-v4-flash`、`deepseek-v4-flash-vision-exp`
+#   仍可调用,但对应模型已下线,请求将由 DeepSeek-V4.1-Flash 模型提供服务,
+#   并按 Flash 价格计费。」⇒ 退役名今天**不会报错**,只是悄悄换了模型:钱按
+#   Flash 算(所以折到 flash 行是对的),但拿回来的答案已经不是 V4 的了。
+# ⚠ 官方注(2):「北京时间 **2026 年 9 月 14 日 12:00** 之后,至未来 V4.1 Pro
+#   上线之前,您访问 `deepseek-v4-pro` 的请求将全部路由到 V4.1 Flash,并按
+#   V4.1 Flash 价格计费。」⇒ **9/14 12:00 之前 v4-pro 是真 Pro 价在扣钱**
+#   (未命中 4.5 倍、输出 3.4 倍),所以它下面有自己的价行,折价按时刻判
+#   (见 llm_priced_model);此前无条件折成 flash 是**低估四倍多**。
+LLM_PRICING_SOURCE = ("api-docs.deepseek.com/zh-cn/quick_start/pricing"
+                      "(2026-09-10 15:21 北京复核;官方注(1)(2)见"
+                      " LLM_MODEL_ALIASES / LLM_ROUTED_MODELS)")
 
-# 峰值时段(UTC 小时,左闭右开)。谷时段 = 其余全部
-LLM_PEAK_HOURS_UTC = ((1, 4), (6, 10))
+# 金额单位与符号:摘要渲染只准从这里取
+LLM_PRICE_CURRENCY = "CNY"
+LLM_PRICE_SYMBOL = "¥"
 
-# model → {tier: (cache_hit, cache_miss, output)},USD / 1M token。
-# 键是**定价页上的产品名**;请求里发的 `model` 可能是别名,先过 LLM_MODEL_ALIASES。
+# 高峰时段(**北京时间**小时,左闭右开)+ 高峰**只在工作日**。谷时段 = 其余全部。
+# 官方原句:「高峰时段为北京时间周一至周五 9:00 - 12:00、14:00 - 18:00
+#            (其余为空闲时段)」;空闲时段价 = 高峰时段价的一半。
+# ⚠ 2026-09-10 修:此前只按 UTC 小时判、**不看星期**,于是周末的那两段也被算成
+#   高峰 —— 账估贵了,而"排谷时段省一半"正是拿这个判据做排班的。周末全天谷价。
+LLM_PEAK_HOURS_CST = ((9, 12), (14, 18))
+LLM_PEAK_WEEKDAYS_CST = (0, 1, 2, 3, 4)          # Monday=0 … Friday=4
+_CST = _dt.timezone(_dt.timedelta(hours=8))      # 北京时间(无夏令时)
+
+# model → {tier: (cache_hit, cache_miss, output)},**元** / 100 万 token。
+# 键是**定价页上的产品名**;请求里发的 `model` 可能是别名、也可能被官方路由到
+# 另一个模型计费,一律先过 LLM_MODEL_ALIASES。
+# ⚠ 表里**没有**的模型:摘要只报 token 不报钱并点名(见 llm_cost)——
+#   按 0 计价会产出一个看着像钱、其实是编的数字。视觉 L4 走火山方舟(另一家
+#   供应商),单价不在本表,故 `deepseek-v4-flash-vision-exp` 也不登记。
 LLM_PRICING = {
-    "deepseek-v4-flash": {"peak":    (0.014, 0.44, 1.32),
-                          "offpeak": (0.007, 0.22, 0.66)},
-    "deepseek-v4-pro":   {"peak":    (0.044, 1.32, 3.96),
-                          "offpeak": (0.022, 0.66, 1.98)},
+    "deepseek-flash": {"peak":    (0.04, 2.0, 8.0),
+                       "offpeak": (0.02, 1.0, 4.0)},
+    # V4 Pro 自己的价:官方路由(9/14 12:00)生效**之前**发给它的请求就是按这个
+    # 真金白银扣 —— 未命中 4.5 倍、输出 3.4 倍于 Flash。到点后 llm_priced_model
+    # 自动折到 flash 行;这一行**不删**:V4.1 Pro 上线时官方撤路由,它又是现价。
+    "deepseek-v4-pro": {"peak":    (0.30, 9.0, 27.0),
+                        "offpeak": (0.15, 4.5, 13.5)},
 }
 
-# 旧别名 → 定价页产品名(2026-08-21 核官方更新日志)。
-# ⚠ `deepseek-chat` / `deepseek-reasoner` 是**官方已宣布停用的旧别名**
-#   (2026-04-24 公告:三个月后即 2026-07-24 停用),当前路由到 v4-flash 的
-#   非思考 / 思考模式。**停用日期已过**,还能用纯属宽限期 —— 一旦切断,
-#   全仓 LLM 调用会同时失败(L1 rerank / L3 / 上架属性映射 / variant_remap)。
-#   生产应在 .env 显式写 `DEEPSEEK_MODEL=deepseek-v4-flash`。
-LLM_LEGACY_ALIASES = {"deepseek-chat", "deepseek-reasoner"}
+# **已退役 / 已不可调的模型名 → 为什么**(摘要点名用;一个集合装不下两种原因,
+# 所以是 {名字: 原因})。用到它们不会立刻坏,但随时可能整条链一起挂:
+#   L1 rerank / L3 / 上架属性映射 / variant_remap 是同一个 key 同一个模型名。
+LLM_RETIRED_MODELS = {
+    "deepseek-chat": "官方 2026-04-24 公告的旧别名,停用日 2026-07-24 已过",
+    "deepseek-reasoner": "官方 2026-04-24 公告的旧别名(思考模式),停用日已过",
+    "deepseek-v4-flash": "官方注(1):模型已下线,名字仍可调但由 V4.1 Flash 顶替",
+}
+
+# 官方"路由期":**到点之后**请求发的是键、实际跑的是值,并按值的单价计费;
+# **到点之前按键自己的价算**。值 = (到点后的计价键, 生效时刻)。
+# ⚠ 这个"到点"是 2026-09-10 差点踩空的地方:调价公告只说"会把 V4 Pro 的请求
+#   路由到 V4.1 Flash",定价页的注(2)才写清是 **9/14 12:00 起**;在那之前把
+#   v4-pro 折成 flash 计价 = 账少算四倍多,而钱是真按 Pro 扣的。日期写进表里、
+#   到点自己换算,不靠谁记得来改一行(那种"以后要改"从没有人真的回来改)。
+# 摘要每轮点名 —— 路由期一结束(V4.1 Pro 上线)官方会撤路由,单价与实际模型
+# 再变一次,而官方不会来通知我们。
+LLM_PRO_ROUTING_STARTS = _dt.datetime(2026, 9, 14, 12, 0, tzinfo=_CST)
+LLM_ROUTED_MODELS = {
+    "deepseek-v4-pro": ("deepseek-flash", LLM_PRO_ROUTING_STARTS),
+}
+
+# 请求里发的名字 → 价表键。**这张表只装"永久别名"**:官方注(1)那几个退役名,
+# 模型已下线、请求由 V4.1 Flash 顶替并按 Flash 计费,不会再变回去,所以无条件折。
+# ⚠ **带生效日期的折价不许进这张表**(v4-pro 走 LLM_ROUTED_MODELS):混进来就是
+#   "无条件折",而在路由生效前它是真 Pro 价,账会少算四倍多(2026-09-10 实错)。
 LLM_MODEL_ALIASES = {
-    "deepseek-chat": "deepseek-v4-flash",       # 非思考模式
-    "deepseek-reasoner": "deepseek-v4-flash",   # 思考模式,同一张价表
+    "deepseek-chat": "deepseek-flash",
+    "deepseek-reasoner": "deepseek-flash",
+    "deepseek-v4-flash": "deepseek-flash",      # 已退役,历史用量仍要能折算
 }
 
 
-def llm_priced_model(model: str) -> str:
-    """输入:请求里发的 model → 输出:LLM_PRICING 里的键(别名已折叠)。"""
-    return LLM_MODEL_ALIASES.get(model, model)
+# 思考模式开关:本仓全链要的是**非思考的 JSON 出参**,所以必须**显式下发**
+# disabled(旧仓铁律 llm_routes.py:91-93/701)。
+# ⚠ 2026-09-10 从 `"flash" in model` 子串匹配改成登记表:缺省模型切成
+#   `deepseek-v4-pro` 的那一刻,子串门控**整条失效**(名字里没有 flash),
+#   而这正是它最需要生效的时候。官方 first_api_call 的示例对
+#   `deepseek-v4-pro` 下发的就是 `"thinking": {"type": "enabled"}`,可见该
+#   字段对 Pro 合法 —— 我们下发 disabled 是同一个字段的另一个取值。
+# 值 = 要下发的 thinking 值;**表里没有的模型不下发该字段**(未知模型可能拒
+#   未知字段),api 层会点名警告一次,同时它也必然落进"未计价模型"那条提醒。
+# ⚠ **只登记 `GET /models` 真实返回的那两个名字**。退役名(deepseek-chat /
+#   deepseek-reasoner / deepseek-v4-flash)故意**不登记**:官方从未记过它们
+#   认不认 `thinking` 字段,给它们下发就是拿"未知字段可能被拒"去赌;而它们
+#   今天的行为(不下发)已经在生产验证过。摘要每轮点名催换,不替它们做假设。
+# ⚠ `deepseek-flash` 认不认这个字段**尚未实测**(官方连它的文档都还没有,只有
+#   /models 返回)。按旧仓铁律仍然下发 disabled;万一它拒收,api/llm 有一道
+#   **只对"400 且报文里提到 thinking"生效**的降级:摘掉该字段重发一次并告警,
+#   不会让整条链因为一个字段挂掉(兜底三要件见 conventions §六)。
+LLM_THINKING = {
+    "deepseek-flash": {"type": "disabled"},
+    "deepseek-v4-pro": {"type": "disabled"},
+}
+
+
+def llm_thinking(model: str) -> dict | None:
+    """输入:请求里发的 model → 输出:要下发的 thinking 值,或 None(不下发)。"""
+    return LLM_THINKING.get(model)
+
+
+def llm_priced_model(model: str, when=None) -> str:
+    """输入:请求里发的 model(+计费时刻,缺省"现在")→ 输出:LLM_PRICING 里的键。
+
+    两种折叠别混:
+      · **永久别名**(LLM_MODEL_ALIASES):模型已下线,永远按顶替它的模型计费;
+      · **官方路由期**(LLM_ROUTED_MODELS):**到点之后**才按目标计费,到点之前
+        按它自己的价 —— `deepseek-v4-pro` 在 2026-09-14 12:00(北京)之前是真
+        Pro 价(未命中 4.5 倍、输出 3.4 倍于 Flash)。
+    `when` 只在回算历史用量时才需要显式传(要带时区);缺省取当下,所以到点
+    当天不需要任何人来改代码。
+    """
+    if model in LLM_MODEL_ALIASES:
+        return LLM_MODEL_ALIASES[model]
+    routed = LLM_ROUTED_MODELS.get(model)
+    if routed:
+        target, starts = routed
+        if (when or _dt.datetime.now(_dt.timezone.utc)) >= starts:
+            return target
+    return model
 
 
 # ── llm_cache 键空间锚点(2026-08-21)──────────────────────────────────────
@@ -773,6 +1019,10 @@ def llm_priced_model(model: str) -> str:
 # ⚠ `deepseek-reasoner` **不在这里** —— 它是 v4-flash 的**思考模式**,
 #   与非思考模式是两种输出行为,共用键空间就是拿思考模式的答案冒充非思考的。
 #   计价可以合并(同一张价表),缓存身份不行。
+# ⚠ `deepseek-v4-pro` **故意不进这张表**:官方路由期它跑的是 V4.1 Flash,
+#   与 V4-Flash 是**两个模型、两套答案**,共用键空间就是拿 V4.1 的答案冒充
+#   V4 的(或反之)。所以 2026-09-10 切缺省模型 = llm_cache 存量**全量作废**,
+#   下一轮审核/上架全额重付 —— 这是对的,不是缺陷;大批重审排谷时段或周末。
 LLM_CACHE_ANCHOR = {"deepseek-v4-flash": "deepseek-chat"}
 
 
@@ -784,10 +1034,14 @@ def llm_cache_model(model: str) -> str:
 def llm_price_tier(dt) -> str:
     """输入:带时区的 datetime → 输出:'peak' 或 'offpeak'。
 
+    高峰只在**北京时间的工作日**那两段(官方口径),周末与夜间全是谷时段。
     换模型/换供应商不改这里 —— 时段规则是 DeepSeek 的,新供应商加自己的表。
     """
-    h = dt.astimezone(__import__("datetime").timezone.utc).hour
-    return "peak" if any(a <= h < b for a, b in LLM_PEAK_HOURS_UTC) else "offpeak"
+    cst = dt.astimezone(_CST)
+    if cst.weekday() not in LLM_PEAK_WEEKDAYS_CST:
+        return "offpeak"
+    return ("peak" if any(a <= cst.hour < b for a, b in LLM_PEAK_HOURS_CST)
+            else "offpeak")
 
 
 # 审核规则集版本(批次 B7 定稿):规则代码/seed yaml/词表任何变更时**手动递增**,
@@ -1414,6 +1668,17 @@ RETIRE_LIMITS = Bitable(
         # 谁在读:改码 `sku_migrate._stage_cap` 的上架上限闸(余量 = 本列 −
         # 该店现观测在架 item 数),取数唯一口 `services/store_limits.setup_limits`。
         item_setup_limit="商品上限",
+        # 每店**单品最大库存 N**(所有者建列 2026-09-25)。**留空或填 0 = 不限**。
+        # 规则(两条链同一换算,唯一实现 `services/store_limits.stock_for`):
+        #   门槛(`amz_source.MIN_INVENTORY`,全局 5)决定卖不卖:低于门槛
+        #   上架侧不上架、维护侧写 0;N 决定卖多少:过了门槛写
+        #   min(亚马逊库存, N)。例:N=3 时亚马逊 5 件及以上写 3。
+        # 谁在读:上架 list_new(上架数量 / 不上架理由)、维护 maintenance_intents
+        # (跟随亚马逊的那一支);取数唯一口 `services/store_limits.stock_caps`。
+        # ⚠ 不复用「库存特殊要求」:那一格的 "0" 是整店停售开关(stockzero),
+        #   这里是数值规则,混在一格里改一个数就可能误触停售(所有者定稿)。
+        # ⚠ 跟卖品铺货、stockzero 整店清零、非 amz 来源行**不受本列管**(所有者定稿)。
+        max_stock="最大库存",
     ),
 )
 

@@ -34,9 +34,13 @@
 **店铺级并发 6 → 16**(当时落在 `workflows/daily_report._STORE_WORKERS`)。⚠ **现值 24**:唯一出处已上提 `services/stores.STORE_WORKERS`,daily_report 里那个名字如今只是它的别名(见第九节 PR #43/#45)。
 
 ⚠ 旧系统 README 曾写"店铺级并发不要调高(代理共享/全局风控)",这条被显式覆盖。
-支撑理由:每店有**自己的固定出口代理**,店铺之间不共享出口;沃尔玛配额按
-`(store, endpoint)` 计,`api/_client.py` 的令牌桶也按这个维度限流,所以加店铺
-并发不会挤占同一个桶。真正的共享资源只有本机 CPU/连接数。
+支撑理由:沃尔玛配额按 `(store, endpoint)` 计,`api/_client.py` 的令牌桶按
+`(client_id, bucket)` 记,所以加店铺并发不会挤占同一个桶。真正的共享资源只有
+本机 CPU/连接数,以及**共用出口那条链路的带宽**。
+
+⚠ 这段原本还写着"每店有自己的固定出口代理,店铺之间不共享出口" —— 2026-10-21
+所有者定稿**允许多店共用一个代理、也允许没配代理的店直连**,那句话不再成立。
+结论(24 并发安全)没变,**理由变了**:支撑它的是令牌桶的键,不是出口的独占。
 **若出现大面积 429 或代理超时,先降这个数再查别的。**
 
 "店内不同接口并发"本来就在做(8 项绩效指标并发拉,各端点桶独立)。
@@ -51,6 +55,50 @@
 ⚠ 相关:**通知一条都没发出去时**(应用直发与 webhook 都不可用)摘要**不许说"日报已推送"** ——
 2026-08-16 所有者实见日志三处写着未配置、摘要却报成功。现在报
 「⚠ 日报**未发出**」并附正文(人能手动转发)。
+
+### 3.1 影刀触发方式换代(2026-10-31,影刀 1.22.x 删了 `shadowbot:Run`)
+
+症状:影刀升到 1.22.20 后,日报摘要天天是「等待超时,沿用旧值」,`latest.json`
+停在 10-25。根因:1.22.x 的协议处理只剩 Homework / View / Feedback,`Run` 分支被删
+(官方 1.22.20 安装包代码实读;1.21.9 还有),launchd 那条命令发出去、客户端记一行
+日志就没下文了 —— **触发这一步就失败了,加长超时没用**。
+
+现在两段各管一件事(细节在 `services/yingdao` 模块头注):
+
+1. **拉起客户端**:本地接口探活不通时 `launchctl kickstart`(**不带 -k**,-k 会连影刀
+   手上的任务一起杀掉)。plist 只写主程序,不再带协议参数。
+2. **提交运行**:客户端本地任务接口(`api/yingdao`)—— 预检(登录 / 模式 / 有没有
+   别的任务在跑)→ 提交拿 taskId → 轮询到终态 → `latest.json` 新鲜才算成。
+   **结果不明绝不重提**(对账找任务);失败分类原样进摘要。
+
+上线步骤(**都在那台 Mac 的图形会话里做**;旧 `walmart-kpi-daily` 必须已停):
+
+⚠ `unload` 会让由这个代理拉起的影刀**一起退出**(连同它正在跑的任务)——别在机器人
+运行时做;`load` 不会自己拉起它(RunAtLoad=false),所以装回后要 kickstart 一次。
+
+```bash
+python cli.py launchd_install              # 重写影刀代理 plist(去掉了协议参数)
+launchctl unload -w ~/Library/LaunchAgents/com.walmartapi.yingdao.plist
+launchctl load -w ~/Library/LaunchAgents/com.walmartapi.yingdao.plist
+launchctl kickstart gui/$(id -u)/com.walmartapi.yingdao   # 不带 -k;把影刀拉起来
+# 等影刀打开并自动登录完(几十秒)再往下
+python cli.py yingdao_probe                # 只读体检:每一项都该是 ✓,结论「可以提交」
+python cli.py daily_report -p phase=kpi -p yingdao=input   # 生成新 input.json
+python cli.py yingdao_probe -p run=1       # 真提交一次(扣一次额度),看结论是不是「成功」
+```
+
+`.env` 相关项:`YINGDAO_ROBOT_UUID`(已有)、`YINGDAO_APP_TYPE`(缺省 `subscribed`
+= 跑「我获取的应用」里的发布版,与旧协议一致;体检若说查不到就按它的提示改)、
+`YINGDAO_READY_SEC`(就绪等待,缺省 180)、`YINGDAO_TIMEOUT_SEC`(从提交成功算起,
+缺省 600)、`YINGDAO_INSTANCE_JSON`(发现文件路径对不上时才用)。
+
+⚠ 客户端侧三个设置要人去勾:**启动后自动登录**(否则报「未登录」)、**别让它自动
+切进调度模式**(调度模式下本地任务接口一律拒绝,报「调度模式」)、定时跑的时候
+**别开着设计器 Studio**(报「客户端忙」)。
+⚠ 额度:社区版 / 创业版账号**每提交一次扣一次**云端每日额度(官方口径个人版每天
+5 次;旧协议不计额度)。日报主跑、人工补跑、`yingdao_probe -p run=1` 都算。
+⚠ 影刀会自动更新;日报摘要里出现「接口不匹配」或「影刀 x.y.z 不在验证过的版本里」时,
+先跑 `yingdao_probe` 看是哪一项变了,再决定要不要改代码。
 
 ## 四、配送时长限制(已落地)
 
@@ -160,14 +208,20 @@ warning 计数 —— 它不许混进"标题 N 条"里无声发生。
 那是采集问题;拿它当删除依据 = 采集抖动一次就删一批在架商品,而且不报错。
 `0.0` 才是明确的不像。
 
-### 5.2 problem_scan 对 RETIRED 全豁免(2026-09-06 起,所有者定稿)
+### 5.2 problem_scan 扫描面与走向(2026-09-10 起,所有者定稿;取代 09-06 的 RETIRED 全豁免)
 
-`workflows/problem_scan._SQL_ITEMS` 扫描面 = 非 PUBLISHED ∧ 未缺席 ∧ **lifecycle ≠ RETIRED**
-(NULL 照扫)。依据:08-28 可见性变更翻回来的 RETIRED 死档(10,191 行)对 DELETE_ITEM
-**实证删不掉**、后台一般不显示,建议删除只烧 MP_MAINTENANCE 配额。副作用:product_clear
-停用(RETIRE_ITEM)的品从此长期可恢复,不再被下一轮 problem_scan 建议删除。
-「僵尸列表」(列表接口仍返回已删品为 PUBLISHED/ACTIVE、单条 GET 404)所有者定为
-**暂不处理**。全文见 docs/sku_plan.md §9.11。
+`workflows/problem_scan._SQL_ITEMS` 扫描面 = 目录里**一切未缺席**的行,不看
+published_status / lifecycle(在途改码的旧码仍排除)。走向由归类的**原子集合**判
+(`services/error_taxonomy.is_recoverable_only`):只含 EXPIRED / STAGE → 不删;无原因
+→ 不是候选;其余一律删(含未识别,摘要告警)。**店铺状态不设闸**(所有者同日追加:
+「非 ACTIVE 店也需要在扫描范围内」),非 ACTIVE 店照扫照建议,摘要按店点名。⚠ 例外
+(2026-10-22,与维护链同一道顺序判断):凭证未启用、或启用了但已终止的店**整店不处置**
+(存量建议整店撤销,原因「店铺不处置(…)」);SUSPENDED 等未终止的店照旧。逐原子明细落
+`product_events.detail.atoms` / `ops.dispositions.detail.atoms`。摘要首行报
+「扫描 N 行(无原因 / 仅可恢复原子不删)→ 建议删除 …」,并按店列「仅可恢复原子不删」。
+09-06 那条 RETIRED 全豁免的依据(08-28 可见性变更翻回来的死档删不掉)已随 09-09
+沃尔玛改回列表可见性而消失(A109 在册 6858 → 3371);RETIRED 行照扫,通常只带
+「End Date 过期」一个原子,按可恢复留。全文见 docs/plan.md 2026-09-10 条。
 
 ## 六、维护记录表 11 列(已落地)
 
@@ -200,6 +254,9 @@ warning 计数 —— 它不许混进"标题 N 条"里无声发生。
 「撤销」不进表:它是 `maintenance_scan` 发现商品自己恢复正常后把建议行置
 withdrawn,那一轮执行件根本没领到它 —— 要看撤销走
 `SELECT * FROM ops.dispositions WHERE status='withdrawn'`。
+撤销还有第二个原因(2026-10-22):店铺**不维护**(凭证未启用 / 店铺已终止)时
+整店撤销,原因记在 `detail->>'withdrawn_reason'` —— 维护链写「店铺不维护(…)」,
+问题商品链(scan / audit 两个来源)写「店铺不处置(…)」,与「本轮扫描不再建议」分得开。
 
 ## 六·二、维护链拆分(批次四,已落地)
 
@@ -342,8 +399,9 @@ plist 模板与四个坑、分三批灰度、四件必须先做的代码活(prod
 
 ⚠ **停旧清单见 `docs/legacy_schedules.md`**。最要紧一条:开
 `daily_report`(默认已含影刀)之前必须先停旧 `walmart-kpi-daily` ——
-双 spawn 互抢会让新鲜度校验反复失败到超时,**不报错**,只表现为
-"影刀没数据",是这条链最难查的故障。
+两边同天各触发一次影刀会互抢,新鲜度校验反复失败到超时,只表现为
+"影刀没数据",是这条链最难查的故障(2026-10-31 起新系统这边会报「客户端忙」,
+旧系统那边照旧什么都不报)。
 
 ## 八、生产侧欠账(与本役并行)
 
@@ -353,11 +411,14 @@ plist 模板与四个坑、分三批灰度、四件必须先做的代码活(prod
 - 批次 E 真跑未执行(`problem_scan` → `problem_product_cleanup`,470 条建议)
 - 变体分组生产验收未做(`list_new` dry-run 看变体口径分布,重点看 `no_dim`
   —— `_DIM_MAP` 那 20 行映射未经生产校验)
-- feed `pending` **不做自动对账器**(所有者定稿 2026-08-16:「旧工作流生产了
-  几个月,没遇到过 pending。以后遇到了再说」)。⚠ 真遇到时它**长得像正常
-  防重**:那批 SKU 每轮都报「在途防重跳过 N」而 N 不变,实际是被堵死、
-  再也发不出去,且不报错。识别信号与人工处置见
-  `docs/feed_closure_audit.md` §三.1
+- ~~feed `pending` **不做自动对账器**(所有者定稿 2026-08-16:「旧工作流生产了
+  几个月,没遇到过 pending。以后遇到了再说」)。~~ **2026-09-25 推翻**(所有者:
+  「pending 按你的建议做」):feed_poll 每轮只读反查 pending 行,查到收编、到期查不到
+  落 failed「提交未确认」、确定没发出落 failed「未发出」,**不自动补交**
+  (`services/feed_track.reconcile_pending`;规则与识别信号见
+  `docs/feed_closure_audit.md` §三.1)。上线先 `python cli.py db_init`(feed_log 加 5 列),
+  再 `feed_poll --dry-run` 看首行「pending 对账 N:收编 a、落 failed b、仍待 c」。
+  09-25 之前留下的存量 pending 没记条数,无法反查,过了落定期限 + 24 小时落 failed。
 
 ## 九、上线验收记录(2026-08-17,所有者实测)
 

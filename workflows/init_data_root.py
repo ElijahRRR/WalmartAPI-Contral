@@ -38,6 +38,9 @@ FEISHU_LIMITS_TABLE_ID=
 # 上架表(电子表格):alloc_push 把已落占用追加进 A/B 两列。
 #   token 复用下面的 FEISHU_ONLINE_SHEET_TOKEN,这里只要 sheet_id
 FEISHU_LISTING_SHEET_ID=
+# 产品分配表(电子表格):点名分配 `alloc_plan -p from_sheet=1` 的驱动表,
+#   运营只填 ASIN 列。同一个文件,token 同上,这里只要 sheet_id(?sheet= 参数)
+FEISHU_ALLOC_SHEET_ID=
 
 # 订单审核两张配置表
 # 黑名单邮编(wiki 电子表格:token=/wiki/ 后段,sheet_id=?sheet= 参数)
@@ -71,10 +74,11 @@ FEISHU_BRAND_SHEET_ID=
 # LLM(DeepSeek 单链;api/llm.py)。分用途覆盖模型可选(批复 #1,
 # 未配置回落 DEEPSEEK_MODEL 默认;registry.LLM_PURPOSE_ENV 登记)
 DEEPSEEK_API_KEY=
-# 全仓统一 deepseek-v4-flash(所有者定稿 2026-08-21:审核与上架都用它);
+# 全仓统一 deepseek-flash(= V4.1 Flash 正式 id,所有者定稿 2026-09-10;
+# 名字以 GET /models 返回为准,不以定价页为准);
 # 不填即用这个缺省值。**别填 deepseek-chat/deepseek-reasoner** —— 官方已宣布
 # 停用的旧别名,切断当天全仓 LLM 调用会一起失败
-#DEEPSEEK_MODEL=deepseek-v4-flash
+#DEEPSEEK_MODEL=deepseek-flash
 #DEEPSEEK_MODEL_AUDIT_L1=
 #DEEPSEEK_MODEL_AUDIT_L3=
 # L4 视觉(豆包/火山方舟;api/llm_vision.py;默认关,-p l4=on 才用)

@@ -6,7 +6,8 @@
   python cli.py order_audit -p stores=店铺A,店铺B
   python cli.py order_audit -p line=<order_line_id>   # 单行重审(忽略窗口)
   python cli.py order_audit -p recheck=1       # 连终局结论的行一起重审(钓鱼行除外)
-  python cli.py order_audit -p scrape=0        # 不推采集(只对账 + 判定)
+  python cli.py order_audit -p scrape=0        # 不推采集(只对账 + 判定;没为这一单
+                                               # 采过的行判不了,新鲜规则见下)
   python cli.py order_audit -p push=0          # 只判定落库,不回写飞书
   python cli.py order_audit -p wait=0          # 不等采集(推完就回写,结论滞后一轮)
   python cli.py order_audit -p refill_shots=1  # 为台账无批次记录的行重采一次(只为补图)
@@ -58,8 +59,18 @@ product_refresh 那条链(维护/上架用的快照)还是靠它摄。
   拿旧配置继续算钱比不出结论危险得多。
 
 采集接入(2026-08-09 接线,2026-08-10 按所有者实测定稿):
-- 审核输入来自 catalog.latest_snapshot 里**该订单收件邮编那一组**快照,两层
-  JOIN 取标题(services.order_audit.from_snapshot 是唯一翻译点)。
+- 审核输入来自 catalog.snapshots 里**该订单收件邮编那一组**、且是**本链自己
+  请求之后落地的**快照(_SNAP_SQL JOIN 采集台账 ops.audit_scrape;
+  services.order_audit.from_snapshot 是唯一翻译点)。
+- **新鲜的定义**(所有者 2026-10-17 定稿「每次的数据都是新鲜的」):这一单进库
+  之后、审核链为这对 (ASIN, 邮编) **自己采的**。两道闸:快照晚于台账最近一次
+  请求(SQL),那次请求晚于本行 created_at(_fresh_for)。没为它采过的组合视同
+  无快照 ⇒ 待采集 ⇒ 本轮推采集;别的链 / 旧系统碰巧采过同邮编**不借用**
+  (10-17 事故:订单 10:20 进库,审核 10:21 借用了旧系统 09:45 采的快照 ——
+  价是 35 分钟前的,而截图没有本链台账可关联,永远贴不上)。同一小时内同对的
+  多单共用一次采集;下一小时再来一单就再采一次。同对多份快照先认**本链自己
+  那批**(采集原文 batch_name 对得上台账)再比新旧 —— 截图与审核依据必须来自
+  同一次采集。judge 把 batch_name / source_id 落进 audit_detail,取图沿它找。
 - **快照超 24 小时视同没有**:审单看的是价格/库存/货期,这几个字段变得快;
   拿昨天以前的价格算限价,和拿错邮编的价格性质相近。
 - **什么会进待采清单**:由 judge 显式标记 `rescrape` 的四种——没快照 /
@@ -92,6 +103,12 @@ product_refresh 那条链(维护/上架用的快照)还是靠它摄。
   的批次**"而不只是在途的(否则记成 completed 之后就再没人看它一眼,重新入队
   完全看不见);② 批次弹回在途时 `record()` 清空 finished_at,稳定窗口从零重计。
   在途批次不判超时、不重推。进程中途死掉不丢状态,这正是旧系统缺的那块。
+  **① 的范围还要并上"台账仍记在途的批次"**(所有者 2026-09-24 生产诊断):
+  批次超过 20 分钟 wait 上限时台账停在 running;下一小时快照经全局泵到齐,
+  `_SETTLE_SQL` 先把组合全标 done,于是"还有 pending 组合"这个条件不再成立,
+  批次永远没人再问一次,永远 running —— 而取图门禁只放行不在途的批次,远端
+  早就生成好的截图就永远不上传(实测 3 天窗口 12 行卡在这里)。在途批次
+  超过 `_INFLIGHT_STALE_HOURS` 仍未落定按 timeout 收口,不再逐小时白问。
   **落定判据不含 `screenshots.open`**(2026-08-10 所有者实测后改):失败任务
   的截图槽位不会再有人去截,shots_open 永久 >0,带上它就永远落不定。
   `-p wait=1` 在数据齐了之后另给截图 180 秒宽限,到点照常出结论,图下轮补贴。
@@ -137,13 +154,13 @@ import json
 import logging
 import math
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import httpx
 
 from api import feishu, scraper
-from registry import db, resources
+from registry import db, paths, resources
 from services import (brand_key, kpi, order_audit as rules, order_center,
                       product_ingest as ingest, risk_trace,
                       scrape_batches as batches, store_events,
@@ -186,10 +203,12 @@ _SHOT_GRACE_SEC = 180          # 数据采完后额外等截图的上限(所有�
 # ⚠ asin/order_date/po_id 三列**判定链本身不用**(judge/_save 全按列名取值,
 # 多给无碍),是钓鱼订单入账要的:asin 免得每条都从 SKU 现解、po_id 与下单
 # 时间是事件 detail 的溯源锚(单号后 8 位进摘要,人一眼能在飞书里对上)。
+# created_at(2026-10-17):新鲜闸的行级锚点 —— 本行进库时刻,早于它的采集请求
+# 不算这一单的(_fresh_for)
 _PICK_SQL = """
 SELECT order_line_id, store, sku, asin, po_id, order_date, product_name, qty,
        product_amount, shipping_amount, postal_code, sale_status, audit_status,
-       audit_detail
+       audit_detail, created_at
 FROM orders.order_lines
 WHERE order_date >= now() - make_interval(days => %(days)s)
   AND coalesce(sale_status, '') <> 'Cancelled'
@@ -201,7 +220,7 @@ ORDER BY order_date DESC
 _ONE_SQL = """
 SELECT order_line_id, store, sku, asin, po_id, order_date, product_name, qty,
        product_amount, shipping_amount, postal_code, sale_status, audit_status,
-       audit_detail
+       audit_detail, created_at
 FROM orders.order_lines WHERE order_line_id = %(line)s
 """
 
@@ -214,18 +233,35 @@ WHERE order_date >= now() - make_interval(days => %(days)s)
   {store_filter}
 """
 
-# 按 (asin, 邮编) 取最新快照:scrape_params 里的邮编参与"最新值"分组,
-# 故同一 ASIN 不同邮编互不覆盖(catalog.latest_snapshot 的设计初衷)。
+# 按 (asin, 邮编) 取**本链请求之后**落地的最新快照(所有者 2026-10-17 定稿
+# 「每次的数据都是新鲜的」):JOIN 采集台账 ops.audit_scrape,只收
+# `scraped_at >= 该组合最近一次请求时刻` 的快照 —— 与 _SETTLE_SQL 认落定是
+# 同一条判据。没请求过的组合一行都不回 ⇒ 判成待采集 ⇒ 本轮推采集;别的链 /
+# 旧系统碰巧采过同邮编也不借用(10-17 事故:借来的快照没有本链台账,截图永远
+# 关联不上;而且借到的是 35 分钟前别人采的价)。行级的"那次请求必须晚于这一单
+# 进库"在 _judge_all 里按 line.created_at 判(_fresh_for)。
+# scrape_params 里的邮编参与"最新值"分组,故同一 ASIN 不同邮编互不覆盖(就地
+# 按 catalog.latest_snapshot 的分组键 DISTINCT ON)。
 # 标题在身份层(products),两层 JOIN 才拿得到——商品一致性要用它。
+# ⚠ 不读 latest_snapshot 视图(2026-09-26 全仓慢查询排查;本条每小时跑一到两次):
+#   视图的新鲜度条件压不进去,每个 ASIN 都把全部历史快照读出来排序再扔掉 24 小时
+#   以外的。窗口放进 DISTINCT ON 之内结果逐行相同 —— 一组的最新一条落在窗口里,当且
+#   仅当这一组在窗口里有观测 —— 且走 snapshots_mkt_asin_scraped_idx 的区间扫描。
 _SNAP_SQL = """
-SELECT s.asin, s.price, s.stock_count, s.stock_state, s.delivery_days,
+SELECT DISTINCT ON (s.asin, s.scrape_params)
+       s.asin, s.price, s.stock_count, s.stock_state, s.delivery_days,
        s.shipping, s.shipping_raw, s.buybox,
-       s.scrape_params, s.raw, s.outcome, s.scraped_at, p.title
-FROM catalog.latest_snapshot s
+       s.scrape_params, s.raw, s.outcome, s.scraped_at, s.source_id, p.title,
+       a.batch_name AS audit_batch, a.requested_at AS audit_requested_at
+FROM catalog.snapshots s
+JOIN ops.audit_scrape a
+       ON a.asin = s.asin AND a.zip = s.scrape_params ->> 'zipcode'
 LEFT JOIN catalog.products p
        ON p.marketplace = s.marketplace AND p.asin = s.asin
 WHERE s.marketplace = 'US' AND s.asin = ANY(%(asins)s)
   AND s.scraped_at >= now() - make_interval(hours => %(fresh)s)
+  AND s.scraped_at >= a.requested_at
+ORDER BY s.asin, s.scrape_params, s.scraped_at DESC
 """
 
 # ── 采集台账 ──────────────────────────────────────────────────────────────────
@@ -301,14 +337,28 @@ _BATCH_PREFIX = "wm-audit-"
 # 失败任务推回 worker 再循环两轮,`tasks.open` 归零**不代表最终** —— 归零之后
 # 还可能重新入队。只查在途批次的话,一个批次被我们记成 completed 之后就再也
 # 不会被看一眼,重新入队完全看不见,而我们已经按"它结束了"去认账失败了。
+#
+# 也不能只查"还有 pending 组合"的(2026-09-24 所有者生产诊断):批次超过 wait
+# 上限时台账停在 running,下一小时快照经全局泵到齐、组合先被 _SETTLE_SQL 标成
+# done,这个条件就不再成立 —— 批次永远停在 running,而取图门禁
+# (_SETTLED_BATCH_SQL)只放行不在途的批次,远端早已生成的截图永远不上传。
+# 两个条件**取并集**:有 pending 组合的复查(为了认账),台账仍在途的复查
+# (为了收口)。
 _OPEN_BATCHES_SQL = """
-SELECT b.batch_name, b.batch_id, b.asin_count
+SELECT b.batch_name, b.batch_id, b.asin_count, b.status, b.submitted_at
 FROM ops.scrape_batches b
 WHERE b.batch_name LIKE %(prefix)s
-  AND EXISTS (SELECT 1 FROM ops.audit_scrape a
-              WHERE a.batch_name = b.batch_name AND a.state = 'pending')
+  AND (b.status IN ('pushed', 'running')
+       OR EXISTS (SELECT 1 FROM ops.audit_scrape a
+                  WHERE a.batch_name = b.batch_name AND a.state = 'pending'))
 ORDER BY b.submitted_at
 """
+
+# 台账在途超过这么久仍未落定 ⇒ 按 timeout 收口,不再逐小时复查。
+# 采集侧一批最慢也是几十分钟(13:2x 与产品线撞车的那些 20~26 分钟),
+# 24 小时还开着只能是采集侧那边卡死了;timeout 不在途,取图门禁照常放行
+# (采到多少图贴多少),组合侧另有 _TIMEOUT_SQL 兜底。
+_INFLIGHT_STALE_HOURS = 24
 
 # 可以认账的批次:已落定、还有 pending 组合、且落定已稳住窗口期。
 #
@@ -358,8 +408,11 @@ ON CONFLICT (asin, zip) DO UPDATE SET
     attempts = ops.audit_scrape.attempts + 1,
     -- 上次推送已过期 ⇒ 这是新一轮需求,重试窗口从头算;否则保持原点,
     -- 好让"重试三天"真的是三天,而不是每推一次就续三天
+    -- 上次请求已落定(done)也算新需求(2026-10-17):同对来了新订单要新鲜数据,
+    -- 重试窗口不该从上一单那次起算,否则这一单采不出来时提前被判"已放弃"
     first_requested_at = CASE
-        WHEN ops.audit_scrape.requested_at
+        WHEN ops.audit_scrape.state = 'done'
+          OR ops.audit_scrape.requested_at
              < now() - make_interval(hours => %(fresh)s) THEN now()
         ELSE ops.audit_scrape.first_requested_at END
 """
@@ -419,13 +472,15 @@ def _snapshots(conn, lines: list[dict]) -> dict[tuple[str, str], dict]:
     一次取回窗口内全部 ASIN 的最新快照,再按邮编分组落位——邮编不匹配的
     快照直接丢弃(**绝不拿别的邮编的价格当本单依据**,旧系统硬校验语义)。
 
-    两条取值纪律:
+    三条取值纪律:
+    - **只用本链自己请求之后落地的**(SQL 里 JOIN 台账,2026-10-17):没为这对
+      组合请求过就一行都没有 ⇒ 待采集。行级的"请求晚于本行进库"在 _judge_all 判。
     - **超 24 小时的快照视同没有**(SQL 里过滤):审单看的是价格/库存/货期,
       这几个字段变得快;拿昨天以前的价格算限价,和拿错邮编的价格性质相近。
-    - **同一 (ASIN, 邮编) 可能有多行**:latest_snapshot 按整个 scrape_params
-      jsonb 分组,而它还含 zip_observed / parse_engine 等——同一邮编换了解析
-      引擎就是另一组,各留各的最新。所以这里必须按 scraped_at **取最新那条**,
-      不能让字典后写覆盖先写(那等于随机挑一条,时好时坏且无法复现)。
+    - **同一 (ASIN, 邮编) 可能有多行**:按整个 scrape_params jsonb 分组,而它
+      还含 zip_observed / parse_engine 等——同一邮编换了解析引擎就是另一组,各留
+      各的最新。所以这里必须显式选(_prefer):先认本链自己那批,再按 scraped_at
+      取最新,不能让字典后写覆盖先写(那等于随机挑一条,时好时坏且无法复现)。
     """
     asins = sorted({a for a in (rules.line_asin(r) for r in lines) if a})
     if not asins:
@@ -441,10 +496,47 @@ def _snapshots(conn, lines: list[dict]) -> dict[tuple[str, str], dict]:
             continue
         key = ((snap["asin"] or "").upper(), snap["zip"])
         cur_best = out.get(key)
-        if cur_best is None or _newer(snap.get("scraped_at"),
-                                      cur_best.get("scraped_at")):
+        if cur_best is None or _prefer(snap, cur_best):
             out[key] = snap
     return out
+
+
+def _is_own(snap: dict) -> bool:
+    """输入:快照 → 输出:采集原文里的批次名是否对得上台账批次(原文没带批次名即 False)。"""
+    own = snap.get("scrape_batch")
+    return bool(own) and own == snap.get("batch_name")
+
+
+def _prefer(cand: dict, best: dict) -> bool:
+    """输入:候选快照 + 当前最优 → 输出:候选是否该顶替。
+
+    先看是不是**本链自己那批**采的(_is_own),再比新旧。同一对 (ASIN,邮编) 在
+    本链请求之后,旧系统可能又采了一次 —— 它更新,但拿它判就与截图不是同一次
+    采集了(所有者 2026-10-17:截图与审核依据来自同一次采集)。采集原文不带
+    批次名时两边都不是 own,这一档不生效,退回纯比新旧。
+    """
+    own_c, own_b = _is_own(cand), _is_own(best)
+    if own_c != own_b:
+        return own_c
+    return _newer(cand.get("scraped_at"), best.get("scraped_at"))
+
+
+def _fresh_for(line: dict, snap: dict) -> bool:
+    """输入:订单行 + 候选快照 → 输出:这份快照对这一单算不算新鲜。
+
+    新鲜 = 本链为这对 (ASIN, 邮编) 的**最近一次请求晚于这一单进库**(created_at)。
+    快照本身已由 _SNAP_SQL 保证晚于那次请求,两条合起来就是「这一单来了之后、
+    审核链自己采的」(所有者 2026-10-17)。同一小时内同对的多单共用一次采集;
+    下一小时再来一单,请求在它进库之前 ⇒ 不算 ⇒ 再采一次。
+    缺任一时间戳不判(生产两列都 NOT NULL,只有单测夹具会缺)。
+    """
+    req, created = snap.get("audit_requested_at"), line.get("created_at")
+    if req is None or created is None:
+        return True
+    try:
+        return req >= created
+    except TypeError:               # 类型混杂(字符串 vs datetime):不冒险判
+        return True
 
 
 def _newer(a, b) -> bool:
@@ -482,10 +574,16 @@ def _judge_all(conn, lines: list[dict], blacklist, suppliers):
     fails = _scrape_fails(conn, lines)
     results: list = []
     want: list = []
+    stale_for_line = 0
     for line in lines:
         asin = rules.line_asin(line)
         zip5 = rules.norm_zip(line.get("postal_code"))
         snap = snaps.get((asin, zip5)) if zip5 else None
+        if snap is not None and not _fresh_for(line, snap):
+            # 上一单那次采集不算这一单的(新鲜规则,2026-10-17):视同无快照,
+            # 让 judge 标 rescrape、本轮为这一单再采一次
+            stale_for_line += 1
+            snap = None
         res = rules.judge(line, snap, suppliers, blacklist,
                           scrape_fail=fails.get((asin, zip5)))
         # 该不该重采由 judge 显式标记(res.rescrape):没快照、outcome≠ok、
@@ -495,6 +593,9 @@ def _judge_all(conn, lines: list[dict], blacklist, suppliers):
         if res.rescrape and asin and zip5:
             want.append((asin, zip5))
         results.append((line, res))
+    if stale_for_line:
+        logger.info("新鲜闸:%d 行的快照来自本行进库之前的请求,视同无快照重采",
+                    stale_for_line)
     return results, want
 
 
@@ -551,7 +652,7 @@ def _reap_batches(conn) -> tuple[int, int, list[str]]:
     settled_batches, failed_pairs, notes = 0, 0, []
 
     # ① 在途批次:问状态,落定的记账(**本轮不认账失败**,等摄取追上)
-    for name, batch_id, n in open_batches:
+    for name, batch_id, n, local_status, submitted_at in open_batches:
         try:
             st = scraper.batch_status(name)
         except LookupError:
@@ -566,10 +667,21 @@ def _reap_batches(conn) -> tuple[int, int, list[str]]:
         # 只认 batch_id,缺了这批的失败原因就永远问不出来
         batch_id = batch_id or st.get("batch_id")
         if not batches.is_settled(st):
-            # 可能是首次在途,也可能是**已落定后又被 server 推回重采**——
-            # 后者靠 record() 把 finished_at 清空,稳定窗口从零重计。
             stats = st.get("stats") or {}
             shots = st.get("screenshots") or {}
+            if (local_status in ("pushed", "running")
+                    and _stale(submitted_at, _INFLIGHT_STALE_HOURS)):
+                # 在途一整天还没落定:采集侧卡死了,按 timeout 收口,别每小时
+                # 白问一次;已采到的快照早进增量流了,已生成的图取图门禁照常放行
+                batches.finish(name, "timeout", stats.get("done"),
+                               stats.get("failed"),
+                               f"在途超 {_INFLIGHT_STALE_HOURS} 小时仍未落定,"
+                               f"open={stats.get('open')}")
+                notes.append(f"{name}:在途超 {_INFLIGHT_STALE_HOURS}h 未落定,"
+                             f"已标 timeout")
+                continue
+            # 可能是首次在途,也可能是**已落定后又被 server 推回重采**——
+            # 后者靠 record() 把 finished_at 清空,稳定窗口从零重计。
             batches.record(name, batch_id, n, "running",
                            f"open={stats.get('open')} shots_open={shots.get('open')}")
             continue
@@ -632,6 +744,17 @@ def _reap_batches(conn) -> tuple[int, int, list[str]]:
                     waiting)
     conn.commit()
     return settled_batches, failed_pairs, notes
+
+
+def _stale(submitted_at, hours: int) -> bool:
+    """输入:批次提交时间 + 小时数 → 输出:是否已超过该时长(取不到时间视为未超)。"""
+    if submitted_at is None:
+        return False
+    try:
+        age = datetime.now(timezone.utc) - submitted_at.astimezone(timezone.utc)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return age > timedelta(hours=hours)
 
 
 def _settle_ledger(conn) -> tuple[int, int, dict, list[str]]:
@@ -925,7 +1048,7 @@ def _screenshot_token(conn, batch_name: str, asin: str, status: str) -> str | No
     三种结局分别处置:
     - done → 取图上传飞书换 file_token,记 ops.dedupe(上传接口不幂等,
       重复上传会在飞书网盘堆垃圾)
-    - 终态失败 → 记墓碑,以后不再为这张图发请求
+    - 终态失败 → 记失败,清单仍失败时不重复请求;恢复 done 时补图
     - 其余(还没好 / 清单里根本没这条)→ 本轮不写这一列,下轮再来
 
     截图是佐证材料:任何一步失败都只告警,绝不让整行审核失败。
@@ -937,10 +1060,12 @@ def _screenshot_token(conn, batch_name: str, asin: str, status: str) -> str | No
         cur.execute("SELECT meta->>'file_token', meta->>'gone' FROM ops.dedupe "
                     "WHERE scope = %s AND key = %s", (_SCREENSHOT_SCOPE, key))
         hit = cur.fetchone()
-    if hit:
-        return hit[0] or None           # 已上传过,或已记墓碑(不再重试)
+    if hit and hit[0]:
+        return hit[0]                  # 已上传,不重复取图/上传
+    if hit and status != "done":
+        return None                    # 旧失败仍未恢复;清单变 done 才重新取图
     if status in _SHOT_DEAD:
-        logger.info("截图不会再有,记墓碑不再重试:%s(status=%s)", key, status)
+        logger.info("截图失败,等待清单恢复 done:%s(status=%s)", key, status)
         _remember(conn, key, {"gone": True, "reason": f"status={status}"})
         return None
     if status != "done":
@@ -950,7 +1075,7 @@ def _screenshot_token(conn, batch_name: str, asin: str, status: str) -> str | No
     except scraper.ScreenshotPending:
         return None                     # 清单说好了但取图说没好:下轮再来
     except scraper.ScreenshotGone as e:
-        logger.info("截图不会再有,记墓碑不再重试:%s", e)
+        logger.info("截图暂不可取,记录失败并等待清单恢复:%s", e)
         _remember(conn, key, {"gone": True, "reason": str(e)[:200]})
         return None
     except (LookupError, RuntimeError, httpx.HTTPError) as e:
@@ -968,10 +1093,13 @@ def _screenshot_token(conn, batch_name: str, asin: str, status: str) -> str | No
 
 
 def _remember(conn, key: str, meta: dict) -> None:
-    """输入:连接 + 防重键 + 元信息 → 输出:无(写 ops.dedupe,已存在则不动)。"""
+    """输入:连接 + 防重键 + 元信息 → 输出:无;失败可升级 token,已有 token 不覆盖。"""
     with conn.cursor() as cur:
         cur.execute("INSERT INTO ops.dedupe (scope, key, meta) "
-                    "VALUES (%s, %s, %s::jsonb) ON CONFLICT DO NOTHING",
+                    "VALUES (%s, %s, %s::jsonb) ON CONFLICT (scope,key) DO UPDATE"
+                    " SET meta=EXCLUDED.meta"
+                    " WHERE ops.dedupe.meta->>'file_token' IS NULL"
+                    " AND EXCLUDED.meta->>'file_token' IS NOT NULL",
                     (_SCREENSHOT_SCOPE, key, json.dumps(meta, ensure_ascii=False)))
     conn.commit()
 
@@ -1059,9 +1187,9 @@ def _settled_batches(conn, names: set) -> set:
 
 
 
-# 有结论、有 (ASIN,邮编)、但台账里没有对应批次记录的组合 —— 这些行的截图
-# **永远取不回来**:增量导出的记录不带批次名(契约字段表没这一项),
-# 台账 batch_name 是唯一抓手,行没了就只能重采一次重新生成。
+# 有结论、有 (ASIN,邮编)、结论里没记批次、台账里也没有对应批次记录的组合 ——
+# 这些行的截图**永远取不回来**:取图的抓手只有两个,结论里的 batch_name
+# (2026-10-17 起 judge 落)和台账 batch_name,两个都没有就只能重采一次重新生成。
 # 只在 -p refill_shots=1 时用:每个组合要烧一次采集配额,不该默认发生。
 _ORPHAN_SHOTS_SQL = """
 SELECT DISTINCT l.audit_detail ->> 'asin' AS asin,
@@ -1071,6 +1199,7 @@ WHERE l.order_date >= now() - make_interval(days => %(days)s)
   AND l.audit_status IS NOT NULL
   AND coalesce(l.audit_detail ->> 'asin', '') <> ''
   AND coalesce(l.audit_detail ->> 'zip', '')  <> ''
+  AND coalesce(l.audit_detail ->> 'batch_name', '') = ''
   {store_filter}
   AND NOT EXISTS (SELECT 1 FROM ops.audit_scrape a
                   WHERE a.asin = l.audit_detail ->> 'asin'
@@ -1096,23 +1225,34 @@ def _payload(conn, rows: list[dict]) -> tuple[dict[str, dict], dict]:
     (`batch_of.get(...)` 拿到 None 就静默不写这一列),缺一半图只能靠人
     盯着飞书发现。四个桶各是不同的病,处置也不同:
 
-    - `no_batch` —— 台账里没有这个 (ASIN,邮编) 的批次记录 ⇒ **这张图永远
-      取不回来**。增量导出的记录里不带批次名(契约字段表没有这一项),
-      台账是唯一抓手;台账行被删掉/从未写过,就只能靠重采重新生成。
+    - `no_batch` —— 结论里没记批次、台账里也没有这个 (ASIN,邮编) 的批次记录
+      ⇒ **这张图永远取不回来**,只能靠重采重新生成(-p refill_shots=1)。
       **它不会自愈**:judge 只在缺价格/货期/运费时标 rescrape,缺图不标。
+
+    批次来源**先取结论里记的** `detail.batch_name`(2026-10-17 起 judge 落:
+    截图与审核依据来自同一次采集;10-17 事故正是审核借了别的批次的数据、
+    取图却只认本链台账)。没记的是老行,回落台账按 (ASIN,邮编) 查 —— 兜底
+    三要件:同函数内、日志计数、条件明确(detail 缺 batch_name)。
     - `not_settled` —— 批次还在跑,或 ops.scrape_batches 里没这批的行。下轮再来。
-    - `waiting` —— 图还没截好 / 已记墓碑。下轮再来或就这样了。
+    - `waiting` —— 图还没截好 / 已记失败。后续清单恢复 done 时自动补图。
     - `ok` —— 拿到 file_token 写进去了。
     """
     f = resources.ORDER_SALES_AUDIT.fields
-    batch_of = _batch_names(conn, rows)
-    settled = _settled_batches(conn, set(batch_of.values()))
+    details = {r["order_line_id"]: _detail(r) for r in rows}
+    legacy = [r for r in rows if not details[r["order_line_id"]].get("batch_name")]
+    batch_of = _batch_names(conn, legacy) if legacy else {}
+    if legacy:
+        logger.info("截图来源回落台账:%d 行结论未记批次(2026-10-17 前判的)",
+                    len(legacy))
+    names = ({d.get("batch_name") for d in details.values() if d.get("batch_name")}
+             | set(batch_of.values()))
+    settled = _settled_batches(conn, names)
     shots = _shot_index(settled)
     tally = {"ok": 0, "no_batch": 0, "not_settled": 0, "waiting": 0}
     out: dict[str, dict] = {}
     for r in rows:
-        d = _detail(r)
         key = r["order_line_id"]
+        d = details[key]
         fields = {
             f.audit_status: r["audit_status"],
             f.script_audit: d.get("note"),
@@ -1129,7 +1269,7 @@ def _payload(conn, rows: list[dict]) -> tuple[dict[str, dict], dict]:
         asin = (d.get("asin") or "").upper()
         token = None
         if asin and d.get("zip"):
-            batch = batch_of.get((d.get("asin"), d.get("zip")))
+            batch = d.get("batch_name") or batch_of.get((d.get("asin"), d.get("zip")))
             if not batch:
                 tally["no_batch"] += 1
             elif batch not in settled:
@@ -1334,8 +1474,82 @@ def _yes(v) -> bool:
     return str(v).lower() in {"1", "true", "yes"}
 
 
+def _repair_screenshots(params: dict) -> str:
+    """输入:精确订单行列表 → 输出:仅补空截图的结果;不重审、不建批、不建行。"""
+    keys = sorted({s.strip() for s in str(params.get("lines", "")).split(",") if s.strip()})
+    if not keys or len(keys) > 50:
+        raise ValueError("screenshots 阶段需要 lines=订单行标识列表(1~50 行)")
+    with db.pg_conn() as conn:
+        rows = conn.execute(
+            "SELECT order_line_id,audit_detail FROM orders.order_lines"
+            " WHERE order_line_id=ANY(%s)", (keys,)).fetchall()
+    if len(rows) != len(keys):
+        raise ValueError("指定订单行未全部在库,未写截图")
+    details = {key: detail for key, detail in rows}
+    f = resources.ORDER_SALES_AUDIT.fields
+    query = {"conjunction": "or", "conditions": [
+        {"field_name": f.key, "operator": "is", "value": [key]} for key in keys]}
+
+    def read():
+        records = feishu.list_records(resources.ORDER_SALES_AUDIT, filter_=query,
+                                      field_names=[f.key, f.screenshot])
+        by_key = {}
+        for rec in records:
+            value = rec["fields"].get(f.key)
+            key = ("".join(x.get("text", "") for x in value)
+                   if isinstance(value, list) else str(value or ""))
+            if key not in keys or key in by_key or not rec.get("record_id"):
+                raise RuntimeError("飞书订单行身份不唯一,未继续写入")
+            by_key[key] = rec
+        if set(by_key) != set(keys):
+            raise RuntimeError("飞书未找到全部指定订单行,未继续写入")
+        return by_key
+
+    before = read()
+    names = {d.get("batch_name") for d in details.values() if d.get("batch_name")}
+    shots = _shot_index(names)
+    todo = [key for key in keys if not before[key]["fields"].get(f.screenshot)
+            and shots.get((details[key].get("batch_name"), details[key].get("asin"))) == "done"]
+    if params.get("dry_run"):
+        return f"DRY-RUN:指定 {len(keys)} 行,原批次图片已生成且飞书为空 {len(todo)} 行;未上传/写回"
+    backup = paths.backups_dir() / ("order_screenshots_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".json")
+    backup.write_text(json.dumps(before, ensure_ascii=False, indent=2), encoding="utf-8")
+    tokens = {}
+    with db.pg_conn() as conn:
+        for key in todo:
+            d = details[key]
+            token = _screenshot_token(conn, d["batch_name"], d["asin"], "done")
+            if not token:
+                raise RuntimeError(f"{key} 图片未取到;已缓存成功上传项,尚未写飞书")
+            tokens[key] = token
+    # 上传期间人工可能已补图;再次核对身份和空值,不覆盖已有附件。
+    current = read()
+    updates = []
+    for key, token in tokens.items():
+        if current[key]["record_id"] != before[key]["record_id"]:
+            raise RuntimeError("飞书记录身份在补图期间变化,未写入")
+        if not current[key]["fields"].get(f.screenshot):
+            updates.append({"record_id": current[key]["record_id"],
+                            "fields": {f.screenshot: [{"file_token": token}]}})
+    if updates:
+        feishu.batch_update(resources.ORDER_SALES_AUDIT, updates)
+    after = read()
+    by_id = {r["record_id"]: r for r in after.values()}
+    for update in updates:
+        actual = by_id[update["record_id"]]["fields"].get(f.screenshot) or []
+        expected = update["fields"][f.screenshot][0]["file_token"]
+        if expected not in {a.get("file_token") for a in actual}:
+            raise RuntimeError(f"截图写后核验失败:{update['record_id']}")
+    filled = sum(bool(r["fields"].get(f.screenshot)) for r in after.values())
+    return f"截图定向补齐:写回 {len(updates)} 行,回读有图 {filled}/{len(keys)};备份 {backup}"
+
+
 def run(params: dict) -> str:
     """输入:params(days/stores/line/recheck/scrape/wait/push)→ 输出:审核摘要。"""
+    if params.get("phase") == "screenshots":
+        return _repair_screenshots(params)
+    if params.get("dry_run"):
+        return "DRY-RUN:订单审核将判定、采集并回写;未执行写入"
     days = int(params.get("days", _DEFAULT_DAYS))
     stores = [s.strip() for s in str(params.get("stores", "")).split(",") if s.strip()]
     line_id = str(params.get("line", "")).strip()

@@ -9,8 +9,10 @@
   2 fill_missing_required 顶层必填兜底(闭枚举优先 No/None/Not Applicable)
   3 fix_type_mismatches   类型不匹配(标量包成 array / object 子 enum 纠正)
   4 fix_invalid_enums     非法枚举值(必填换 enum[0],非必填直接删)
+  4a _refill_conditional  按 2-4 改过的最终形态再判一遍条件必填(补了再过类型/枚举)
   4b ensure_variant_bag   变体三件套自洽(给一半会被拒;单品 isPrimary=Yes)
   5 strip_unknown         剔除 spec 外字段(additionalProperties=false 会拒)
+  5a fix_array_items      数组元素是对象:剔元素内 spec 外子字段、删缺子字段必填的元素
   6 clean_state_restrictions  清 LLM 幻觉的 stateRestrictions
   7 drop_empty_optional   删非必填空值
   8 drop_min_items        删数组长度 < minItems 的非必填字段
@@ -19,7 +21,7 @@
 
 对应的沃尔玛错误码(注释即事故档案,别删):
   EXT_DATA_ERROR_50716566635066  类型不对(要 JSONArray / JSONObject / Number)
-  EXT_DATA_ERROR_72600149546850  条件必填缺失
+  EXT_DATA_ERROR_72600149546850  条件必填缺失;数组元素子字段必填缺失(fabricContent)
   EXT_DATA_ERROR_60670554076755  字段不在 spec 里(如 Orderable.productName)
   EXT_DATA_ERROR_74086950555651  必填且最小长度 1(如 color)
   EXT_DATA_ERROR_49505365506868  URL 数组被填了 'No' 之类占位
@@ -29,6 +31,7 @@
   IB.VALIDATION.DATA.001         object 子字段 enum 非法(如 unit='ft')
 """
 
+import collections
 import logging
 import re
 from datetime import datetime, timezone
@@ -213,15 +216,60 @@ def _type_fallback(ftype: str):
     return None
 
 
+# evaluate_if 认得的条件写法(2026-10-25 按 0829 全量 6973 个 PT + Orderable 实测:
+# if 层只出现 required/properties/anyOf/allOf/not,properties.X 只出现
+# type/enum/contains,contains 里只出现 type/enum/required/properties)。
+_IF_KEYS = frozenset({"required", "properties", "anyOf", "allOf", "not"})
+_IF_PROP_KEYS = frozenset({"type", "enum", "contains"})
+_IF_CONTAINS_KEYS = frozenset({"type", "enum", "required", "properties"})
+#: 遇到上面以外的写法的次数(键 = 关键字路径)。真兜底:按「不设限」处理(与支持
+#: 它之前的判定一致),但每种写法首次出现记 warning —— spec 换版带来新写法时
+#: 判定不许静默改变,要有人看见再补。
+UNKNOWN_IF_KEYWORDS: collections.Counter = collections.Counter()
+
+
+def _note_unknown_if_keys(keys, allowed: frozenset, where: str) -> None:
+    for k in keys:
+        if k in allowed:
+            continue
+        UNKNOWN_IF_KEYWORDS[where + k] += 1
+        if UNKNOWN_IF_KEYWORDS[where + k] == 1:
+            logger.warning("evaluate_if 遇到未支持的条件写法 %r,按不设限处理"
+                           "(spec 换版带来的新写法,需补判定)", where + k)
+
+
+def _contains_hit(sub: dict, el) -> bool:
+    """输入:contains 子模式 + 一个数组元素 → 输出:该元素是否满足子模式。
+
+    enum 要命中;带 required/properties 的(Orderable 的 inventory 那种)元素
+    必须是对象且逐项满足 —— 只取这两个键递归,type 不当成未知写法。
+    """
+    enum = sub.get("enum")
+    if enum is not None and el not in enum:
+        return False
+    if sub.get("required") or sub.get("properties"):
+        if not isinstance(el, dict):
+            return False
+        return evaluate_if({k: sub[k] for k in ("required", "properties") if k in sub}, el)
+    return True
+
+
 def evaluate_if(if_clause: dict, visible: dict) -> bool:
     """输入:JSON Schema if 子句 + visible → 输出:条件是否成立。
 
-    支持 spec 实际用到的子集:required / properties.X.{enum,type,contains.enum}。
+    支持 spec 实际用到的写法(见 _IF_KEYS):required / properties.X.{enum,type,
+    contains} / anyOf / allOf / not,组合子递归。
+    2026-10-25 补 anyOf/allOf/not:此前只看 required/properties,条件全写在
+    anyOf 里的 if 一律判「成立」—— Orderable「IsPreorder=Yes ⇒ releaseDate」
+    让**每个**商品都带上 releaseDate,0829 新增的 Wristwatches「condition=
+    Restored Premium ⇒ restoredProductIdentifier」会给每块手表填一个空 ID 必拒。
     """
+    _note_unknown_if_keys(if_clause, _IF_KEYS, "")
     for r in if_clause.get("required", []):
         if visible.get(r) in _EMPTY:
             return False
     for fname, fcond in (if_clause.get("properties") or {}).items():
+        _note_unknown_if_keys(fcond, _IF_PROP_KEYS, "properties.*.")
         v = visible.get(fname)
         enum = fcond.get("enum")
         if enum is not None and v not in enum:
@@ -237,11 +285,20 @@ def evaluate_if(if_clause: dict, visible: dict) -> bool:
             return False
         contains = fcond.get("contains") or {}
         if contains:
+            _note_unknown_if_keys(contains, _IF_CONTAINS_KEYS, "contains.")
             if not isinstance(v, list):
                 return False
-            sub_enum = contains.get("enum")
-            if sub_enum and not any(x in sub_enum for x in v):
+            if not any(_contains_hit(contains, x) for x in v):
                 return False
+    branches = [b for b in if_clause.get("allOf") or [] if isinstance(b, dict)]
+    if not all(evaluate_if(b, visible) for b in branches):
+        return False
+    branches = [b for b in if_clause.get("anyOf") or [] if isinstance(b, dict)]
+    if branches and not any(evaluate_if(b, visible) for b in branches):
+        return False
+    neg = if_clause.get("not")
+    if isinstance(neg, dict) and evaluate_if(neg, visible):
+        return False
     return True
 
 
@@ -536,6 +593,32 @@ def _coerce_variant_value(prop: dict, val):
     return None         # boolean 及一切认不出的类型:不猜,剔掉这个属性
 
 
+def variant_sent_pairs(props: dict, attr_pairs) -> tuple[list, list[str]]:
+    """输入:spec 属性 + 变体决策的 (属性名, 原始取值) → 输出:(实际会发的 (属性名, 取值), 剔除说明)。
+
+    `_apply_variant_plan` 逐属性三道校验的唯一实现(属性名在本 PT 枚举内 / 属性在
+    spec 登记 / 取值过 enum 与类型,'2 Pack' 抽成 2),单个不过只剔它。
+    list_new 判组内撞值也用它 —— 撞不撞要按**发出去的值**比,不是亚马逊原始串。
+    """
+    enum = variant_attr_enum(props)
+    allowed = {str(e) for e in enum} if enum else None
+    kept: list[tuple[str, object]] = []
+    dropped: list[str] = []
+    for name, raw in attr_pairs:
+        if allowed is not None and name not in allowed:
+            dropped.append(f"{name}(不在本 PT 枚举内)")
+            continue
+        if name not in props:
+            dropped.append(f"{name}(本 PT 无此属性,差异值无处可写)")
+            continue
+        val = _coerce_variant_value(props[name], raw)
+        if val is None:
+            dropped.append(f"{name}={raw!r}(值不合本属性的 enum/类型)")
+            continue
+        kept.append((name, val))
+    return kept, dropped
+
+
 def _apply_variant_plan(props: dict, in_spec: list, visible: dict,
                         plan: dict) -> tuple[dict, list[str]]:
     """输入:spec 属性 + 三件套在册列表 + visible + 变体决策 → 输出:(visible, 说明)。
@@ -566,22 +649,7 @@ def _apply_variant_plan(props: dict, in_spec: list, visible: dict,
         for k in in_spec:
             visible.pop(k, None)
         return None, ["变体组号缺失(上游未发号),退单品口径"]
-    enum = variant_attr_enum(props)
-    allowed = {str(e) for e in enum} if enum else None
-    kept: list[tuple[str, object]] = []
-    dropped: list[str] = []
-    for name, raw in (plan.get("attr_pairs") or []):
-        if allowed is not None and name not in allowed:
-            dropped.append(f"{name}(不在本 PT 枚举内)")
-            continue
-        if name not in props:
-            dropped.append(f"{name}(本 PT 无此属性,差异值无处可写)")
-            continue
-        val = _coerce_variant_value(props[name], raw)
-        if val is None:
-            dropped.append(f"{name}={raw!r}(值不合本属性的 enum/类型)")
-            continue
-        kept.append((name, val))
+    kept, dropped = variant_sent_pairs(props, plan.get("attr_pairs") or [])
     if not kept:
         # ⚠ **只 pop 掉三件套就 return 是不够的**(2026-08-17 审查修):spec 把
         # 三件套列为必填的 PT,pop 完就直接 return 会让 validate 每轮都报
@@ -724,6 +792,68 @@ def strip_unknown(spec: dict, ospec: dict, visible: dict, orderable: dict
         else:
             dropped.append(f"orderable.{k}")
     return nv, no, dropped
+
+
+def fix_array_items(spec: dict, section: dict, blocked: list | None = None
+                    ) -> tuple[dict, list[str]]:
+    """输入:spec + 一段载荷 → 输出:(元素对齐后的段, 说明)。只管「数组元素是对象」的字段。
+
+    2026-10-24 生产实证(装饰枕套 fabricContent,同一载荷连拒三次):LLM 在元素里
+    写了 spec 外的子字段(fabricMaterialName),而元素必填的 materialName /
+    materialPercentage 一个没给。strip_unknown 只看顶层键,元素内部从没人查,
+    整条直达沃尔玛被拒(EXT_DATA_ERROR_72600149546850,同时报「不是有效字段」)。
+      ① 元素 schema 是 additionalProperties=false 时,剔掉 spec 外的子字段;
+      ② 剔完缺元素必填(空值也算缺)的元素整个删掉 —— 发出去必拒,留着没用;
+      ③ 元素删光了:非必填字段整字段删(少一个可选属性,换整条能过);
+         必填字段留空数组,交 validate 拦下不提交(省 UPC 与配额)。
+    每一处删改都进说明,不静默。
+
+    「必填」含**条件必填**(allOf if/then,如 upholstered=Yes ⇒ fabricContent):
+    对抗审查实证(0829 Beds / Power Hedge Trimmers),只看顶层 required 会把条件
+    必填的字段当可选删掉,validate 也只查顶层,于是载荷照发、必被拒。条件必填的
+    空数组随后会被 drop_empty_optional(只认顶层必填)删掉,所以字段名另记进
+    `blocked`,由 conform 并进缺失清单 —— 不提交。
+    """
+    props = _props(spec)
+    required = _required(spec) | resolve_conditional_required(spec, section)
+    out, notes = dict(section), []
+    for name, val in section.items():
+        prop = props.get(name) or {}
+        items = prop.get("items") if _type_of(prop) == "array" else None
+        sub = items.get("properties") if isinstance(items, dict) else None
+        if not isinstance(sub, dict) or not isinstance(val, list):
+            continue
+        closed = items.get("additionalProperties") is False
+        need = [k for k in (items.get("required") or []) if k in sub]
+        kept, n_bad = [], 0
+        for el in val:
+            if not isinstance(el, dict):
+                n_bad += 1
+                continue
+            if closed:
+                extra = sorted(k for k in el if k not in sub)
+                if extra:
+                    el = {k: v for k, v in el.items() if k in sub}
+                    notes.append(f"{name}: 元素里 spec 外的子字段 {extra} 已剔除")
+            if any(el.get(k) in (None, "", []) for k in need):
+                n_bad += 1
+                continue
+            kept.append(el)
+        if not n_bad and kept == val:
+            continue
+        if n_bad:
+            notes.append(f"{name}: {n_bad} 个元素缺子字段必填 {need} 或不是对象,已删")
+        if kept:
+            out[name] = kept
+        elif name in required:
+            out[name] = []
+            notes.append(f"{name}: 元素全部无效(必填,交 validate 拦下)")
+            if blocked is not None:
+                blocked.append(name)
+        else:
+            del out[name]
+            notes.append(f"{name}: 元素全部无效,非必填整字段删除")
+    return out, notes
 
 
 def clean_state_restrictions(orderable: dict) -> tuple[dict, list[str]]:
@@ -885,6 +1015,24 @@ def clamp_max_length(spec: dict | None, section: dict
     return out, notes
 
 
+def _refill_conditional(spec: dict, section: dict) -> tuple[dict, list[str]]:
+    """输入:spec + 已过类型/枚举一致化的一段 → 输出:(按最终形态补齐条件必填后的一段, 说明)。
+
+    条件必填在工序 1 按 LLM 原值判,工序 2-4 会再造出或改形触发值:必填兜底
+    给了 enum[0]、['Yes'] 拆成 'Yes'、'Rack Mount' 包成数组、'Front-Load' 换成
+    'Front Load' —— 最终载荷里条件成立,then 字段却没人填,沃尔玛 72600149546850
+    拒收(validate 只查顶层必填,拦不住)。所以按最终形态再判一遍;补了东西就再过
+    一遍类型与枚举(白名单兜底不看 PT 枚举,单补不纠会新添枚举错)。
+    2026-10-25 对抗审查实证:evaluate_if 支持 anyOf/allOf 之前这些条件恒成立、
+    then 字段恒被填,这个工序缺口被盖住了。
+    """
+    section, notes = fill_known_required(spec, section)
+    if notes:
+        section, n = fix_type_mismatches(spec, section);    notes += n
+        section, n = fix_invalid_enums(spec, section);      notes += n
+    return section, notes
+
+
 def conform(spec: dict | None, ospec: dict | None, visible: dict,
             orderable: dict, sku: str = "", variant: dict | None = None
             ) -> tuple[dict, dict, list[str], list[str]]:
@@ -906,6 +1054,7 @@ def conform(spec: dict | None, ospec: dict | None, visible: dict,
     visible, n = fill_missing_required(spec, visible);      notes += n
     visible, n = fix_type_mismatches(spec, visible);        notes += n
     visible, n = fix_invalid_enums(spec, visible);          notes += n
+    visible, n = _refill_conditional(spec, visible);        notes += n
     visible, n = clamp_max_length(spec, visible);           notes += n
     if _props(ospec):
         # Orderable 段同样过条件必填/类型/枚举一致化(2026-08-12 旧仓对照:
@@ -916,6 +1065,8 @@ def conform(spec: dict | None, ospec: dict | None, visible: dict,
         orderable, n = fix_type_mismatches(ospec, orderable)
         notes += [f"orderable:{x}" for x in n]
         orderable, n = fix_invalid_enums(ospec, orderable)
+        notes += [f"orderable:{x}" for x in n]
+        orderable, n = _refill_conditional(ospec, orderable)
         notes += [f"orderable:{x}" for x in n]
         orderable, n = clamp_max_length(ospec, orderable)
         notes += [f"orderable:{x}" for x in n]
@@ -932,6 +1083,12 @@ def conform(spec: dict | None, ospec: dict | None, visible: dict,
             spec, {"properties": {k: {} for k in orderable}},
             visible, orderable)
     notes += n
+    v_blocked: list[str] = []
+    o_blocked: list[str] = []
+    visible, n = fix_array_items(spec, visible, v_blocked);  notes += n
+    if _props(ospec):
+        orderable, n = fix_array_items(ospec, orderable, o_blocked)
+        notes += [f"orderable:{x}" for x in n]
     orderable, n = clean_state_restrictions(orderable);     notes += n
     visible, orderable, n = drop_empty_optional(spec, ospec, visible, orderable)
     notes += n
@@ -939,4 +1096,10 @@ def conform(spec: dict | None, ospec: dict | None, visible: dict,
     notes += n
     visible, orderable, n = round_decimals(visible, orderable)
     notes += n
-    return visible, orderable, notes, validate(spec, ospec, visible, orderable)
+    missing = validate(spec, ospec, visible, orderable)
+    # 5a 判定为(条件)必填、元素全无效的数组字段:顶层 validate 看不见条件必填,
+    # 这里补进缺失清单 —— 不提交,省 UPC 与配额(见 fix_array_items ③)
+    missing += [f"{p}.{n}" for p, names in (("visible", v_blocked),
+                                             ("orderable", o_blocked))
+                for n in names if f"{p}.{n}" not in missing]
+    return visible, orderable, notes, missing

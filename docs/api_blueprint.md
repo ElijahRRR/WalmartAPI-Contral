@@ -16,7 +16,7 @@
 |---|---|---|---|---|---|
 | 1 | POST /v3/token | _client | 认证(全部前置) | 公共层 | 全部 |
 | 2 | GET /v3/items | items | 商品列表/按状态筛选 | safe_get_ex | 7 个模块 |
-| 3 | GET /v3/items/{sku} | items | 单品查询(补漏用) | safe_get_ex | auto_listing |
+| 3 | GET /v3/items/{sku} | items | 单品查询(catalog_sync 报表兜底 / 上架核对;「截断补漏」2026-09-08 撤销) | safe_get_ex | catalog_sync, auto_listing |
 | 4 | GET /v3/items/count | items | 按状态统计商品数 | safe_get | 店铺日报 |
 | 5 | GET /v3/items/walmart/search | items | 全站目录搜索(DEFAULT/SPEC 双格式) | safe_get_ex | 4 个模块 |
 | 6 | POST /v3/items/catalog/search | items | 本店目录精确查询 | safe_post_ex | 产品查询 |
@@ -38,7 +38,7 @@
 | 22 | GET /v3/inventories/{sku} | inventory | 单品库存(bulk 漏数据兜底,**全节点合计**) | safe_get_ex | sync_online_products |
 | 23 | GET /v3/orders | orders | 订单增量拉取/销量统计 | **裸 httpx(async)** | 订单审核/店铺日报 |
 | 24 | GET /v3/returns | returns | 售后单全量拉取 | safe_get_ex | 售后同步 |
-| 25 | GET /v3/report/payment/statement | reports | 结算摘要/店铺状态/sellerId | 混合(裸×1) | 3 个模块 |
+| 25 | GET /v3/report/payment/statement | reports | 结算摘要/店铺状态/sellerId(响应形状与「回款」口径见 §3.3) | 混合(裸×1) | 3 个模块 |
 | 26 | GET /v3/report/reconreport/availableReconFiles | reports | 可下载对账账期列表 | 混合 | 2 个模块 |
 | 27 | GET /v3/report/reconreport/reconFileJson | reports | 对账明细 JSON | 混合 | 2 个模块 |
 | 28 | GET /v3/insights/performance/{8 项}/summary | insights | 绩效比率(8 端点) | safe_get_ex | 店铺日报 |
@@ -51,9 +51,11 @@
 | 35 | GET /v3/reports/reportRequests | reports | 报表请求列表(**轮询走这条**;官方表 200/min 但生产实见小时级桶,与单查共用 18/hour;nextCursor 是完整 query 串**直接拼 URL**;requestStatus / src 过滤;只能查 30 天) | safe_get_ex(逐页生成器,找到即停) | item_id_sync |
 | 36 | GET /v3/reports/reportRequests/{requestId} | reports | 单个请求状态(20/hour,与列表共用 reports.query 桶,只作列表找不到时的兜底) | safe_get_ex | item_id_sync |
 | 37 | GET /v3/reports/downloadReport | reports | 预签名下载地址 + 时效(20/hour) | safe_get_ex + download_bytes | item_id_sync |
+| 38 | POST /v3/settings/shipping/shipnodes | settings | **建仓**(新建自发货 PHYSICAL 节点;body `{shipNodeHeader:{version:'1.2'}, shipNode:[…]}`,必填 shipNodeName/status/timeZone/postalAddress/≥1 shipping method;响应数组带生成的 `shipNode`。2026-10-24 所有者定稿由预留转正:人给信息、人手动执行,永不进调度;**不自动重试**,三种结局三种信号(200 成功 / 4xx 确认未达 / None·5xx·200 读不出 = 不明,留台账 pending 反查)) | safe_post_ex(max_retries=0) | node_create |
+| 39 | GET /v3/settings/shipping/carriers | settings | 该店可用承运方法(`carrierMethodName/Type`),建仓前校验 `-p carrier=` 填的认不认;不缓存 | safe_get_ex | node_create |
 
 **预留(旧系统文档记载/规划但未实现,新 api 层留接口位):**
-POST /v3/settings/shipping/shipnodes(**建仓**,人工 runbook,不自动化)、
+~~POST /v3/settings/shipping/shipnodes(建仓,人工 runbook,不自动化)~~(2026-10-24 转正为 #38,见上)、
 POST /v3/returns/{returnOrderId}/refund(售后退款,旧系统人工执行)、
 GET /v3/insights/items/unpublished/items|counts(被下架商品清单,清理工作流可换用)、
 GET /v3/insights/items/buybox 类(旧系统承认缺失)、DELETE /v3/items/{sku}(单品 retire,全仓未用过)、
@@ -96,9 +98,10 @@ marketplacelearn.walmart.com 政策页爬虫(类目映射 pipeline 归档不迁�
 | 6 maintenance | 10, 14, 15, 19, 20, 17, (32, 33) | 同步/feed 双路由是 services 层职责;配了「维护仓库」的店走 32 + MP_INVENTORY feed(多仓批次 2) |
 | 7 product_clear | 11, 12, 17 | 消费飞书「停用/删除表」:停用/下架→RETIRE_ITEM,删除或 C 列留空→DELETE_ITEM;防重走 ops.feed_log |
 | 8 problem_product_cleanup | 10, 11, 12, 17 | 反补(MP_MAINTENANCE)+删除+停用;定性决策拆在 problem_scan(零沃尔玛调用),删除是否生效靠 catalog_sync 的 2 观测,本工作流不调 2/25 |
-| 9 catalog_sync | 2(fast 两轮), 3(offset 超限补漏), 21, 22 | sync_online_products 的接口面;itemId 回填 2026-09-07 归 item_id_sync(#34–#37) |
+| 9 catalog_sync | 2(fast 动态切片), 3(ITEM 报表兜底单查), 21, 22 | sync_online_products 的接口面;itemId 回填 2026-09-07 归 item_id_sync(#34–#37) |
 | 10 list_new | 8, 30, 16, (33) | 主链只发 MP_ITEM(+ partnerprofile;反查/延后结算用 GET /v3/feeds);上架仓 FC ID 走 33 校验(未配置店仍用 30,多仓批次 3);跟卖的 9 与 5(SPEC) 在 match_listing;7 未用(spec 读本地 <DATA_ROOT>/specs),18 不可用(见 §5.3) |
-| 11 sku_migrate | 10(形态 A;形态 B 是 8);16 由 api/feeds 内部反查三态时用 | **存量改码**(SKU 改造批次 3,手动、永不进调度):载荷 `{Orderable:{sku 新码, productIdentifiers, SkuUpdate:'Yes'}}`,feedType 的唯一出生地是 `workflows/sku_migrate.FEED_TYPE`。**本工作流自己不调 17**:回执由 `feed_poll` 统一轮询落 `ops.feed_items`,改码只读那张台账(而且回执**不入病历、不反哺黑名单**);定案靠 2(catalog_sync)的观测,回执成功单独不定案。形态若改判为 B(MP_ITEM 全量),须先让 `mp_conform` 放行 SkuUpdate(否则被静默剔掉 ⇒ 每一行都双挂),且吃的是 list_new 的 MP_ITEM 桶 |
+| 11 sku_migrate | **9**(改码通道 MP_ITEM_MATCH,2026-09-06 定案;此前是 10 形态 A / 8 形态 B,两条都已作废),**3**(影子候选逐条单查),16 由 api/feeds 内部反查三态时用 | **存量改码**(SKU 改造批次 3,手动、永不进调度):载荷 `{Orderable:{sku 新码, productIdentifiers, SkuUpdate:'Yes'}}`,feedType 的唯一出生地是 `workflows/sku_migrate.FEED_TYPE`。**本工作流自己不调 17**:回执由 `feed_poll` 统一轮询落 `ops.feed_items`,改码只读那张台账(而且回执**不入病历、不反哺黑名单**);定案靠 2(catalog_sync)的观测,回执成功单独不定案。形态若改判为 B(MP_ITEM 全量),须先让 `mp_conform` 放行 SkuUpdate(否则被静默剔掉 ⇒ 每一行都双挂),且吃的是 list_new 的 MP_ITEM 桶。**3(GET /v3/items/{sku},补漏单查)2026-09-08 加**:只对「**影子候选**」逐条查 —— 新码在架 ∧ 旧码没缺席 ∧ **两码 wpid 相同**的那些行(判词 (a′),docs/sku_plan.md §9.15),**上限 = 该店 pending∪double 里的同 wpid 双挂行数**(A131吕灿荣 是 41 条),吃 `items.get` 桶(900/min);404 ⇒ 定案 confirmed、200 ⇒ 仍 double,抛异常/取不到凭证一律 fail-closed 判 double 并点名。dry-run 照样查(只读) |
+| node_create | 33, 39, 38 | 先 33 按仓名查重(同名不发)→ 填了承运商再 39 校验 → 台账 pending → 38;手动、永不进调度(多仓 2026-10-24 节) |
 | backup | 无沃尔玛调用 | — |
 
 ## 3. 配额表(三源对照,官方已核验)
@@ -113,7 +116,7 @@ marketplacelearn.walmart.com 政策页爬虫(类目映射 pipeline 归档不迁�
 | 端点 | 官方现值(2026-08-05) | vs tsv/旧代码 | 定稿(写进 api 层令牌桶) |
 |---|---|---|---|
 | GET /v3/items | 300/min;带 query 参数 60/min;**limit 上限 1000(默认 20)**;offset ≤10000;cursor 全程不变、2 分钟过期→400 | 一致;limit=1000 生产实证被官方背书 | 带参 55/min(页间 1.1s 沿用) |
-| GET /v3/items/{id} | 900/min(带参 60/min) | 一致 | 800/min,补漏单查 ≤8 并发 |
+| GET /v3/items/{id} | 900/min(带参 60/min) | 一致 | 800/min,报表兜底单查 ≤8 并发(已知 SKU 补截断的用法 2026-09-08 撤销) |
 | GET /v3/items/count | 200/min(与 taxonomy 共享);status 枚举 PUBLISHED/UNPUBLISHED/SYSTEM_PROBLEM/IN_PROGRESS/ALL(**无 STAGE**) | 一致 | 180/min 共享桶 |
 | GET /v3/items/walmart/search | 200/min;**SPEC 格式另有 1000/day**(新发现);DEFAULT 最多返回 40 条(旧记 20 过时);只返回 published 商品;asin 参数仅 SPEC | tsv 原缺 1000/day,本次已补 | 180/min 桶 + SPEC 每日计数器 |
 | POST /v3/items/catalog/search | 200/min(与 associations 共享);⚠官方 schema 声明可选字段 itemId,**线上实测不返回**(2026-08-05 两店 195/195 含 PUBLISHED 全无;数字 itemId 唯一可靠来源=Item Search DEFAULT) | 一致 | 与 walmart/search 分桶,180/min |
@@ -125,13 +128,16 @@ marketplacelearn.walmart.com 政策页爬虫(类目映射 pipeline 归档不迁�
 | GET /v3/orders/{purchaseOrderId} | 5000/min(tsv:119「An order」) | 新登记(2026-09-02) | 3000/min,与列表分桶(orders.get);探针 4:并发 8、550 次/69s 无 429 |
 | GET /v3/returns | 50/min | 一致(旧 sleep1.3s≈46/min) | 46/min(沿用) |
 | GET /v3/report/payment/statement | 15/min | 一致 | 12/min |
-| POST /v3/reports/reportRequests(创建) | **US 页未列**;MX 站/1P 页「每种报表每小时一次」;生成典型 15–45 分钟,保留 30 天;**body 必须是 JSON 对象**(不带 body 回 415,2026-09-07 实证,缺省发 `{}`);**ITEM 不带 dataStartTime/dataEndTime 只回 1 行**(22:05 C021 实证,在架 1490 行;后台不设时间同现象)—— body 带近 365 天(所有者定,官方上限 730),按哪个日期列筛官方没写,靠覆盖率检验;**日期要带毫秒** `YYYY-MM-DDTHH:mm:ss.000Z`(参考页写的 `…ssZ` 传过去回 400「could not be parsed at index 19」,22:52 实证) | 08-05 测试期 429 实证(当时误记为"配额极低",真相是下面那行的轮询桶配错);**桶容量 1、被拒的 400 照样计数**(22:52 实证:400 后 x-current-token-count=0) | **1/hour/店** 持久桶(reports.create),令牌走 `rate_try_acquire` 不睡等;POST 不自动重试;429 / 本地桶已满 = 本轮放弃该店;**任何结局都不还令牌**(#117 的「4xx 还令牌」按实证撤销) |
-| GET /v3/reports/reportRequests(列表) | 官方表 200/min;**生产实见不是**(2026-09-07 21:48 C021:连打 4 次第 4 次 429,X-Next-Replenishment-Time 在 142 秒后 —— 官方 Rate limiting 页说桶按固定速率连续补令牌,200/min 的桶下枚 0.3 秒就到,142 秒只能是小时级桶,与同路径前缀的单查 20/hour 一致);缺省 10 条一页,**nextCursor 是完整 query 串**(`reportType=ITEM&page=2&limit=10`,官方参考页「use nextCursor value instead of query params」)| 新登记(2026-09-07);同日按实证改配 | **与单查共用 `reports.query` 18/hour 持久桶**;**轮询用它**,按 requestId 匹配、找到即停(生成器,通常一枚令牌);cursor **直接拼 URL**(当 `nextCursor=` 参数传会被忽略、原样回第一页,实见同 cursor 连回三次),同 cursor 重复立即停;每次响应的 x-current-token-count / x-next-replenishment-time 进日志,真实桶大小以它为准 |
+| POST /v3/reports/reportRequests(创建) | **US 页未列**;MX 站/1P 页「每种报表每小时一次」;生成典型 15–45 分钟,保留 30 天;**body 必须是 JSON 对象**(不带 body 回 415,2026-09-07 实证,缺省发 `{}`);**ITEM 不带 dataStartTime/dataEndTime 只回 1 行**(22:05 C021 实证,在架 1490 行;后台不设时间同现象)—— body 带近 365 天(所有者定,官方上限 730),按哪个日期列筛官方没写,靠覆盖率检验;**日期要带毫秒** `YYYY-MM-DDTHH:mm:ss.000Z`(参考页写的 `…ssZ` 传过去回 400「could not be parsed at index 19」,22:52 实证) | 08-05 测试期 429 实证(当时误记为"配额极低",真相是下面那行的轮询桶配错);**桶容量 1、被拒的 400 照样计数**(22:52 实证:400 后 x-current-token-count=0) | **1/hour/店** 持久桶(reports.create;22:58 创建成功后 x-current-token-count=0 ⇒ 桶容量就是 1),令牌走 `rate_try_acquire` 不睡等;POST 不自动重试;429 / 本地桶已满 = 本轮放弃该店;**任何结局都不还令牌**(#117 的「4xx 还令牌」按实证撤销) |
+| GET /v3/reports/reportRequests(列表) | 官方表 200/min;**生产实见不是**(2026-09-07 21:48 C021:连打 4 次第 4 次 429,X-Next-Replenishment-Time 在 142 秒后 —— 官方 Rate limiting 页说桶按固定速率连续补令牌,200/min 的桶下枚 0.3 秒就到,142 秒只能是小时级桶,与同路径前缀的单查 20/hour 一致);缺省 10 条一页,**nextCursor 是完整 query 串**(`reportType=ITEM&page=2&limit=10`,官方参考页「use nextCursor value instead of query params」)| 新登记(2026-09-07);同日按实证改配 | **与单查共用 `reports.query` 18/hour 持久桶**(22:58–23:23 A109 五次轮询每次响应 x-current-token-count=19 ⇒ 桶容量 20、小时级,实证坐实);**轮询用它**,按 requestId 匹配、找到即停(生成器,通常一枚令牌);cursor **直接拼 URL**(当 `nextCursor=` 参数传会被忽略、原样回第一页,实见同 cursor 连回三次),同 cursor 重复立即停;每次响应的 x-current-token-count / x-next-replenishment-time 进日志,真实桶大小以它为准 |
 | GET /v3/reports/reportRequests/{id}(单查) | **20/hour** | 旧代码与 downloadReport 共用 55/min 桶、20 秒轮询一次 ⇒ 必 429 | 与列表共用 `reports.query` 18/hour 持久桶,只作兜底 |
 | GET /v3/reports/downloadReport | **20/hour**;响应 downloadURL + downloadURLExpirationTime(时效长度未公布) | 同上 | 18/hour 持久桶(reports.download) |
 | reconreport 两端点 | reconFile 100/min(availableReconFiles 未单列) | 一致 | 80/min;**明细只准走 CSV 端点 reconFile**(ZIP 包,Accept: application/octet-stream,text/csv 406)——reconFileJson 每账期硬截断 1000 行且 offset 只收 0,nextOffset 是字节偏移,超千行账期必丢数据(订单中心v1 2026-08-04 实证) |
 | insights performance summary/report | **1/min/端点**;unpublished items/counts **100/min**;listingQuality score 10/hour | CLAUDE.md"Insights 全部 1/分钟"**不准确** | 按端点分档登记 |
 | GET /v3/settings/partnerprofile | 50/min | 一致 | 40/min + lru_cache |
+| GET /v3/settings/shipping/shipnodes | 50/min(tsv:153) | 新登记(2026-08-24) | 40/min + lru_cache(建仓成功后清缓存) |
+| GET /v3/settings/shipping/carriers | 10/min(tsv:165) | 新登记(2026-10-24) | 8/min 持久桶,不缓存(只建仓前调) |
+| POST /v3/settings/shipping/shipnodes | 10/min(tsv:155) | 新登记(2026-10-24) | 8/min 持久桶;POST 不自动重试 |
 | DELETE /v3/items/{sku}(单品 retire) | 900/min | 全仓未用过 | 预留登记 |
 
 ### 3.2 写端点与 feed(官方"Feed type usage limits"表,按 feedType 独立配额)
@@ -157,6 +163,86 @@ docs/legacy_survey.md 的"共享桶"结论与 CLAUDE.md 相应表述据此**修�
 **feed 轮询官方建议节奏**:INPROGRESS 时 15 分钟 → 1 小时 → 2 小时 → 此后每 4 小时;
 价格 feed 至少等 5 分钟再查(SLA 15 分钟)。
 
+### 3.1 各操作「多久生效」的官方窗口(2026-09-12 全量核验,2026-09-25 逐页重核)
+
+**明细与官方原句在 `refdata/walmart_slas.tsv`**(一操作一行,带官方 URL 与核对日期)。
+**落定期限**(所有者 2026-09-25 定稿:「期限按官方值、不加余量,请实际查看官方给的期限值,
+不猜测,不凭记忆回答」;唯一出处 `services/feed_track.FEED_DEADLINE_MINUTES`)速记:
+
+| feedType | 官方口径(同一操作给了几个数时取最长) | 落定期限 |
+|---|---|---|
+| price / PRICE_AND_PROMOTION | 批量改价 SLA **15 分钟**(旧版、新版两页同句) | 15 分钟 |
+| inventory / MP_INVENTORY | Seller Center 批量改库存:最快 15 分钟、最长 **4 小时**(开发者文档无时限) | 4 小时 |
+| MP_ITEM / MP_MAINTENANCE | 处理最长 4 小时;**单条合规审核最长 24 小时**(审核期间 INPROGRESS);Seller Center 状态更新最长 24 小时 | 24 小时 |
+| MP_ITEM_MATCH | 美国站最长 **24 小时**(09-12 登记的「无法导入时最长 72 小时」美国站页面已无,只剩加拿大站) | 24 小时 |
+| RETIRE_ITEM | catalog 最长 **48 小时**(开发者文档与 Seller Center 同) | 48 小时 |
+| DELETE_ITEM | 48 小时内删除,最长 **72 小时**从 Catalog 消失(开发者文档无时限) | 72 小时 |
+
+例外(官方也写了,不进期限):危险品合规审核最长 3 个工作日;GTIN 豁免人工审核不给时长、
+批准后须等 4 小时重新提交;WFS 的 Hazmat 审核最长 48 小时(本仓自发货不适用)。这几类
+到期仍 INPROGRESS 的落「超期未完成」,生效与否交实际结果。
+
+⚠ **官方不给 feed 级的"最长处理时间"**,也不给 feed 状态的保留窗口(feeds-overview /
+list-all-feed-statuses / getallfeedstatuses / item-setup-sla 均无)。期限到了按明细强制
+落定(docs/feed_ledger_v2_design.md「〇」节);GET 404 官方原文是「The feedId does not
+exist or is not visible to your account.」,到期后遇到直接落「无法查询」。
+
+⚠ **汇总(feed 级 head)会停更,别拿它当处理进度**(2026-09-22 生产实证,所有者
+09-23 核实):A131吕灿荣 改价 feed(71 SKU)汇总 31 小时停在 `INPROGRESS / 成功 0 /
+失败 0 / 处理中 71`、`modifiedDtm` 自提交后不动,**明细却 71/71 SUCCESS**、价格已
+观测生效;同轮 16 条跨店改价 feed(1,960 SKU)同样。与官方 Legacy 改价页那句
+「Individual SKU price update success or failure is only available after the entire
+feed is processed」正好相反 —— 明细先有了,汇总没收口。⇒ 汇总未终态时它的计数不作数:
+`services/feed_track.poll_feed` 到了 feedType 的落定期限(改价 15 分钟,见 §3.1)就不管
+汇总怎么说,读明细强制落定(端点 17 的 `includeDetails=true`,50/页,吃 `feeds.get`
+同一个桶,不另立桶)。2026-09-24 的 `HEAD_STALE_HOURS`(1 小时)闸已由它取代(09-25)。
+
+⚠ **新建 item 发批量改价有前置条件**(官方原句在 tsv):「ensure that the Walmart Part ID
+(WPID) has been assigned and that **at least 24 hours have passed since item creation**
+before submitting a bulk price update feed」。本仓调度是 list_new 20:00、product_chain
+(含 maintenance 改价)次日 13:00 = **相隔 17 小时 < 24 小时**;改价选品链路里未见按
+item 年龄过滤(`services/maintenance_intents` 只有观测窗口过滤)——**待核**:昨夜新上架的
+品今天会不会被改价 feed 扫到。见 docs/backlog.md。
+
+### 3.3 结算摘要 `/v3/report/payment/statement` 的响应形状与「回款」口径
+
+**2026-10-06 实证**(所有者提供两家店的真实响应 + 同一天卖家中心账单页 PDF,逐项对完)。
+响应是 **JSON**(`Accept: application/json`,`safe_get_ex` 直接 `resp.json()`),
+不是文件 —— 同族的 `reconFile`(ZIP 裹 CSV)和 insights 的 `/report`(xlsx)才是。
+
+`payload.accountSummary` 线上实回 15 个键:`openingBalance` `orderActivity`
+`walmartFulfillmentServices` `otherActivities` `reserve` `paidToYou`
+`closingBalance` `scheduledSettlementDate` `paymentProcessor` `settleCycle`
+`reserveToDate` `lastUpdatedDate` **`holdAmount`** `holdDates`
+(+ `payload.outstandingMCABalance`)。`payload.transactionDetails` 下
+`saleAggregate` / `refundDetails` / `adjustmentAggregate` / `wfs` 四组各带
+`netPayable`,线上还比文档多回 `pricingAdjustment` `totalSFAmt` `totalWfAmt`
+`dutyFees` `failedReturnFee` `totalWFSDiscount`。
+
+三条结论,都是对着账单页算出来的,别凭直觉改:
+
+1. **账单阶梯恒等式**:`期初余额 + 备用金 + 销售额 + 退款 + 服务费 + 调整
+   − 付款给您的金额 = 期末余额`。两家店都严丝合缝(A090:`0 − 571.56 + 6667.28
+   − 3731.46 − 78.04 = 2286.22`;A152:`0 + 0 + 6649.79 − 1197.29 − 7.50 = 5445.00`)
+   ⇒ **`closingBalance` 已经扣过 `reserve`**。而接口回的 `reserve` 是**负数**,
+   旧口径 `closing − reserve − hold` 的 `− reserve` 实际是**加回来**,有备用金的
+   店一律虚高(A090 多报 571.56)。
+2. **`closingBalance` 没有扣押款**:账单页「回款等待」那一行不参与上面的求和
+   ⇒ `回款 = closingBalance − holdAmount`(现行口径,`services/kpi.extract_settlement`)。
+3. **字段名以线上返回为准**:官方文档页样例写的是 `holdAmt`,**线上两家店回的
+   都是 `holdAmount`**(A090 为 null、A152 为 3928.69)。同一个坑在模型名那次也踩过。
+
+⚠ **「待付款金额」接口不给,也算不出来**:A152 账单页右栏明写 `待付款金额 $2,398.36`,
+而 `5445.00 − 3928.69 = 1516.31`,差 882.05。押款是**按单逐笔释放**的(发货满 7 天),
+接口只给押款**总额**、不给"其中多少已到期",用响应里任何字段组合都凑不出那个数。
+现行口径因此是**保守值**(宁可少报不虚高);要精确值只能抓卖家中心页面。
+没有押款的店,本式 = 账单页「账户余额」,分毫不差(A090 实证)。
+
+同族另两个端点**不解决这个问题**,别再去试:`GET /v3/report/payment/performance`
+只有 OTD/VTR/退款率/取消率的 7/14/30/60/90 天数值,**一分钱都没有**;on-request
+`reportType=SETTLEMENT&reportVersion=v1` 只有 WFS 与多渠道(MCS)的费用明细,
+自发货店用不上。
+
 ## 4. 分页模型(4 种,互不兼容,api 层各自封装)
 
 旧系统 7 个 GET /v3/items 实现里 4 套翻页写法并存,其中 1 套是 bug(fetch_my_walmart_items
@@ -166,7 +252,11 @@ docs/legacy_survey.md 的"共享桶"结论与 CLAUDE.md 相应表述据此**修�
    (是快照会话 ID 不是游标),真翻页靠 offset 递增;offset 硬上限 10000 为官方明文,
    "超限返 400"是旧代码实证(官方未写明错误码);
    cursor 约 2 分钟过期(400→重置 '*' 重试一次);limit 生产实证 1000。
-   超 10000 的部分用 GET /v3/items/{sku} 单查兜底。
+   超 10000 的部分**按 totalItems 动态切片**(所有者定稿 2026-09-08):首页 totalItems 就是
+   这个查询的总数,超上限就不再翻页,改按 lifecycleStatus(ACTIVE / RETIRED / ARCHIVED)逐个
+   扫,某个生命周期仍超再按 publishedStatus 扫;切到最细仍超才算截断。真正在线的品由
+   catalog_sync 的 **ITEM 报表兜底**(报表 PUBLISHED 而扫描未见 → 单查补入)。此前「用 PG
+   已知 SKU 单查补漏」撤销:已知的查不出未知的,一轮几千个 404 只烧时间。
    (sync_status_track.py:76-140 是唯一被生产验证的正确实现,已对拍 99,197 商品)
    **新系统生产实证(2026-08-05,两店对拍)**:① 某状态组合零商品时返回 **404 而非空列表**,
    必须按空轮处理;② **无参数调用返回全部状态的并集**(含 RETIRED,甚至含逐状态 5 轮
@@ -196,8 +286,8 @@ docs/legacy_survey.md 的"共享桶"结论与 CLAUDE.md 相应表述据此**修�
 
 | feedType | header | version(旧系统实测在用) | item 结构 | 切片上限(实践值) |
 |---|---|---|---|---|
-| MP_ITEM | MPItemFeedHeader{businessUnit,locale,version} **只准 3 字段** | 5.0.20260608-18_15_07-api(2026-08-20 换版,完整时间戳,"5.0"拒收) | MPItem[{Visible:{PT:{}},Orderable:{}}] | 2000 条+24MB(单店打包后按此切片) |
-| MP_MAINTENANCE | 同上 | 同上 | 同上(Visible 可空) | 1000 条+24MB |
+| MP_ITEM | MPItemFeedHeader{businessUnit,locale,version} **只准 3 字段** | 5.0.20260829-12_49_39-api(2026-10-25 换版;上一版 0608 自 2026-08-20 起用;完整时间戳,"5.0"拒收) | MPItem[{Visible:{PT:{}},Orderable:{}}] | 2000 条+24MB(单店打包后按此切片) |
+| MP_MAINTENANCE | 同上 | 5.0.20260829-12_49_39-api(2026-10-25 与 MP_ITEM 同日换版;摘录 `refdata/specs/MP_MAINTENANCE_5.0.20260829-12_49_39-api.orderable_excerpt.json`) | 同上(Visible 可空) | 1000 条+24MB |
 | MP_ITEM_MATCH | MPItemFeedHeader{businessUnit,locale,version} **只准 3 字段**(v5 原件 required 三个 + `additionalProperties:false`) | **5.0.20260607-22_38_54-api**(2026-09-07 升 v5,v4.2 同日退役;出处 = 官方规范原件 `refdata/specs/MP_ITEM_MATCH_5.0.20260607-22_38_54-api.json` 的 version enum)| MPItem[{Item:{}}] —— **仍是 Item 包装**,不是 MP_ITEM 的 Orderable/Visible 分段;Item required = productIdentifiers/sku/condition/ShippingWeight/price,可选 inventory[{quantity,fulfillmentCenterID}] / productName / mainImageUrl / externalProductIdentifier / stateRestrictions / productSecondaryImageURL / restoredProductIdentifier | 1000 条 |
 | DELETE_ITEM | ItemFeedHeader{locale,version,businessUnit}(官方示例同名,已核验) | 5.0.20250919-16_45_47-api(**仍是官方现值**) | Item[{Deletable:{sku}}] | 官方 400KB;定稿 350KB+2500 条双约束 |
 | RETIRE_ITEM | RetireItemHeader{feedDate,version} | 1.0(不是 1.5;feedDate 必须真 UTC)⚠官方 guide 已消失,仅存枚举,**迁移前实测** | RetireItem[{sku}] | 1000 条+350KB(按 DELETE_ITEM 同档保守) |
@@ -207,12 +297,51 @@ docs/legacy_survey.md 的"共享桶"结论与 CLAUDE.md 相应表述据此**修�
 
 version 字符串全部进 registry(不准散落硬编码),且**必须定期核对**:官方版本表约 4-6 周滚动一版(观察值,官方无更新频率承诺),
 旧仓库在用的 MP_ITEM/MP_MAINTENANCE 版本 5.0.20260304 已过时(官方当前 5.0.20260608-18_15_07-api);**MP_MAINTENANCE 早已切,MP_ITEM 2026-08-20 切**。换版前用 `spec_split -p diff=1` 量过差集:PT 6951→6951 零增零减,Orderable 24→23(仅移除可选的 specProductType),顶层必填有变化的 PT 仅 48 个,**新增必填只有 center_bore、影响 1 个 PT**(轮毂中心孔径,汽车整顶级不做),其余 5 个字段全是「不再必填」。
-仅 DELETE_ITEM 的 5.0.20250919 仍是现值。来源:官方 Item spec versioning and diff reporting 页。
+仅 DELETE_ITEM 的 5.0.20250919 仍是现值(2026-08-05 核验)。来源:官方 Item spec versioning and diff reporting 页。
+**2026-10-25 换版到 5.0.20260829-12_49_39-api(MP_ITEM 与 MP_MAINTENANCE 同日;所有者:先升最新版、再做兼容修复)**。
+官方版本表当日:推荐 0829 / 上一版 0803 / 不推荐 0703,我们在用的 0608 **已整版不在表上**(两个 feed 都是)。
+**所有者机器实测 0608→0829**(`spec_split -p diff=1`,自检 6973/6973):PT 6951→6973(+22,样例多为汽配;零消失),
+Orderable 23→23 字段、5→5 必填,顶层必填有变化的 PT 7 个 —— 新增必填 size(2 个 PT)、vehicleType(1,汽配不做)、
+metal_content / millesimal_fineness(各 1,Precious Metals);不再必填 vehicleType 2、number_of_lugs 1、vehicleRimSize 1、
+recommendedUses 1。0608 原件不在沙箱,Visible 层细节用的是**代理口径 0703→0829**:PT 6967→6973(+6:Fashion Cover-Ups、Scarves、Fresh/Frozen Fruits、Fresh/Frozen Vegetables;
+零消失零改名),Orderable 逐字节相同(23 字段 / 5 必填,含 SkuUpdate/ProductIdUpdate、无 specProductType),
+顶层必填只有 Pool Chemicals 的 recommendedUses 放松;官方 0803→0829 差异报告为空。Visible 层的变化:
+新增可选字段 `condition_notes`(3454 个 PT,minLength 25,不交给 LLM)、Wristwatches / CD Recorders /
+Dog Waste Bag Dispensers 新增 anyOf 形条件必填(`mp_conform.evaluate_if` 已支持 anyOf/allOf/not)、
+`input_and_output_type`→`inputsAndOutputs`(10 个 PT)、batterySize 等枚举改写(CRV3→CR-V3 等数百个 PT)
+—— 字段块变了的 PT 提示词随之变,LLM 缓存按 PT 失效重打一次(代理口径约 1104 个 PT;Orderable 段不变,
+不会全量失效)。MP_MAINTENANCE 0829:Orderable 仍 20 个属性同序、required=[sku, productIdentifiers]、
+additionalProperties=false,摘录的三个字段 schema 一字不差,另有 allOf「IsPreorder=Yes ⇒ releaseDate」;
+仍无 SkuUpdate/ProductIdUpdate。原件 sha256:Consolidated_Schema_File_MP_ITEM_OCT26.zip
+`8adf7f84e2a4d99f9a36ab5e477ad3fdb80ab9fdfd32a4f8c8283fab27c8a769`,
+Consolidated_Schema_File_MP_MAINTENANCE_OCT26.zip `36445ee4182733a00a2b5a4ac654b8cf08801996341da804e507b12ec748dbd0`。
+
+**spec 换版步骤**(2026-10-25 起;MP_ITEM 的版本串同时决定 header 与 spec 目录,**先拆后切**):
+1. 官方 zip 解压到单独空目录,在生产机**拉代码之前**跑
+   `python cli.py spec_split -p src=<…>_MP_ITEM_0_0_en.json -p diff=1`(与在用目录并排写)。
+   自检 + 差集两行都要看:消失 PT、新增顶层必填、Orderable 变化任一出现先停下评估。
+   新版 spec_split 只认 MP_ITEM 原件、文件名版本串须在原件 header enum 里;⚠ **0608→0829 这一次**
+   跑的还是拉代码前的旧 spec_split,两道防呆都没有 —— 人工核:文件名以 `_MP_ITEM_0_0_en.json`
+   结尾(不是 `_MP_MAINTENANCE_`),输出是「发现 PT 6973」「Orderable:字段 23 / 必填 5」;
+   20 字段 / 2 必填 = 拆成了维护原件,删掉该目录重拆。
+2. `python cli.py pt_spec_sync -p spec_dir=<新目录> --dry-run`(单独跑一次,只看对账,不写库)。
+3. 合并改版本串的提交、生产机 `git pull`(不要本地手改 registry,pull 会冲突);
+   `python cli.py catalog_health` 看「E PT 拆分文件」全部就位,`python cli.py list_new --dry-run`
+   不出「MP_ITEM spec 未就位」。
+   已经先 pull 了、新版还没拆(上架链此刻停着):别改 registry,直接
+   `python cli.py spec_split -p src=<…>_MP_ITEM_0_0_en.json -p diff=1 -p base=<旧版目录>` 拆进 registry
+   指着的那个空目录(差集对 base)。
+4. 切换后的派生物:`pt_spec_sync`(先 --dry-run)→ `pt_census -p only=准入漏了` → 飞书类目表补新 PT 的
+   准入状态 → `risk_sync` → `product_audit -p repts=1` / `-p mode=pending`(先 --dry-run)→
+   `catmap_prune --dry-run`(核过再真跑)。
+5. 回退:旧版目录留在盘上。回退目标应仍在官方表上 —— 0608 已不在表上(与 MP_MAINTENANCE 同一处境),
+   MP_ITEM 改回 0608 只作 0829 出事时的短期应急(header 与 spec 目录随一个串一起回);要留长期回退版,
+   先按步骤 1 把表上的 0803 拆好。MP_MAINTENANCE 不回退(维护载荷用到的字段 0829 一字未变,没有回退的理由)。
 数值字段一律 round 到 ≤2 位小数(sanitize 兜底,Walmart 拒收 >2 位)。
 endDate/日期字段必须 ISO DateTime(spec 声称 yyyy-mm-dd 实际拒收)。
 MP_MAINTENANCE 官方明确限制:**COO(原产国)不可改**;必填仅 SKU+GTIN,其余可选(partial update)。
 **SkuUpdate(改 SKU)的官方出处**(2026-09-02 查证,SKU 改造批次 3 登记):CA 侧 [Manage items](https://developer.walmart.com/ca-marketplace/docs/manage-items) 明写「look for the SkuUpdate attribute in the payload and set it to Yes … provide the new SKU」;匹配键是 **Product ID 不是 SKU**([CA Update an item's SKU](https://marketplacelearn.walmart.com/ca/guides/Catalog%20management/Item%20management/update-an-item-s-sku):「Enter the correct SKU for that Product ID」「You are not allowed to submit two SKUs with the same Product Identifier」),生效 15 分钟~4 小时,WFS 的 item 不能改 SKU。US 侧 [Update my existing items](https://developer.walmart.com/us-marketplace/docs/update-my-existing-items) 只讲 MP_MAINTENANCE 做部分更新(「requires only the SKU and GTIN attributes」),**未点名 SkuUpdate** ——所以「US 的 MP_MAINTENANCE 最小载荷能否改码」列为**待单品实测**(docs/sku_plan.md §4 六件之 1、2);实测前 `sku_migrate` 只许 --dry-run。
-**2026-09-05 定案(官方 spec 原件 + 生产实测)**:US MP_MAINTENANCE 5.0(20260501/0608/0703 三版)的 Orderable **没有 `SkuUpdate`**(20 个属性,additionalProperties=false),`SkuUpdate`/`ProductIdUpdate` 只在 **MP_ITEM** 的 Orderable 里;MP_MAINTENANCE 与 MP_ITEM 是**两份独立 spec、布局不同**(仓内只下载 MP_ITEM 一份,看不出差别)。带 SkuUpdate 的维护 feed 回执 SUCCESS 但被静默丢弃(2026-09-04 两条生产实证)。**改码必须走 setup 类 feed**(MP_ITEM 全量 + SkuUpdate=Yes,或 Seller Center「Match items」底层的 MP_ITEM_MATCH),见 docs/sku_plan.md §9.10。
+**2026-09-05 定案(官方 spec 原件 + 生产实测)**:US MP_MAINTENANCE 5.0(20260501/0608/0703 三版)的 Orderable **没有 `SkuUpdate`**(20 个属性,additionalProperties=false),`SkuUpdate`/`ProductIdUpdate` 只在 **MP_ITEM** 的 Orderable 里;MP_MAINTENANCE 与 MP_ITEM 是**两份独立 spec、布局不同**(仓内只下载 MP_ITEM 一份,看不出差别)。带 SkuUpdate 的维护 feed 回执 SUCCESS 但被静默丢弃(2026-09-04 两条生产实证;0829 同样无 SkuUpdate/ProductIdUpdate,2026-10-25 实测)。**改码必须走 setup 类 feed**(MP_ITEM 全量 + SkuUpdate=Yes,或 Seller Center「Match items」底层的 MP_ITEM_MATCH),见 docs/sku_plan.md §9.10。
 **2026-09-06 改码通道定案:`MP_ITEM_MATCH`**(所有者 Seller Center 实测,feed `18D2A25BB3895D7096CF1357C17C2A36@AYYBBwA`;详见 docs/sku_plan.md §9.12)。机制是「**同 GTIN + 新 SKU + `processMode=REPLACE`**」在**同一个 item 上原地换码** —— 探针:新旧码 wpid 相同、库存跟着过来(模板库存列为空)、价格不变、旧码 GET 404、feed 1 条 SUCCESS。**载荷里没有 `SkuUpdate`**:换码是 REPLACE 的机械后果不是开关,所以 `SkuUpdate` 在本仓已全部删除(`mp_mapper.build_sku_update_item` / `build_orderable(sku_update=)` / `mp_conform` 的放行分支)。⚠ REPLACE 会**覆盖**载荷里给到的每个字段,所以 `price` 必须把**现挂价原样发回去**,采不到现价的行不许发(判据在 `workflows/sku_migrate._CONDS` 的「有现挂价格」);`ShippingWeight`(单位**磅**,后台那一栏是 Shipping Weight (lbs))则**有意重写**成 `mp_mapper.shipping_weight_ex` 的新口径值 —— 单位从采集数据里读、不猜,解析不出或 > 11 磅写 1 磅(所有者 2026-09-06 定稿,详见 sku_plan §9.12)。配额吃 `feeds.post.MP_ITEM_MATCH`(15/h,与跟卖链 match_listing 共享)。模板顺带给出**沃尔玛 SKU 规格:Alphanumeric, 50 characters**。~~⚠ 仓里这条通道是 **v4.2**(sellingChannel header),模板是 v5.0;v4.2 能否同样换码由第一级投放(limit=1)实测定。~~ **已结**:v4.2 实测能原地换码(2026-09-06 第一级投放),但载荷里没有库存字段、REPLACE 把「没带」当 0 写。
 **2026-09-07 升 v5(v4.2 退役,跟卖链与改码链一起升,不留双轨)**:依据是所有者从开发者门户下载、已放进仓的**官方规范原件** `refdata/specs/MP_ITEM_MATCH_5.0.20260607-22_38_54-api.json`(draft-07)。三件事:① header 换成 businessUnit 制**三字段封闭**(v4.2 的 `{processMode, subset, sellingChannel}` 在 v5 规范里根本不存在 —— REPLACE 语义没变,只是不再由 header 的开关表达);② 条目仍是 `{Item:{}}` 包装;③ Item 多了可选 `inventory[{quantity, fulfillmentCenterID}]`(array,minItems 1,项两字段闭集)⇒ **改码 feed 自己把库存带过去**,FC 走 `services/store_limits.listing_fc`(上架链同一入口)——**这是改码链写库存的唯一一条路**,定案时那条 `_restore_inventory` 起初降为兜底、2026-09-07 由所有者定稿**整段删除**(同一份数据不走第二条写路径,见 docs/sku_plan.md §9.12「定案不再回写库存」);跟卖链**不带**(行为逐字不变)。版本串取原件 version enum(只有这一个值,与 MP_ITEM 一样带 `-api` 后缀);所有者 2026-09-06 用 Seller Center 模板(版本串 `5.0.20260703-18_22_27`)上传成功过,但可下载的 API 原件是 0607 版,**以原件为准,试点若被拒再议**。守门:`tests/test_match_spec_v5.py` 现读原件校 header/Item/inventory 的键集合与 enum(`additionalProperties:false` 靠它拦)。
 
@@ -227,8 +356,16 @@ MP_MAINTENANCE 官方明确限制:**COO(原产国)不可改**;必填仅 SKU+GTIN
    匹配"刚才那笔"→ FOUND/NOT_FOUND/UNKNOWN;NOT_FOUND 还要 30s 后二次确认(防索引滞后)。
    候选**排除 ops.feed_log 已占用的 feedId**(2026-08-07 审查修正:同尺寸兄弟切片
    会满足同一 (feedType, 条数) 指纹,不排除会把片 2 误收编到片 1 整片静默丢失)。
+   2026-09-25 起按店排除、**不分 feedType**:官方列表参数只有 feedId / offset / limit,
+   列表是全店各类 feed 混在一起,同一批 SKU 的别类 feed 已记账的也不可能是"刚才那笔"。
    此能力从 MP_ITEM 专用上提为全 feedType 通用。
-3. **启动对账**:进程启动时凡 feed_log 里 pending/submitted 的行,先查沃尔玛实际状态再决定补交。
+3. **pending 对账**(2026-09-25 所有者批,取代原「启动对账」提法 —— 那个从来没实现过):
+   feed_poll 每轮先对 pending 行只读反查(`find_recent_feed` 事后模式:按发送时刻开窗、
+   最多翻 20 页、条数精确 + 候选明细 SKU 集合完全一致,**恰好一条**对得上才收编),
+   查到收编转 submitted;落定期限内查不到、或期限 + 24 小时仍查不动 / 核不清 ⇒ failed
+   「提交未确认」;发送标记为空且原工作流不在跑 ⇒ failed「未发出」;原工作流还在跑的
+   行不碰。**不补交**:再发由原工作流下一轮按原方法。submitted 行由 feed_poll 按
+   落定期限轮询收口(§3.1)。判据在 `services/feed_track.reconcile_pending`。
 
 ### 5.3 状态轮询
 
@@ -294,7 +431,7 @@ api/items.py
       # mode='full' = 逐状态 5 轮(api 层默认值,轮里仍含 STAGE),对拍/回退用。
       # ⚠ 2026-08-14 勘误:原写 5 轮组合器且列了 STAGE —— STAGE 状态已作废
       # (§3.1/§8.5 的枚举里都没有它),逐状态 5 轮也已按 §4.1 降级为对拍/回退用。
-  get_item(store, sku)           # 单查;只作补漏,禁止用于批量拿 PT(旧教训:454 SKU=8min)
+  get_item(store, sku)           # 单查;只作报表兜底 / 上架核对,禁止批量(旧教训:454 SKU=8min)
   count_items(store, status)     # GET /v3/items/count
   search_walmart(store, *, query=None, upc=None, gtin=None)         # DEFAULT 格式
   search_walmart_spec(store, *, upc=None, gtin=None, asin=None)     # SPEC 格式(跟卖路由)
@@ -307,7 +444,9 @@ api/feeds.py
   get_feed_status(store, feed_id)                         # 汇总
   iter_feed_items(store, feed_id)                         # 逐 SKU 明细(50/页自动翻)
   get_error_report(store, feed_id) -> bytes               # CSV
-  find_recent_feed(store, feed_type, items_received, window_minutes=30)   # 反查三态
+  find_recent_feed(store, feed_type, items_received, window_minutes=30,
+                   *, since=None, expect_skus=None, recheck=True)        # 反查三态;
+                   # since/expect_skus/recheck=False = pending 事后对账(只读)
   settle_deferred(store, settle)   # defer_settle=True 的延后结算:先反查后补交,最多 3 轮
 api/prices.py
   put_price(store, sku, amount)                           # 单品(100/hour,慎用)
@@ -344,6 +483,9 @@ api/insights.py
   performance_report(store, metric) -> bytes              # xlsx
 api/settings.py
   get_partner_id(store)                                   # lru_cache
+  list_ship_nodes(store) -> {shipNode: 节点字段}             # #33,lru_cache;200 空解析抛不缓存
+  list_carrier_methods(store) -> list[dict]                # #39,不缓存
+  create_ship_node(store, node) -> dict                    # #38;4xx RuntimeError(确认未达)/ ShipNodeOutcomeUnknown(不明);成功清 #33 缓存
 ```
 
 **明确不进 api 层的(业务规则,归 services/workflows):**
@@ -430,3 +572,4 @@ rate-limiting / error-codes),四条结论:
    但族级迁移可能无预告带走它——防御:断供即改走价格 feed(单品 PUT 与批量 feed 已是双轨显式函数)。
 6. MP_MAINTENANCE 能否改价格/库存无官方明文——以 Get Spec 拉回的 schema 是否含相应字段为准。
 7. 提交过时 spec version 的后果官方未写——registry 登记 + 每次上架季度性核对版本表。
+   (2026-10-25 实见:在用的 0608 已从官方版本表整版消失,后果仍无官方明文;本次直接升 0829。)

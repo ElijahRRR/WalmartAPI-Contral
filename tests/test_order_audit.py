@@ -5,7 +5,7 @@
 """
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -566,7 +566,7 @@ def wired(monkeypatch):
 
 PICK_COLS = ["order_line_id", "store", "sku", "product_name", "qty",
              "product_amount", "shipping_amount", "postal_code",
-             "sale_status", "audit_status", "audit_detail"]
+             "sale_status", "audit_status", "audit_detail", "created_at"]
 
 
 def test_run_end_to_end_pass(wired, monkeypatch):
@@ -576,7 +576,7 @@ def test_run_end_to_end_pass(wired, monkeypatch):
 
             PICK_COLS, [("PO1|SKU1", "店A", "B0TEST0001", "Acme Widget Pro 12 inch Blue",
                          1, 100, 0, "10001", "Shipped", None, None)]),
-        "FROM catalog.latest_snapshot": (
+        "FROM catalog.snapshots s": (
             ["asin", "price", "stock_count", "delivery_days", "shipping",
              "shipping_raw", "buybox", "scrape_params", "raw", "outcome",
              "scraped_at", "title"],
@@ -829,6 +829,64 @@ def test_screenshot_uploads_and_dedupes(wired, monkeypatch):
     assert len(uploads) == 1
 
 
+def test_screenshot_failed_marker_recovers_only_when_remote_done(wired, monkeypatch):
+    wf, _ = wired
+    conn = FakeConn({"FROM ops.dedupe": (["file_token", "gone"], [(None, "true")])})
+    fetched, saved = [], []
+    monkeypatch.setattr(wf.scraper, "fetch_screenshot", lambda b, a: fetched.append((b, a)) or b"png")
+    monkeypatch.setattr(wf.feishu, "upload_media", lambda *a, **kw: "ft_recovered")
+    monkeypatch.setattr(wf, "_remember", lambda c, k, m: saved.append(m))
+    assert wf._screenshot_token(conn, "batch", "ASIN", "failed") is None
+    assert fetched == []
+    assert wf._screenshot_token(conn, "batch", "ASIN", "done") == "ft_recovered"
+    assert fetched == [("batch", "ASIN")]
+    assert saved == [{"file_token": "ft_recovered", "batch_name": "batch", "asin": "ASIN"}]
+
+
+@pytest.mark.parametrize("mode", ["write", "preview", "already_filled"])
+def test_targeted_screenshot_repair_only_changes_empty_attachment(wired, monkeypatch, tmp_path, mode):
+    import copy
+    from types import SimpleNamespace
+    wf, calls = wired
+    f = wf.resources.ORDER_SALES_AUDIT.fields
+    fields = {f.key: [{"text": "ol_one"}], f.screenshot: [], "采购备注": "人工信息保留"}
+    if mode == "already_filled":
+        fields[f.screenshot] = [{"file_token": "manual_existing"}]
+    record = {"record_id": "rec_one", "fields": fields}
+
+    class Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def execute(self, sql, args):
+            return SimpleNamespace(fetchall=lambda: [("ol_one", {"batch_name": "original", "asin": "ASIN"})])
+
+    monkeypatch.setattr(wf.db, "pg_conn", Conn)
+    monkeypatch.setattr(wf.paths, "backups_dir", lambda: tmp_path)
+    monkeypatch.setattr(wf.feishu, "list_records", lambda *a, **k: [copy.deepcopy(record)])
+    monkeypatch.setattr(wf, "_shot_index", lambda names: {("original", "ASIN"): "done"})
+    uploads, writes = [], []
+    monkeypatch.setattr(wf, "_screenshot_token", lambda *a: uploads.append(a[1:]) or "ft_new")
+
+    def update(table, rows):
+        assert rows == [{"record_id": "rec_one", "fields": {f.screenshot: [{"file_token": "ft_new"}]}}]
+        writes.extend(rows)
+        fields.update(rows[0]["fields"])
+    monkeypatch.setattr(wf.feishu, "batch_update", update)
+    monkeypatch.setattr(wf, "_load_config", lambda: pytest.fail("补图不应重审"))
+    out = wf.run({"phase": "screenshots", "lines": "ol_one", "dry_run": mode == "preview"})
+    assert fields["采购备注"] == "人工信息保留" and calls["batches"] == []
+    if mode == "write":
+        assert "回读有图 1/1" in out and len(writes) == 1 and len(uploads) == 1
+    else:
+        assert writes == [] and uploads == []
+        if mode == "preview":
+            assert not list(tmp_path.glob("*.json"))
+
+
 def test_shot_index_keys_by_batch_and_asin(wired, monkeypatch):
     """按批次一次拿清单(不逐 ASIN 试探),键含批次名——同一 ASIN 的两个邮编
     批次各有各的图,少了批次名就会互相顶掉。"""
@@ -932,7 +990,7 @@ def test_snapshots_picks_newest_when_params_differ(wired, monkeypatch):
            "parse_engine": "selectolax"}, {"is_fba": "FBA"}, "ok",
            datetime(2026, 8, 10, 1, 0, tzinfo=timezone.utc), "T")
     for order in ([old, new], [new, old]):        # 两种返回顺序结果必须一致
-        conn = FakeConn({"FROM catalog.latest_snapshot": (cols, order)})
+        conn = FakeConn({"FROM catalog.snapshots s": (cols, order)})
         snaps = wf._snapshots(conn, [{"sku": "B0TEST0001"}])
         assert snaps[("B0TEST0001", "10001")]["amz_price"] == 99
 
@@ -948,7 +1006,7 @@ def test_snapshots_keyed_by_line_asin(wired, monkeypatch):
     row = ("B0TEST0001", 10, 1, 1, 0.0, "FREE", {}, {"zipcode": "10001"},
            {"is_fba": "FBA"}, "ok",
            datetime(2026, 8, 9, 1, 0, tzinfo=timezone.utc), "T")
-    conn = FakeConn({"FROM catalog.latest_snapshot": (cols, [row])})
+    conn = FakeConn({"FROM catalog.snapshots s": (cols, [row])})
     line = {"sku": "AK7QM2X9RT4W", "asin": "B0TEST0001"}
     snaps = wf._snapshots(conn, [line])
     assert snaps[("B0TEST0001", "10001")]["amz_price"] == 10
@@ -990,12 +1048,136 @@ def test_sql_selects_every_column_the_rules_read():
     from workflows import order_audit as wf
     for sql in (wf._PICK_SQL, wf._ONE_SQL):
         for col in ("order_line_id", "sku", "product_name", "qty",
-                    "product_amount", "postal_code", "audit_status"):
+                    "product_amount", "postal_code", "audit_status",
+                    "created_at"):              # 新鲜闸的行级锚点(2026-10-17)
             assert col in sql, f"待审查询漏了 {col}"
     for col in ("price", "stock_count", "delivery_days", "shipping",
                 "shipping_raw", "buybox", "scrape_params", "raw",
-                "outcome", "title"):
+                "outcome", "title", "source_id"):
         assert col in wf._SNAP_SQL, f"快照查询漏了 {col}"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  新鲜规则 + 截图同源(所有者 2026-10-17「每次的数据都是新鲜的」)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def test_snapshot_query_only_accepts_own_requests():
+    """审核链只用自己请求之后落地的快照。
+
+    10-17 事故:订单 10:20 进库,审核 10:21 借用了旧系统 09:45 采的同邮编快照
+    —— 价是 35 分钟前的,而截图没有本链台账可关联。快照查询 JOIN 台账、只收
+    请求之后落地的那些:没请求过的组合一行都不回 ⇒ 待采集 ⇒ 本轮自己采。
+    """
+    from workflows import order_audit as wf
+    sql = wf._SNAP_SQL
+    assert "JOIN ops.audit_scrape a" in sql
+    assert "a.zip = s.scrape_params ->> 'zipcode'" in sql
+    assert "s.scraped_at >= a.requested_at" in sql
+    assert "a.batch_name AS audit_batch" in sql
+    assert "a.requested_at AS audit_requested_at" in sql
+
+
+def test_judge_all_rescrapes_when_request_predates_the_order(wired, monkeypatch):
+    """同对上一单那次采集不算这一单的:请求早于本行进库 ⇒ 视同无快照 ⇒ 重采。"""
+    wf, _ = wired
+    t0 = datetime(2026, 10, 17, 10, 0, tzinfo=timezone.utc)
+    snap = _snap(audit_requested_at=t0, batch_name="wm-audit-1")
+    monkeypatch.setattr(wf, "_snapshots",
+                        lambda conn, lines: {("B0TEST0001", "10001"): snap})
+    monkeypatch.setattr(wf, "_scrape_fails", lambda conn, lines: {})
+    late = dict(LINE, created_at=t0 + timedelta(minutes=20))   # 请求在前,订单在后
+    results, want = wf._judge_all(None, [late], blacklist=set(), suppliers=SUPPLIERS)
+    assert results[0][1].status == rules.MANUAL and results[0][1].rescrape
+    assert want == [("B0TEST0001", "10001")]
+    early = dict(LINE, created_at=t0 - timedelta(minutes=20))  # 订单在前,请求在后
+    results, want = wf._judge_all(None, [early], blacklist=set(), suppliers=SUPPLIERS)
+    assert results[0][1].status == rules.PASS and want == []
+
+
+def test_fresh_gate_does_not_judge_without_timestamps():
+    """缺任一时间戳不判(生产两列都 NOT NULL;夹具/历史行才会缺),别把能判的行误扣成待采集。"""
+    from workflows import order_audit as wf
+    t0 = datetime(2026, 10, 17, 10, 0, tzinfo=timezone.utc)
+    assert wf._fresh_for({}, {"audit_requested_at": t0})
+    assert wf._fresh_for({"created_at": t0}, {})
+    assert wf._fresh_for({"created_at": "2026"}, {"audit_requested_at": t0})   # 类型混杂不冒险
+
+
+def test_snapshots_prefer_own_batch_over_newer_foreign(wired):
+    """本链请求之后旧系统又采了一次(更新):仍取本链自己那批 —— 截图与审核依据同一次采集。"""
+    wf, _ = wired
+    cols = ["asin", "price", "stock_count", "delivery_days", "shipping",
+            "shipping_raw", "buybox", "scrape_params", "raw", "outcome",
+            "scraped_at", "source_id", "title", "audit_batch", "audit_requested_at"]
+    req = datetime(2026, 10, 17, 10, 21, tzinfo=timezone.utc)
+    own = ("B0TEST0001", 10, 1, 1, 0.0, "FREE", {},
+           {"zipcode": "10001", "parse_engine": "a"},
+           {"is_fba": "FBA", "batch_name": "wm-audit-X"}, "ok",
+           req + timedelta(minutes=4), "sid-own", "T", "wm-audit-X", req)
+    foreign = ("B0TEST0001", 99, 1, 1, 0.0, "FREE", {},
+               {"zipcode": "10001", "parse_engine": "b"},
+               {"is_fba": "FBA", "batch_name": "batch_20261017_102900"}, "ok",
+               req + timedelta(minutes=9), "sid-foreign", "T", "wm-audit-X", req)
+    for order in ([own, foreign], [foreign, own]):
+        conn = FakeConn({"FROM catalog.snapshots s": (cols, order)})
+        snaps = wf._snapshots(conn, [{"sku": "B0TEST0001"}])
+        got = snaps[("B0TEST0001", "10001")]
+        assert got["source_id"] == "sid-own" and got["batch_name"] == "wm-audit-X"
+
+
+def test_judge_records_snapshot_provenance():
+    """结论里记下判定用的是哪一批、哪一条采集:取图沿它找,事后能追。"""
+    res = rules.judge(LINE, _snap(batch_name="wm-audit-X", source_id="sid-1"),
+                      SUPPLIERS, set())
+    assert res.detail["batch_name"] == "wm-audit-X"
+    assert res.detail["source_id"] == "sid-1"
+
+
+def test_payload_takes_batch_from_detail_before_ledger(wired, monkeypatch):
+    """取图先按结论里记的批次;没记的老行才回落台账按 (ASIN,邮编) 查。"""
+    wf, _ = wired
+    conn = FakeConn({
+        "FROM ops.audit_scrape": (["asin", "zip", "batch_name"],
+                                  [("B0TEST0001", "10001", "wm-audit-NEW")]),
+        "FROM ops.scrape_batches": (["batch_name"],
+                                    [("wm-audit-OLD",), ("wm-audit-NEW",)]),
+    })
+    asked: list = []
+    monkeypatch.setattr(wf.scraper, "screenshot_list",
+                        lambda name: asked.append(name) or [])
+    rows = [{"order_line_id": "PO1|SKU1", "audit_status": rules.PASS,
+             "audit_detail": {"asin": "B0TEST0001", "zip": "10001",
+                              "batch_name": "wm-audit-OLD"}},
+            {"order_line_id": "PO2|SKU1", "audit_status": rules.PASS,
+             "audit_detail": {"asin": "B0TEST0001", "zip": "10001"}}]   # 老行
+    _, tally = wf._payload(conn, rows)
+    assert set(asked) == {"wm-audit-OLD", "wm-audit-NEW"}
+    assert tally["waiting"] == 2 and tally["no_batch"] == 0
+    # 台账只为老行查过(新行不该再按 (ASIN,邮编) 去问台账)
+    ledger_calls = [a for s_, a in conn.executed if "FROM ops.audit_scrape" in s_]
+    assert ledger_calls == [{"asins": ["B0TEST0001"], "zips": ["10001"]}]
+
+
+def test_payload_skips_ledger_query_when_every_row_has_provenance(wired, monkeypatch):
+    wf, _ = wired
+    conn = FakeConn({"FROM ops.scrape_batches": (["batch_name"], [("wm-audit-X",)])})
+    monkeypatch.setattr(wf.scraper, "screenshot_list", lambda name: [])
+    rows = [{"order_line_id": "PO1|SKU1", "audit_status": rules.PASS,
+             "audit_detail": {"asin": "B0TEST0001", "zip": "10001",
+                              "batch_name": "wm-audit-X"}}]
+    wf._payload(conn, rows)
+    assert not [s_ for s_, _a in conn.executed if "FROM ops.audit_scrape" in s_]
+
+
+def test_mark_pending_resets_retry_window_after_done():
+    """上次请求已 done 的组合再被请求 = 新订单的新需求,72h 重试窗口从头算。"""
+    from workflows import order_audit as wf
+    assert "ops.audit_scrape.state = 'done'" in wf._MARK_PENDING_SQL
+
+
+def test_orphan_shots_skip_rows_with_provenance():
+    from workflows import order_audit as wf
+    assert "coalesce(l.audit_detail ->> 'batch_name', '') = ''" in wf._ORPHAN_SHOTS_SQL
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1011,8 +1193,9 @@ def _reap_conn(pending=(("B0A", "10001"), ("B0B", "10001")),
     """
     return FakeConn({
         "ORDER BY b.submitted_at":
-            (["batch_name", "batch_id", "asin_count"],
-             [("wm-audit-10001-x", "7", 2)]),
+            (["batch_name", "batch_id", "asin_count", "status", "submitted_at"],
+             [("wm-audit-10001-x", "7", 2, "running",
+               datetime.now(timezone.utc))]),
         "ORDER BY b.finished_at":
             (["batch_name", "batch_id"],
              [("wm-audit-10001-x", "7")] if reapable else []),
@@ -1033,6 +1216,83 @@ def _stub_pump_batch(monkeypatch, wf, *, ok=True, gone=False, error=None):
                 "gone": gone, "error": error}
     monkeypatch.setattr(wf.ingest, "pump_batch", fake)
     return pulled
+
+
+def test_open_batches_query_includes_inflight_without_pending_pairs():
+    """批次仍记在途就要复查,哪怕它的组合已经全部 done(所有者 2026-09-24 诊断)。
+
+    批次超过 wait 上限 ⇒ 台账停在 running;下一小时快照经全局泵到齐,
+    _SETTLE_SQL 先把组合全标 done ⇒ "还有 pending 组合"不再成立 ⇒ 批次永远
+    没人再问、永远 running ⇒ 取图门禁永远不放行 ⇒ 远端早已生成的图永远不上传。
+    两个条件必须是并集。
+    """
+    from workflows import order_audit as wf
+    sql = wf._OPEN_BATCHES_SQL
+    assert "b.status IN ('pushed', 'running')" in sql
+    assert "a.state = 'pending'" in sql
+    assert " OR EXISTS" in sql                      # 并集,不是把旧条件换掉
+    assert "b.status, b.submitted_at" in sql        # 收口判据要用的两列
+
+
+def test_reap_finishes_stuck_running_batch_with_no_pending_pairs(wired, monkeypatch):
+    """组合全 done、台账仍 running、远端其实早采完 ⇒ 这轮就记 completed。
+
+    completed 之后取图门禁(_SETTLED_BATCH_SQL)才放行,同一轮的推送阶段就能
+    把现成的截图贴上飞书。
+    """
+    wf, _ = wired
+    conn = _reap_conn(pending=(), reapable=False)
+    _stub_pump_batch(monkeypatch, wf, ok=True)
+    monkeypatch.setattr(wf.scraper, "batch_status",
+                        lambda n: {"stats": {"open": 0, "done": 2, "failed": 0},
+                                   "screenshots": {"open": 0, "done": 2}})
+    finished = []
+    monkeypatch.setattr(wf.batches, "finish",
+                        lambda *a, **k: finished.append(a))
+    reaped, failed_pairs, _notes = wf._reap_batches(conn)
+    assert reaped == 1 and failed_pairs == 0
+    assert finished and finished[0][:2] == ("wm-audit-10001-x", "completed")
+
+
+def test_reap_times_out_batch_stuck_inflight_for_a_day(wired, monkeypatch):
+    """在途超过 _INFLIGHT_STALE_HOURS 仍未落定 ⇒ 标 timeout 收口,不再逐小时白问。
+
+    timeout 不在途,取图门禁照常放行:采到几张贴几张。
+    """
+    wf, _ = wired
+    old = datetime.now(timezone.utc) - timedelta(hours=wf._INFLIGHT_STALE_HOURS + 6)
+    conn = FakeConn({
+        "ORDER BY b.submitted_at":
+            (["batch_name", "batch_id", "asin_count", "status", "submitted_at"],
+             [("wm-audit-old", "9", 3, "running", old)]),
+        "ORDER BY b.finished_at": (["batch_name", "batch_id"], []),
+        "state = 'pending' AND batch_name": (["asin", "zip"], []),
+    })
+    monkeypatch.setattr(wf.scraper, "batch_status",
+                        lambda n: {"stats": {"open": 1, "done": 2, "failed": 0},
+                                   "screenshots": {"open": 1, "done": 2}})
+    finished, recorded = [], []
+    monkeypatch.setattr(wf.batches, "finish", lambda *a, **k: finished.append(a))
+    monkeypatch.setattr(wf.batches, "record", lambda *a, **k: recorded.append(a))
+    _reaped, _failed, notes = wf._reap_batches(conn)
+    assert finished and finished[0][:2] == ("wm-audit-old", "timeout")
+    assert recorded == []                       # 不再当 running 续记
+    assert any("timeout" in n for n in notes)   # 收口要见人
+
+
+def test_reap_keeps_fresh_inflight_batch_running(wired, monkeypatch):
+    """刚推的批次还在跑 ⇒ 照旧记 running,不许把它当卡死收口。"""
+    wf, _ = wired
+    conn = _reap_conn(pending=(), reapable=False)
+    monkeypatch.setattr(wf.scraper, "batch_status",
+                        lambda n: {"stats": {"open": 1, "done": 1, "failed": 0},
+                                   "screenshots": {"open": 1, "done": 1}})
+    finished, recorded = [], []
+    monkeypatch.setattr(wf.batches, "finish", lambda *a, **k: finished.append(a))
+    monkeypatch.setattr(wf.batches, "record", lambda *a, **k: recorded.append(a))
+    wf._reap_batches(conn)
+    assert finished == []
+    assert recorded and recorded[0][3] == "running"
 
 
 def test_reap_batches_blames_the_real_reason(wired, monkeypatch):

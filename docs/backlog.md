@@ -136,6 +136,8 @@ legacy_survey.md:1350,写解析器前先 grep 摸底文档;seen/brand 参数传�
 | ✅ | ~~审核把「无货」报成「采集缺字段」~~(2026-08-17 修:`stock_block` 三档 unavailable/no_buybox/out_of_stock 收成唯一出处,维护链与审核链共用**原因码**、措辞各归各链) | `services/order_audit.py:stock_block` |
 | ⛔ | **`problem_scan` 的逐行建议不投影**(所有者拍板 2026-08-17:**不需要进表,也不需要导出**)。⚠ 它与 `maintenance_scan` 形状相同(同产 `ops.dispositions`、同由危险执行件消费),后者做了飞书投影 —— **两者的差别是所有者的决定,不是遗漏**,别再当缺口提。要看明细直接读 `ops.dispositions`;原「错误商品记录」表 2026-08-11 已拍板裁撤 | `workflows/problem_scan.py` |
 | ⛔ | **`order_audit` 等截图的 180 秒不是 bug**(2026-08-17 核采集器源码):截图行建批次时就为每个 ASIN 预建(`common/pgdb/tasks.py:211`),由**独立子进程**渲染(`worker/engine.py:2345`)——任务完成 ≠ 截图完成,采集侧自己的 `status="completed"` 也要求 `screenshots.open==0`。日志那句「数据已采完」正说明任务信号读对了。唯一白等的情形是任务失败后其截图槽位永久 pending(代码注释已记) | `workflows/order_audit.py:_SHOT_GRACE_SEC` |
+| ✅ | ~~**批次状态收口漏洞:超 20 分钟 wait 的批次永远停在 running,截图永不上传**~~(所有者 2026-09-24 生产诊断:9/23 13:23、9/24 13:22 两批耗时 20'43"/26' 超 wait 上限,远端已完成并出图;下一小时快照经全局泵到齐、`_SETTLE_SQL` 先把组合标 done,而批次复查只查「还有 pending 组合」的批次 ⇒ 永远不再问;取图门禁只放行不在途批次 ⇒ 3 天窗口 12 行现成的图永不上传。修:`_OPEN_BATCHES_SQL` 并上「台账仍在途」的批次,在途超 24h 仍未落定按 timeout 收口) | `workflows/order_audit.py:_OPEN_BATCHES_SQL / _INFLIGHT_STALE_HOURS` |
+| ✅ | ~~**审核借用别的批次的快照,截图关联不上**~~(所有者 2026-10-17 生产诊断,订单 129129169167932:旧系统 09:44 批次采了同 ASIN 同邮编,10:21 审核直接复用那份快照;取图只查本链台账 ⇒「无批次」;且复用到的是 35 分钟前的价)。所有者定稿**每次的数据都是新鲜的**:`_SNAP_SQL` JOIN 台账只收本链请求之后落地的快照 + 行级 `_fresh_for`(请求须晚于本行 created_at)⇒ 没为这一单采过就本轮自己采;judge 把 batch_name/source_id 落进 audit_detail,`_payload` 先按它取图、老行回落台账;`_MARK_PENDING_SQL` 在上次请求已 done 时重置重试窗口 | `workflows/order_audit.py:_SNAP_SQL / _fresh_for / _prefer`,`services/order_audit.py:from_snapshot` |
 
 ## 六、配置与安全(便宜,但都在裸奔)
 
@@ -166,7 +168,7 @@ legacy_survey.md:1350,写解析器前先 grep 摸底文档;seen/brand 参数传�
 - ✅ ~~挂调度:全部工作流一条没挂~~(**2026-08-17 全部上线**:launchd 2 条 + 智能体 9 条,顺序硬约束 `catalog_sync → product_refresh → product_ingest → maintenance` 收在 `product_chain` 一条链里;`feed_poll` 每半小时。唯一出处 `registry/schedule.py`)
 - ✅ ~~停旧 cron 五条~~(**2026-08-17 所有者已全停**并核对;旧上架/审核 worker 按所有者决定保留当备用,不写表)
 - 采集侧一周连续验收(scraper_migration_brief.md:245)未开始;两侧契约副本的定期对账机制未建(:113-116)
-- 连续无货 15 天删除条:2026-08-23 前恒空(采集 08-08 才接线),**该日期已过,待复查**(判据搬到 `services/maintenance_intents.py:100` 的 `LONG_OOS_DAYS` 与 `delete_intents`;同一窗口 2026-08-25 起还分出了「渠道不符 N 天」一档)
+- 连续无货 15 天删除条:2026-08-23 前恒空(采集 08-08 才接线),**该日期已过,待复查**(判据搬到 `services/maintenance_intents.py:100` 的 `LONG_OOS_DAYS` 与 `delete_intents`;同一窗口 2026-08-25 起分出「渠道不符 N 天」、2026-09-14 起再分出「二手 N 天」两档)
 - Phase 1:✅ ~~令牌桶~~(2026-08-12 完成:稀缺桶落 ops.rate_events 跨进程共享,PG 不可达 fail hard——所有者拍板;详见 plan.md Phase 1)、✅ ~~async 订单拉取~~(2026-08-13 完成:fetch_orders_bulk 跨店并发,order_sync 已接线)、feeds errorReport 下载(P3 可选)
 - ✅ ~~历史数据迁移总批次~~(所有者逐项拍板 2026-08-12,**整批关闭**):
   上架表 26 列**不迁**;UPC 池 12 万行**不迁**(还有用的 UPC 所有者手动写入
@@ -285,6 +287,10 @@ legacy_survey.md:1350,写解析器前先 grep 摸底文档;seen/brand 参数传�
 - ✅ ~~UPC 造号能力~~(所有者拍板 2026-08-13:**不需要**——号段外购,人工注入池即可)
 - ✅ ~~settlement 前端依赖~~(所有者口径 2026-08-13:erp-core 不在迁移范围,不考虑其功能与脚本;settlement_sync 数据面已承接并首跑)
 - ⬜ **spec 拆分产物取证**:`<DATA_ROOT>/specs/MP_ITEM/` 的源头 MPSetup_by_pt(458MB)不在 git,权威副本只在生产 Mac——备份策略必须涵盖
+  (2026-10-25 换 0829:源头改为官方 zip + `spec_split` 拆分。Consolidated_Schema_File_MP_ITEM_OCT26.zip
+  sha256 `8adf7f84e2a4d99f9a36ab5e477ad3fdb80ab9fdfd32a4f8c8283fab27c8a769`,MP_MAINTENANCE_OCT26
+  `36445ee4182733a00a2b5a4ac654b8cf08801996341da804e507b12ec748dbd0`;0829 拆分目录与两个 zip 同样只在
+  生产 Mac,backup 工作流不覆盖 specs/,仍待纳入)
 - 🟡 **类目映射链**(erp-core 依赖项已按所有者口径 2026-08-13 剔除):余两件——`.git-archive` 内嵌仓 7 个未推送 commit 归档前处理;"映射表产物导入 catalog"(plan.md 承诺)未见执行记录
 - ✅ **lark_io sheets_registry 漏登记** Amazon 选品黑名单 sheet(QNIp…Bb/8280e8)——已定后**又被三次批复取代**(2026-08-13 黑名单中心统一):旧审核系统独立三列表不再是数据源,登记项撤销;审核四闸改直读 catalog 黑名单中心,卖家/类目两张新表从黑名单中心 wiki(UhZJ…4b sheet=B19LKn/twjmql)镜像,见 `registry.SELLER_BLACKLIST_SHEET` / `AMZCAT_BLACKLIST_SHEET`
 - ⚪ 已核实降级:erp-core Celery(所有者 2026-08-05 确认未启用,切换日 ps 复核即可);walmart-kpi-afternoon(参数 bug 从未成功写入,直接停);tools/ 10 个救场脚本与顶层一次性脚本全部可弃
@@ -365,7 +371,7 @@ legacy_survey.md:1350,写解析器前先 grep 摸底文档;seen/brand 参数传�
   **真缺口**,只是它属于订单审核域 —— 哪天做,照 `store_config` 的形状抄一份
   (整表原文快照 + 逐格 diff + `ops.cursors` 存最近一版)即可,别新造口径。
 
-## 十三、僵尸列表与破坏类处置卡死(2026-09-07 生产诊断,所有者定:**不在 PR #104 做,另议**)
+## 十三、僵尸列表与破坏类处置卡死(2026-09-07 生产诊断;**2026-09-09 前半段已落地**,后半段仍待办)
 
 现象(A085朱丽霖):ops.dispositions 里 delete 655 / retire 592 条自 08-17/08-24 起停在
 executing。回执分布:611 条删除回执 success 但带 `EXT_DATA_ERROR_60745664660159`
@@ -386,8 +392,132 @@ ACTIVE),problem_scan 每天建议删/停,cleanup 每天发、每天失败;删除
 根治后由所有者回头处置(删旧码 → catalog_sync → `settle_only=1` 自动 confirmed)。
 详见 `docs/sku_plan.md` §9.14 —— 本条(§十三)的范围**不变**,仍是另议。
 
+⚠ **2026-09-08 追加**:改码链已按「**同 wpid + 旧码单查 404**」**逐条自救** ——
+A131吕灿荣 43 条 `double` 里 41 条新旧 wpid 相同(= 同一条 listing 原地换码,改码
+其实已经生效),`sku_migrate._settle` 现在对这些行逐条 `api.items.get_item`,404 就
+判 `confirmed`(判词 (a′),详见 `docs/sku_plan.md` §9.15)。这只解决**改码链自己**
+那一段账;**列表影子的根治仍归本条**:影子行的 `catalog.walmart_items` 仍是
+`missing_since IS NULL`(标了也会被下一轮 upsert 翻回 NULL,见 §9.15),于是它照旧
+留在维护面与问题面上、维护/删除 feed 对它照旧失败。本条建议的修法(对可疑行逐条
+单查、404 ⇒ 当观测缺席)与 §9.15 用的是**同一个端点**,可一并落地。
+
 建议修法(待所有者点头):对 executing 的破坏类处置、回执 failed 或 QARTH「No matching
 record」的 (店, SKU) 逐条单查(api/items.get_item),404 ⇒ 标 missing_since 当观测缺席,
 定案 / 弃码 / 释放 UPC 全走现有路径;单查配额有限,每轮限额几天清完;查到 200 的
 (WFS 等)处置落 failed 终态放行维护,是否再建议按错误码定规则;problem_scan 对
 「已判 No matching record」的行是否停止再建议一并定。
+
+### 2026-09-09 前半段已落地(所有者实证 + 原话「动手做」)
+
+诊断修正:**根因不是僵尸列表本身,是回执失败后没有任何落定路径**。feed_poll 把
+`ops.feed_items` 落成 failed/missing、`catalog.product_events` 也记了失败回执事件,
+而 `dispositions.settle` **只认观测事件**(delete_verified / delete_not_effective),
+而观测流的起点是**成功**回执 —— 失败的回执一条都进不去。于是全船队约 800 条
+delete/retire 停在 executing 数周;部分唯一索引 `dispositions_open_uidx` 挡住同 SKU
+再建议 ⇒ 永不重删;`sku_migrate` 的候选判据「无未了结破坏建议」又把这些 SKU 剔出
+改码面(A085朱丽霖 8 条实证)。
+
+回执错误码分布(failed,全船队,2026-09-09 实测):
+
+| 码 | 条数 | 原文 | 归类 |
+|---|---|---|---|
+| EXT_DATA_ERROR_01716105515970 | ~450 | [Invalid Item ID] Incoming Itemid does not exist in Matching | 沃尔玛侧已不存在 |
+| EXT_DATA_ERROR_56516760015174 | ~200 | [PCF] This SKU has been deleted/retired and cannot be updated | 沃尔玛侧已不存在 |
+| EXT_DATA_ERROR_60706056565050 | ~55 | Product set up error occurred as the product is already de-activated | 沃尔玛侧已不存在(已停用) |
+| EXT_DATA_ERROR_61685350666762 | ~5 | [ASSET] Duplicate URLs…; [Invalid Item ID] does not exist in Matching | 沃尔玛侧已不存在(含 not exist) |
+| EXT_DATA_ERROR_60745664660159 | 数百(**status=success 却带此码**,即上文 A085 的 611 条) | [QARTH] No matching record found for the SKU | 沃尔玛侧已不存在 |
+| ERR_EXT_DATA_0101218 | ~12 | WFS eligible items can not be deleted | 永久拒(人工转出 WFS) |
+| ERR_PDI_0004(RETIRE_ITEM) | ~30(近 30 天全船队 RETIRE 三万条几乎 100% 同款) | 通用异常 | 永久拒(人工) |
+| EXT_DATA_ERROR_69730864580258 | ~170 | Error occurred while Product Reingestion during SKU delete operation | 临时,重发 |
+| ERR_INT_SYS_01010010 | ~5 | 沃尔玛内部错误 | 临时,重发 |
+| NULL 错误码 / missing | ~30 | feed 级失败 / 明细查无 | 临时,重发 |
+
+回执 success 且**不带**死档码的那几百条不是卡死:它们在 48h 宽限内等观测核验,
+现有 `verify_deletions` 路径会收,**一个字没动**。
+
+落地的三件事:
+
+1. **错误码分类,唯一出处 `registry/resources.py`**:`WALMART_ERR_ITEM_GONE`
+   (上表前五个码)与 `WALMART_ERR_DESTRUCTIVE_PERMANENT`(WFS / PDI_0004)。
+   两集合不相交;**临时类不建清单**(缺省即临时,清单只登记例外 —— 建了第二张表
+   就要维护两份会漂的口径,而漏登记一个临时码的后果是永久停发)。
+   `problem_scan._WFS_BLOCKED_CODE` 那个散落的字面量随之删除,守门用例钉住
+   `.py`(registry / tests 除外)里不再出现这七个码。
+2. **失败回执落定**:`dispositions._SETTLE_RECEIPT_SQL` —— executing 的
+   delete/retire 行按 `(feed_id, sku)` 取回执,码 ∈ GONE(**不论 status**)⇒
+   `confirmed` / `settled_by='receipt_gone'`;failed/missing ⇒ `ineffective` /
+   `settled_by='receipt_failed'`;submitted 与 success-无码**不动**(分别归
+   feed_poll 与观测核验)。观测判决优先(顺序:两条观测 SQL → 本条)。
+   **不弃码、不改 walmart_items、不记 product_events** —— `receipt_gone` 是处置账
+   的收尾,不是身份层的结论。
+3. **两道再建议闸**(`services/feed_track.receipt_blocked`,SQL 只有这一份):
+   `problem_scan` 对最近一次 DELETE/RETIRE 回执命中 GONE / PERMANENT 的 (店,SKU)
+   不再建议(两桶分开计数、摘要点名,不静默);`sku_migrate` 对命中 GONE 的旧码
+   不改码 —— 对沃尔玛侧已不存在的 item 发 MP_ITEM_MATCH **会新建一条 listing**
+   而不是改码(A131吕灿荣 B09L3WXJ96 真双挂:旧码 RETIRED 死档、新码是新建 item)。
+   闸按**最近一次尝试**判、没有时间窗:人工把件转出 WFS 之后,下一次尝试的回执
+   自然把它放出来。
+
+### 仍待办(本条的后半段,范围不变)
+
+**目录里的死档行本身**:`catalog.walmart_items` 对它们仍是 `missing_since IS NULL`
+(标了也会被下一轮 upsert 翻回 NULL,见 `docs/sku_plan.md` §9.15),于是它们照旧留在
+**维护面**上,维护链对它们发的 feed 照旧失败 —— 上面三件事只挡住了破坏面与改码面。
+根治方案不变:**ITEM 报表 / 单条 GET 当观测缺席**(对可疑行逐条 `api/items.get_item`,
+404 ⇒ 标 `missing_since`),定案 / 弃码 / 释放 UPC 全走现有路径;单查配额有限,每轮
+限额、几天清完。与 §9.15 的自救用的是同一个端点,可一并落地。
+
+## 十四、新建 item 满 24 小时才能发批量改价(2026-09-12 官方核验,**待核我方链序**)
+
+官方原句(`refdata/walmart_slas.tsv` 有登记,出处
+https://developer.walmart.com/us-marketplace/reference/post_v3-feeds-feedtype-price-and-promotion):
+
+> For newly created items, ensure that the Walmart Part ID (WPID) has been assigned and that
+> **at least 24 hours have passed since item creation** before submitting a bulk price update feed.
+
+我方调度是 `list_new` 20:00、`product_chain`(含 `maintenance` 改价)**次日 13:00**
+—— 相隔 **17 小时 < 24 小时**。而改价选品链路里没看到按 item 年龄过滤的东西
+(`services/maintenance_intents` 只有观测窗口 first_seen/last_seen 那几个 days 过滤,
+那是"观测够不够稳"不是"item 够不够老")。
+
+**待核三问**(没核之前不动代码):
+
+1. 昨夜 20:00 上架的品,次日 13:00 的 `maintenance` 会不会真的被算进改价意图?
+   (list_new 提交时已经按算法给了价,只有亚马逊价格当天漂了才会再生一条意图 ——
+   所以可能"常态不发生、偶发发生",偶发的才最难查。)
+2. 若真发了,回执长什么样?是 DATA_ERROR 带某个码,还是 `status=success` 却**不生效**
+   (后者最坏:台账说成功、线上还是旧价,而且没有任何东西会说)。
+   查法:`ops.feed_item_errors` 按 feed_type='price' 聚合,对着 `catalog.walmart_items`
+   的 wpid 是否为空、以及该 SKU 的 `list_feed_success` 事件时间差 <24h 筛一遍。
+3. 若确认有害,修法**不是**把 maintenance 往后挪(它 13:00 有别的依赖),而是在改价
+   选品处加一条闸:**建品成功事件 <24 小时的 SKU 本轮不改价**,下轮自然轮到。
+   判据来源已有(`catalog.product_events` 的 `list_feed_success`),不新增表。
+
+⚠ 别顺手当 bug 修:官方这句写在**批量价格 feed** 的参考页上,而本仓价格默认走
+`PUT /v3/price` 单品路由(蓝图 §3 的 100/hour 那行),单品路由官方没写这条约束 ——
+先确认我方到底走的哪条路,再决定要不要加闸。
+
+## 十五、批量改价从旧版 `feedType=price` 迁到 `PRICE_AND_PROMOTION`(2026-09-24 所有者提,**待排期**)
+
+现状:`maintenance` 的批量改价走 `api/feeds.build_payload("price")` —— 官方页标题
+**Update bulk prices (Legacy)**(`POST /v3/feeds?feedType=price`,`PriceHeader` 1.7)。
+它属于官方 Deprecation Guide 里 **Price management = Deprecated**(状态日 2025-10-24,
+迁移目标 Pricing and promotions API (New),Sunset 栏只写"2026"、无月日);sunset 的
+官方定义是「may be disabled or removed, requests may return error responses」。
+蓝图 §3 注 5 记过同族的 `PUT /v3/price`,批量 feed 这条此前没单独立项。
+
+与 2026-09-22 汇总停更的关系:**不能断定是直接原因**(所有者原话),但旧通道出这类
+收口异常的概率可能更高。那次的修法(汇总停更改读明细,plan 2026-09-24)对新旧通道都成立,
+不依赖本迁移。
+
+新通道要点(官方页核过,未实现):
+- `POST /v3/feeds?feedType=PRICE_AND_PROMOTION`,载荷是 `MPItemFeedHeader`
+  (版本 `2.0.20240126-12_25_52-api`)+ `MPItem[{"Promo&Discount": {sku, price}}]`
+  —— 与 1.7 完全不同的形状(蓝图 §5.1 分发表那行);
+- 配额与旧版**同一个桶**(价格三件套共享 10/hour,本仓 8/hour),迁移不加配额;
+- 官方:「These different methods have different SLAs; there is no guarantee that price
+  updates will be received in any particular order」⇒ **新旧不得并跑同一批 SKU**,切换
+  当天先让旧通道的在途 feed 全部落定再切。
+
+纪律:**显式切换,不做自动兜底**(旧通道失败就换新通道重发 = 换方法重试,铁律禁止)。
+切换 = 一次代码改动 + 所有者点头,不是运行时开关。先用一个店、一小批做首跑核验载荷。

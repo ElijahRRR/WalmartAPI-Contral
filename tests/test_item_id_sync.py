@@ -80,6 +80,32 @@ def test_coverage_note_thresholds():
     assert ir.coverage_note({"catalog": 10, "matched": 1}) == ""      # 样本太小不报
 
 
+def test_coverage_denominator_is_live_rows_when_given():
+    """分母只算在售行(所有者定稿 2026-09-08):存档与幽灵不进分母,A109 49% → 99.9%。"""
+    current = {f"S{i}": None for i in range(100)}
+    mapping = {f"S{i}": str(i) for i in range(50)}                    # 报表只有 50
+    live = {f"S{i}": None for i in range(52)}.keys()                  # 在售 52
+    _, n = ir.plan_updates(current, mapping, live=set(live))
+    assert (n["catalog"], n["matched"], n["live"], n["live_matched"]) == (100, 50, 52, 50)
+    note = ir.coverage_note(n)
+    assert note == "" or "在售行" in note                              # 50/52 = 96% 达标
+    _, n = ir.plan_updates(current, {f"S{i}": str(i) for i in range(40)}, live=set(live))
+    assert "在售行 40/52" in ir.coverage_note(n)
+    _, n = ir.plan_updates(current, mapping)                           # 不传 live:退回在架行
+    assert "live" not in n and "在架行 50/100" in ir.coverage_note(n)
+
+
+def test_report_rows_shape_for_backstop_table():
+    rows = [_row(SKU="A", **{"Item ID": "11", "Item Page URL": "http://www.walmart.com/ip/a/11",
+                             "Lifecycle Status": "ACTIVE", "Publish Status": "PUBLISHED"}),
+            _row(SKU="A", **{"Item ID": "99"}),                        # 重复 SKU 只取首次
+            _row(SKU="B", **{"Lifecycle Status": "RETIRED", "Publish Status": "UNPUBLISHED"}),
+            _row(**{"Item ID": "5"})]                                  # 无 SKU 丢弃
+    out = ir.report_rows(rows, {"A": "11"})
+    assert out == [{"sku": "A", "item_id": "11", "lifecycle_status": "ACTIVE", "publish_status": "PUBLISHED"},
+                   {"sku": "B", "item_id": None, "lifecycle_status": "RETIRED", "publish_status": "UNPUBLISHED"}]
+
+
 def test_extract_item_id_prefers_column_then_url():
     row = _row(SKU="A", **{"Item ID": "123", "Item Page URL": "http://www.walmart.com/ip/x/456"})
     assert reports.item_id_from_column(row) == "123"
@@ -183,6 +209,13 @@ def _wire(monkeypatch, *, open_row=None, rows=None, current=None,
     monkeypatch.setattr(wf.reports, "download_report", lambda url, proxy: b"blob")
     monkeypatch.setattr(wf.reports, "parse_report_csv", lambda blob: list(rows or []))
     monkeypatch.setattr(wf.walmart_catalog, "item_id_map", lambda conn, s: dict(current or {}))
+    monkeypatch.setattr(wf.walmart_catalog, "live_skus", lambda conn, s: set(current or {}))
+    monkeypatch.setattr(wf.walmart_catalog, "replace_report_rows",
+                        lambda conn, s, rid, rows, at=None: log.__setitem__("report_rows", (rid, list(rows))) or len(rows))
+    monkeypatch.setattr(wf.walmart_catalog, "in_catalog_profile",
+                        lambda conn, s: [{"sku": k, "item_id": v, "lifecycle_status": "ACTIVE",
+                                          "published_status": "PUBLISHED", "first_seen": None}
+                                         for k, v in (current or {}).items()])
     monkeypatch.setattr(wf.walmart_catalog, "set_item_ids",
                         lambda conn, s, m: log["written"].update(m) or len(m))
     return log
@@ -206,6 +239,9 @@ def test_one_store_creates_waits_downloads_and_applies(monkeypatch):
     c = r["counters"]
     # unmatched = 在架且 NULL、报表里没给出 ID 的:C(报表里无 ID)+ D(报表里没有)
     assert (c["filled"], c["overwritten"], c["unmatched"], c["no_id"]) == (1, 1, 2, 1)
+    assert (c["live"], c["live_matched"]) == (4, 2)                    # 分母走在售集合
+    rid, rows = log["report_rows"]                                     # 真跑落报表行(兜底依据)
+    assert rid == "REQ-NEW" and [x["sku"] for x in rows] == ["A", "B", "C"]
 
 
 def test_one_store_resumes_ledger_row_instead_of_creating_again(monkeypatch):
@@ -264,7 +300,7 @@ def test_probe_downloads_but_never_writes(monkeypatch):
     log = _wire(monkeypatch, rows=_ROWS, current={"A": None, "B": "old"})
     r = wf._one_store(STORE, 60, 120, probe=True)
     assert r["outcome"] == "probe"
-    assert log["written"] == {} and log["applied"] == []
+    assert log["written"] == {} and log["applied"] == [] and "report_rows" not in log
     assert r["sample"][0] == ("A", "11", "11") and r["publish"] and "header" in r
     assert log["downloaded"] == [(7, 3)]                 # 台账停在 ready + 已下载
     # 原件留存(conftest 已把 reports_dir 指到临时目录)+ 体检 dict
@@ -605,7 +641,8 @@ def test_data_window_is_official_format_and_capped_at_730_days():
     now = datetime(2026, 9, 7, 14, 5, 7, 123456, tzinfo=timezone.utc)
     # 带毫秒:不带毫秒沃尔玛回 400「could not be parsed at index 19」(22:52 实证)
     assert ir.data_window(365, now) == ("2025-09-07T14:05:07.000Z", "2026-09-07T14:05:07.000Z")
-    assert ir.data_window(9999, now)[0] == "2024-09-07T14:05:07.000Z"     # 夹到 730
+    assert ir.data_window(9999, now)[0] == "2024-09-08T14:05:07.000Z"     # 夹到 729(730 整被拒,2026-09-08 实证)
+    assert ir.data_window(730, now) == ir.data_window(729, now) and ir.MAX_RANGE_DAYS == 729
     assert ir.DATA_RANGE_DAYS == 365
 
 
@@ -649,3 +686,61 @@ def test_renew_supersedes_in_flight_row_and_creates_again(monkeypatch):
     log = _wire(monkeypatch, open_row=open_row, rows=_ROWS, current={"A": None})
     wf._one_store(STORE, 60, 300, probe=True)
     assert log["create"] == 0 and log["error"] == []
+
+
+# ── 2026-09-07 探针第六轮(A109):近一年范围拿到 3359 行、覆盖 49% ⇒ 要看范围按哪列筛 ──
+
+def test_date_span_parses_mixed_formats_and_buckets_by_year():
+    rows = [_row(**{"Item Creation Date": "2024-03-05T10:00:00.000Z", "Item Last Updated": "09/01/2026"}),
+            _row(**{"Item Creation Date": "2025-12-31", "Item Last Updated": "2026-09-07T01:02:03Z"}),
+            _row(**{"Item Creation Date": "n/a", "Item Last Updated": ""})]
+    d = ir.date_span(rows, "Item Creation Date")
+    assert (d["min"], d["max"], d["parsed"], d["unparsed"]) == ("2024-03-05", "2025-12-31", 2, 1)
+    assert d["by_year"] == {2024: 1, 2025: 1} and d["sample"] == "2024-03-05T10:00:00.000Z"
+    d = ir.date_span(rows, "item last updated")               # 列名模糊匹配
+    assert (d["min"], d["max"]) == ("2026-09-01", "2026-09-07")
+    assert ir.date_span(rows, "No Such Column")["parsed"] == 0
+    assert ir.date_span([], "Item Creation Date")["sample"] is None
+
+
+def test_probe_prints_date_spans(monkeypatch):
+    rows = [dict(r, **{"Item Creation Date": "2025-11-01", "Item Last Updated": "2026-09-01"}) for r in _ROWS]
+    _wire(monkeypatch, rows=rows, current={"A": None})
+    r = wf._one_store(STORE, 60, 300, probe=True)
+    assert r["dates"]["Item Creation Date"]["min"] == "2025-11-01"
+    lines = wf._probe_lines(r)
+    assert any(ln.startswith("  Item Creation Date:最早 2025-11-01") for ln in lines)
+    assert any(ln.startswith("  Item Last Updated:最早 2026-09-01") for ln in lines)
+
+
+# ── 所有者 2026-09-07:覆盖率缺口不猜,拿报表 SKU × catalog_sync 名单对账 ───────────
+
+def test_reconcile_breakdown_groups_both_sides():
+    from datetime import datetime
+    catalog = [
+        {"sku": "A", "lifecycle_status": "ACTIVE", "published_status": "PUBLISHED", "first_seen": datetime(2024, 5, 1)},
+        {"sku": "B", "lifecycle_status": "RETIRED", "published_status": "UNPUBLISHED", "first_seen": datetime(2023, 1, 1)},
+        {"sku": "C", "lifecycle_status": "RETIRED", "published_status": "UNPUBLISHED", "first_seen": None},
+        {"sku": "D", "lifecycle_status": None, "published_status": "PUBLISHED", "first_seen": datetime(2026, 2, 2)},
+    ]
+    report = [_row(SKU="A", **{"Lifecycle Status": "ACTIVE", "Publish Status": "PUBLISHED"}),
+              _row(SKU="Z", **{"Lifecycle Status": "ACTIVE", "Publish Status": "UNPUBLISHED"}),
+              _row(SKU="Z", **{"Lifecycle Status": "ACTIVE", "Publish Status": "UNPUBLISHED"}),   # 重复 SKU 只算一次
+              _row(**{"Item ID": "9"})]                                                          # 无 SKU 忽略
+    rc = ir.reconcile_breakdown(catalog, report)
+    assert rc["matched"] == 1 and rc["matched_by_status"] == {"ACTIVE/PUBLISHED": 1}
+    assert rc["unmatched"] == 3 and rc["unmatched_sample"] == ["B", "C", "D"]
+    assert rc["unmatched_by_status"] == {"RETIRED/UNPUBLISHED": 2, "?/PUBLISHED": 1}
+    assert "unmatched_by_year" not in rc                     # 入库年不是上架年,不打
+    assert rc["extra"] == 1 and rc["extra_by_status"] == {"ACTIVE/UNPUBLISHED": 1} and rc["extra_sample"] == ["Z"]
+
+
+def test_probe_prints_reconciliation(monkeypatch):
+    _wire(monkeypatch, rows=_ROWS, current={"A": None, "B": None, "X": None})
+    r = wf._one_store(STORE, 60, 300, probe=True)
+    assert r["recon"]["unmatched"] == 1 and r["recon"]["unmatched_sample"] == ["X"]
+    assert r["recon"]["extra"] == 1 and r["recon"]["extra_sample"] == ["C"]
+    lines = wf._probe_lines(r)
+    assert any("对账·报表覆盖的在架行 2 行" in ln and "ACTIVE/PUBLISHED" in ln for ln in lines)
+    assert any("对账·在架不在报表 1 行" in ln and "ACTIVE/PUBLISHED" in ln for ln in lines)
+    assert any("对账·报表有但在架名单没有 1 行" in ln for ln in lines)

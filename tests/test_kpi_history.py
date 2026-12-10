@@ -69,9 +69,11 @@ def test_parse_history_rows():
 def test_board_header_columns_aligned():
     from registry import resources
     from workflows import daily_report as dr
-    # 看板中文表头与 registry 列序一一对应(32 列),且与导入映射对称:
-    # 每个表头都能被 _HIST_HEADER_MAP 映射回同一个字段
-    assert len(dr._BOARD_HEADER) == len(resources.KPI_BOARD_OVERVIEW.columns) == 32
+    # 看板中文表头与 registry 列序一一对应(34 列,2026-10-11 加押款两列),
+    # 且与导入映射对称:每个表头都能被 _HIST_HEADER_MAP 映射回同一个字段。
+    # ⚠ 「等待回款($)」「回款等待期」都含「回款」二字,映射表里必须排在
+    #   ("payout", ("回款",)) 之前,否则这里的 columns[i] == field 当场红
+    assert len(dr._BOARD_HEADER) == len(resources.KPI_BOARD_OVERVIEW.columns) == 34
     mapping, unmapped = kpi.map_history_header(dr._BOARD_HEADER)
     assert unmapped == []
     for i, field in mapping.items():
@@ -204,7 +206,12 @@ def test_board_pages_both_sort_by_store(monkeypatch):
 
 
 def test_extract_settlement_legacy_shape():
-    """旧代码实证结构(2026-08-08 定稿):payload 嵌套 + URL 编码 + 回款公式。"""
+    """旧代码实证结构(2026-08-08 定稿):payload 嵌套 + URL 编码 + 回款公式。
+
+    ⚠ 回款公式 2026-10-06 改口径:`期末余额 − 押款额`,**不再减 reserve**
+    (期末余额里已经扣过备用金,实证见 test_daily_report 的两店对账用例)。
+    本用例只负责结构与解码,金额断言跟着新口径走。
+    """
     stmt = {
         "partnerId": "P1",
         "payload": {
@@ -221,8 +228,9 @@ def test_extract_settlement_legacy_shape():
     }
     out = kpi.extract_settlement(stmt)
     assert out["seller_id"] == "12345"          # URL 解码后才匹配得上
-    assert out["payout"] == 75.0                # closing − reserve − hold
-    assert out["no_hold"] is False              # 75 < 100
+    assert out["payout"] == 95.0                # closing − hold(reserve 不参与)
+    assert out["no_hold"] is False              # 95 < 100
+    assert out["hold_amount"] == 5.0            # 押款额单独成列(2026-10-11)
     assert out["reserve_to_date"] == 10.5 and out["payment_status"] == "ACTIVE"
     # 非 ACTIVE → 回款强制 0
     stmt["payload"]["sellerInfo"]["paymentStatus"] = "HOLD"
@@ -362,31 +370,31 @@ def test_yingdao_mode_rejects_unknown_value():
         dr._yingdao_mode("inupt")
 
 
-def test_yingdao_input_mode_writes_list_without_spawning(monkeypatch, tmp_path):
-    """接入调试档:清单要真写出来,但一次都不许 spawn。
+def test_yingdao_input_mode_writes_list_without_running(monkeypatch, tmp_path):
+    """接入调试档:清单要真写出来,但一次都不许触发影刀。
 
-    旧 walmart-kpi-daily 还开着时就靠这一条 —— spawn 了就是双 spawn 互抢,
+    旧 walmart-kpi-daily 还开着时就靠这一条 —— 触发了就是两边各跑一次互抢,
     会把旧系统那次影刀的新鲜度校验搅到超时。
     """
     from workflows import daily_report as dr
     monkeypatch.setenv("YINGDAO_INPUT_JSON", str(tmp_path / "input.json"))
-    monkeypatch.setattr(dr.yingdao, "spawn",
-                        lambda: (_ for _ in ()).throw(
-                            AssertionError("yingdao=input 不许 spawn")))
-    out = dr._yingdao_refresh(_rows_for_input(), "2026-08-15", do_spawn=False)
-    assert "输入清单 3 店" in out and "未 spawn" in out
+    monkeypatch.setattr(dr.yingdao, "run_robot",
+                        lambda trigger: (_ for _ in ()).throw(
+                            AssertionError("yingdao=input 不许触发影刀")))
+    out = dr._yingdao_refresh(_rows_for_input(), "2026-08-15", do_run=False)
+    assert "输入清单 3 店" in out and "未触发影刀" in out
     assert "⚠ 状态为空仍纳入 1 店" in out       # 警戒计数必须进摘要,不能只在日志
     data = json.loads((tmp_path / "input.json").read_text(encoding="utf-8"))
     assert data["count"] == 3
 
 
-def test_yingdao_refresh_skips_spawn_when_no_store_left(monkeypatch, tmp_path):
-    """全店 sellerId 都为空 → 清单是空的,不该再 spawn 影刀去抓个寂寞。"""
+def test_yingdao_refresh_skips_run_when_no_store_left(monkeypatch, tmp_path):
+    """全店 sellerId 都为空 → 清单是空的,不该再触发影刀去抓个寂寞(还白扣额度)。"""
     from workflows import daily_report as dr
     monkeypatch.setenv("YINGDAO_INPUT_JSON", str(tmp_path / "input.json"))
-    monkeypatch.setattr(dr.yingdao, "spawn",
-                        lambda: (_ for _ in ()).throw(
-                            AssertionError("没店可抓就不该 spawn")))
+    monkeypatch.setattr(dr.yingdao, "run_robot",
+                        lambda trigger: (_ for _ in ()).throw(
+                            AssertionError("没店可抓就不该触发影刀")))
     out = dr._yingdao_refresh([{"store": "空号店", "seller_id": "",
                                 "store_status": None, "payment_status": None}],
                               "2026-08-15")

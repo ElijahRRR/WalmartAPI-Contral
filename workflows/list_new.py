@@ -11,6 +11,10 @@
                                              # 实际还会按 PG 连接余量钳制)
   python cli.py list_new -p submit_jitter_ms=0  # 提交期起跑抖动(毫秒,默认 800;
                                              # 0=关。去同步,不降并发)
+  python cli.py list_new -p requeue_invalid_field=1 --dry-run
+                                             # 一次性放行:重试已达上限、但最近一次
+                                             # 失败是「不是有效字段」的行再给一轮
+                                             # (2026-10-24 数组子字段映射缺陷的善后)
 
 驱动表 = 上架表(registry.LISTING_SHEET,21 列;**列按表头名定位**,见
 services/listing_sheet.layout,列顺序随所有者调整,代码不跟着改):领任务条件
@@ -29,24 +33,31 @@ UPC 重发同一 SKU 也会失败(legacy_survey.md:1667),不是永久放弃。
     (ops.feed_items MP_ITEM,北京日界);超配额行不写终态,次日自动续上
   ③ PT spec 存在(pt_spec;无 spec 淘汰)+ 风控否决闸(risk_gate:禁售 PT)
   ④ 本店 ASIN 去重(**同店**已在架才拦;所有者定稿 2026-08-28「取消全局
-    去重」——跨店不再互拦,跨店分布由分配链 + 占用闸治理。改因:2026-08-28
+    去重」——跨店不再互拦,跨店分布由分配链治理。改因:2026-08-28
     沃尔玛把全账号退市档案翻回 items 响应集,任何店的死档案行都会把该 ASIN
-    对全船队封死)+ **占用闸**(catalog.claims:该 ASIN 或其品牌已被
-    **别的店**占用即拦;占用是决策台账,商品下架也不释放,这正是快照闸
-    补不上的那半边——见 docs/allocation_plan.md §二)+ ASIN 黑名单
+    对全船队封死)+ ASIN 黑名单
     (catalog.asin_blacklist 永久禁止六类 + 黑名单品牌,见③)。
     **防呆=黑名单,不看删除史**(所有者口径 2026-08-12:拦"出现过侵权/
     审查等拉黑类别"的,不拦"因产品问题删过"的——可修复类删除后重上是
     正常经营,曾按删除史一刀切拦过,当日拆除);
     "不明原因消失"史=疑似平台下架,只在摘要报警不拦截(积累观察后再定)
-    ⚠ 占用闸与快照闸**并存**(A1 阶段):台账回填完整前,快照闸仍是主力;
-    两道都过才放行,理由分开写,谁拦的一目了然
+    ⚠ **占用闸已撤**(所有者 2026-11-25:「产品占用和品牌占用已由其他流程做,
+    取消这个限制」):产品/品牌归谁由分配链在写上架表之前把关(alloc_plan 落
+    占用时查产品 + 品牌,alloc_push 写表时只查产品),本链不再读 catalog.claims
+    —— 行上了上架表就照上,表上的存量行不再复核(后果见 docs/plan.md 同日条目)
   ⑤ 数据源(services/amz_source):**上架必须用当天最新数据**(所有者定稿
-    2026-08-19)——**全部候选**先推采集刷新(日界批次名防重)+ 插队 →
-    等它采完(默认 20 分钟,`-p gap_wait=` 可调)→ 就地按批摄取(批次
-    端点,无锁)→ 才取数定价;超时不是失败,没刷到的行用库中现值上架
-    (维护链次日纠正),库里压根没有的照旧不写终态、次日续
-  ⑥ 数据过滤:库存 <5 淘汰;配送超时上架但库存写 0;品牌/制造商黑名单
+    2026-08-19;2026-09-10 收敛为「12 小时内采过的不再刷」,判据与审核链
+    共用、只在 amz_source 出生)——候选里 12 小时内没有快照的先推采集刷新
+    (批次名 listing_gap_<时间戳>,不按日界:日界名会让同日再跑时新增候选
+    撞名推不出去)+ 插队 → 等它采完(默认 20 分钟,`-p gap_wait=` 可调)→
+    就地按批摄取(批次端点,无锁)→ 才取数定价;超时不是失败,没刷到的行
+    用库中现值上架(维护链次日纠正),库里压根没有的照旧不写终态、次日续。
+    审核链 18:10 刚刷过的品因此不会在 20:00 再采一遍,slow_hash 也就不会在
+    审核与上架之间被翻成 pending
+  ⑥ 数据过滤:亚马逊库存 <5 淘汰(理由「亚马逊库存不足5」,数字随门槛
+    常量);过了门槛,上架数量 = min(亚马逊库存, 限额表本店「最大库存」N),
+    没设 N 就是亚马逊原数(所有者定稿 2026-09-25,换算唯一实现
+    store_limits.stock_for);配送超时不上架;品牌/制造商黑名单
     (两字段都查,brand=Generic 真品牌在 manufacturer 是常态);
     **店铺渠道闸**(限额表「配送限制」:标了 fba/fbm 就只上该渠道的货,
     **没标=不限制**;判定走 services/store_targets.channel_conflict 唯一谓词。
@@ -93,6 +104,7 @@ import collections
 import contextlib
 import logging
 import random
+import re
 import threading
 import time
 from datetime import datetime
@@ -100,7 +112,7 @@ from typing import NamedTuple
 
 from api import feeds, feishu, llm, scraper, settings as settings_api
 from registry import db, paths, resources
-from services import alloc_survey, amz_source, blacklist, brand_key, claims, \
+from services import amz_source, blacklist, \
     db_guard, kpi, listing_sheet, listing_sources, llm_cache, mp_conform, \
     mp_mapper, notify_fmt as nf, pricing, product_events, product_ingest, \
     pt_spec, risk_gate, scrape_batches, sku_codec, store_limits, \
@@ -228,7 +240,7 @@ def _settle_round(deferred: list, stores_by_name: dict, gate, today: str,
             return store_name, res["outcome"], len(batch)
         except Exception as e:                                  # noqa: BLE001
             # 结算炸了**不写终态**:UPC 留在「已领」、表上还是空,
-            # feed_log 保持 pending —— 启动对账是它的下一站,不是丢掉
+            # feed_log 保持 pending —— feed_poll 的 pending 对账是它的下一站,不是丢掉
             logger.exception("延后结算异常(保持 pending):%s: %s", store_name, e)
             return store_name, "unknown", len(batch)
 
@@ -243,7 +255,7 @@ def _settle_round(deferred: list, stores_by_name: dict, gate, today: str,
                 c = cnt_by_store.setdefault(sn, {})
                 c[outcome] = c.get(outcome, 0) + n
     label = {"submitted": "✅ 补上", "failed": "❌ 判未达(UPC 已回收,次日重试)",
-             "unknown": "⚠ 仍不确定(保持 pending,交启动对账)"}
+             "unknown": "⚠ 仍不确定(保持 pending,交 feed_poll 对账)"}
     for outcome in ("submitted", "failed", "unknown"):
         by = tally.get(outcome)
         if by:
@@ -338,8 +350,12 @@ LEFT JOIN catalog.listing_sources ls
   ON ls.store = w.store AND ls.sku = w.sku AND ls.source_type = 'amz'
 WHERE w.missing_since IS NULL AND ls.abandoned_at IS NULL
 """
+# ⚠ 只问本轮待上架的 ASIN(2026-09-26 全仓慢查询排查):不带这个条件就是每轮把整本
+#   事件账本(几百万行)按身份键聚合一遍,只为给几百行打提示。asin 是视图的分组键,
+#   条件会被压进视图、走 product_events_identity_idx(表达式与视图逐字一致)。
 _SQL_UNEXPLAINED = """
-SELECT asin FROM catalog.product_risk WHERE unexplained_missing
+SELECT asin FROM catalog.product_risk
+WHERE unexplained_missing AND asin = ANY(%(asins)s::text[])
 """
 # 审核结论与 PT 的**权威在 PG**(所有者定稿 2026-08-16:「上架链应该以数据库
 # 的数据为准,因为我把审核接进来了,要上架就肯定要过审核,读取速度也更快」)。
@@ -411,16 +427,19 @@ class _GateState(NamedTuple):
     banned: dict                # ASIN → (拉黑类别, 说明)
     unexplained: set            # 有"不明原因消失"史的 ASIN(只报警不拦)
     gate: dict                  # risk_gate 否决表(禁售 PT / 黑名单品牌)
-    owned_asin: dict            # ASIN → 持有店(占用台账 A1)
-    owned_brand: dict           # 品牌键 → 持有店(占用台账 A1)
     # ⚠ 下面这个是**追加在末尾**的(批次 2):本类按位置构造,往中间插字段会
     # 让后面全部错位,而错位不报错(集合与字典长得都一样,见类头注)。
-    # 末尾曾还有一个 `over_gen`(代际上限闸),所有者 2026-09-06 连闸删除。
+    # 末尾曾还有一个 `over_gen`(代际上限闸),所有者 2026-09-06 连闸删除;
+    # gate 与 cooling 之间曾有 `owned_asin` / `owned_brand`(占用闸),
+    # 所有者 2026-11-25 连闸删除(占用归分配链管)。
     cooling: dict               # (店, ASIN) → 最近一次退役回执成功时刻
 
 
-def _load_gate_state() -> _GateState:
-    """输入:无(读 PG)→ 输出:`_GateState`,闸门链要的九份库侧快照。"""
+def _load_gate_state(asins: list[str]) -> _GateState:
+    """输入:本轮待上架行的 ASIN(读 PG)→ 输出:`_GateState`,闸门链要的七份库侧快照。
+
+    `asins` 只用来限定「不明原因消失」那一份(提示只打在本轮的行上,不必聚合整本账)。
+    """
     with db.pg_conn() as conn, conn.cursor() as cur:
         cur.execute(_SQL_INACTIVE)
         inactive = {s for s, st in cur.fetchall()
@@ -435,30 +454,18 @@ def _load_gate_state() -> _GateState:
         # 第二列是**身份键**(见 _SQL_LISTED_ASINS 头注),闸判那头拿的是
         # r["asin"],两边同一个口径。
         listed_pairs = {(store, key) for store, key in cur.fetchall()}
-        cur.execute(_SQL_UNEXPLAINED)
+        cur.execute(_SQL_UNEXPLAINED, {"asins": sorted({a for a in asins if a})})
         unexplained = {r[0] for r in cur.fetchall()}
         banned = blacklist.load_banned_asins(conn)
         gate = risk_gate.load_gate(conn)
-        # 占用台账(A1):台账为空时两个 dict 都是空的,闸门恒放行——
-        # 回填前后行为一致,不会因为"还没回填"而误拦。
-        # 规划外店(谭总系)**双向豁免**(所有者定稿 2026-08-15,2026-08-19
-        # 生产实证补全:此前只豁免了快照闸一个方向,占用/品牌闸仍在拦):
-        # 持有人是规划外店的占用行剔除(它们不拦别人);行侧闸门另按
-        # 上架店豁免(它们上架也不被别人拦、不做品牌归属)
-        owned_asin = {a: s for a, s in
-                      claims.load_active(conn, claims.PRODUCT).items()
-                      if not alloc_survey.is_excluded(s)}
-        owned_brand = {b: s for b, s in
-                       claims.load_active(conn, claims.BRAND).items()
-                       if not alloc_survey.is_excluded(s)}
-        # 退役冷却闸的数据面(批次 2)与上面八份**同一次读完**:逐行查库会在几百
+        # 退役冷却闸的数据面(批次 2)与上面六份**同一次读完**:逐行查库会在几百
         # 行的轮次里打出几百条 SQL,而 _load_gate_state 是闸门链唯一的库侧取数点
         cur.execute(_SQL_RETIRE_COOLDOWN,
                     {"event": product_events.RETIRE_FEED_SUCCESS,
                      "hours": sku_codec.RETIRE_COOLDOWN_HOURS})
         cooling = {(store, key): at for store, key, at in cur.fetchall()}
     return _GateState(inactive, today_used, listed_pairs, banned, unexplained,
-                      gate, owned_asin, owned_brand, cooling)
+                      gate, cooling)
 
 
 def _load_quota(default: int = 999) -> dict[str, int]:
@@ -518,44 +525,58 @@ def _dump_llm_debug(asin: str, visible: dict, orderable: dict,
 
 def _push_scrape(want: list[str], execute: bool
                  ) -> tuple[str | None, list[str]]:
-    """输入:本轮要刷新的 ASIN 列表 + 是否真跑 → 输出:(摘要行, 可等待的批次名)。
+    """输入:本轮候选 ASIN 列表 + 是否真跑 → 输出:(摘要行, 可等待的批次名)。
 
-    2026-08-19 所有者定稿「上架必须用最新数据」之后,这里推的是**全部候选**
-    的刷新(此前只推缺数据的)。批次名带北京日界,天然防重——当天第二轮
-    撞名(BatchExistsError)沿用既有批次:那轮的新增候选刷不到,用库中现值
-    上架,次日随新批次刷。最快形态(不切邮编不截图);按批摄取后主链续走。
+    2026-08-19 所有者定稿「上架必须用最新数据」之后,这里推的是候选的刷新
+    (此前只推缺数据的);2026-09-10 收敛为**只推 12 小时内没有快照的**
+    (`amz_source.latest_seen`,与审核链补采同一口径、同一出处):审核 18:10
+    刚刷过的品 20:00 不再采一遍,既省配额,也让 slow_hash 不会在审核与上架
+    之间被翻成 pending。
+    批次名 `listing_gap_<北京时间戳>`(此前按日界):同一天再跑不撞名 —— 日界名
+    会让新增候选撞名 409 被"沿用既有批次",一个都刷不到。防重靠新鲜度判据,
+    不靠名字;409 分支只保留「上一次推送其实成功了」的安全重试语义。
+    最快形态(不切邮编不截图);按批摄取后主链续走。
     推送失败只告警不阻塞上架:有数据的行用现值,缺数据的照旧跳过不写终态。
     """
     if not want:
         return None, []
-    day = datetime.now(kpi.CN_TZ).strftime("%Y%m%d")
-    name = f"listing_gap_{day}"
+    seen = amz_source.latest_seen(want)
+    stale = [a for a in want if not seen[a].fresh]
+    n_fresh = len(want) - len(stale)
+    fresh_note = (f"{n_fresh} 个 {amz_source.SNAPSHOT_FRESH_HOURS} 小时内采过、不重刷"
+                  if n_fresh else "")
+    if not stale:
+        return (f"  候选 {len(want)} 个 ASIN 都在 "
+                f"{amz_source.SNAPSHOT_FRESH_HOURS} 小时内采过,本轮不推采集"), []
+    name = f"listing_gap_{datetime.now(kpi.CN_TZ).strftime('%Y%m%dT%H%M%S')}"
     if not execute:
-        return (f"  [DRY-RUN] 候选 {len(want)} 个 ASIN,"
-                f"真跑时将推采集批次 {name} 刷新"), []
+        return (f"  [DRY-RUN] 候选 {len(want)} 个 ASIN"
+                f"{'(' + fresh_note + ')' if fresh_note else ''},"
+                f"真跑时将推采集批次 {name} 刷新 {len(stale)} 个"), []
     # 2026-08-18 所有者定稿同轮闭环之后,这批采集**本侧在等**(下游 20 分钟
     # 窗口),所以:①落 ops.scrape_batches 台账(check_open/监控能圈到它);
     # ②插队(与 audit_gap 同一条时间账:不插队几乎注定等不到)。此前
     # "list_new 补采不插队"的口径随"本轮跳过"语义一并作废。
     try:
-        r = scraper.submit_batch(name, want)
+        r = scraper.submit_batch(name, stale)
         bid = r.get("batch_id")
-        scrape_batches.record(name, bid, len(want), "pushed",
+        scrape_batches.record(name, bid, len(stale), "pushed",
                               f"list_new 同轮闭环 inserted={r.get('inserted')}")
-        note = (f"  候选 {len(want)} 个 ASIN 已推采集刷新"
-                f"(批次 {name},入库 {r.get('inserted')})"
+        note = (f"  候选 {len(want)} 个 ASIN:推采集刷新 {len(stale)} 个"
+                f"(批次 {name},入库 {r.get('inserted')}"
+                f"{';' + fresh_note if fresh_note else ''})"
                 + ("" if scrape_batches.prioritize(name, bid)
                    else ",⚠ 插队没成功(按常规优先级采,可能等不到)"))
         return note, [name]
     except scraper.BatchExistsError as e:
-        scrape_batches.record(name, e.batch_id, len(want), "pushed",
-                              "同日已推,沿用既有批次")
+        scrape_batches.record(name, e.batch_id, len(stale), "pushed",
+                              "撞名 409:上一次推送其实成功了,沿用")
         scrape_batches.prioritize(name, e.batch_id)
-        return (f"  候选 {len(want)} 个 ASIN:今日批次 {name} 已推过,"
-                f"沿用既有批次接着等(本轮新增候选刷不到,用库中现值)"), [name]
+        return (f"  候选 {len(want)} 个 ASIN:批次 {name} 采集侧已有同名"
+                f"(上一次推送其实成功了),接着等它"), [name]
     except Exception as e:
         logger.warning("推采集失败(不阻塞上架,有数据的行用现值): %s", e)
-        scrape_batches.record(name, None, len(want), "failed", str(e)[:200])
+        scrape_batches.record(name, None, len(stale), "failed", str(e)[:200])
         return f"  ⚠ 候选 {len(want)} 个 ASIN 推采集刷新失败:{e}", []
 
 
@@ -804,7 +825,7 @@ MAX_LIST_ATTEMPTS = 3       # 同 (店铺,身份键) 自动重上次数上限(�
 # psycopg3 不支持 `(a,b) IN %s` 传元组序列(psycopg2 老写法),用 unnest 配对。
 # 计数键是 (店铺, **身份键**):切码后按裸 SKU 数每次新码 count 恒 0 ⇒ FAILED
 # 无限重试(烧 UPC、烧 MP_ITEM 配额,不报错)。
-# **代际口径**(LATERAL 那段):
+# **代际口径**(g 那段):
 #   · 无弃码事件 ⇒ g.since IS NULL ⇒ 谓词恒真 ⇒ 退化成今天的**跨码累计**;
 #   · 有弃码事件 ⇒ 只数最近一次弃码之后的提交(换了码就重新给三次)。
 # 认弃码事件读的是 abandon 自己写进 detail 的 source_key,**不是
@@ -812,29 +833,75 @@ MAX_LIST_ATTEMPTS = 3       # 同 (店铺,身份键) 自动重上次数上限(�
 # 0b 未合」的窗口里恒为 NULL ⇒ 代际过滤永不命中)。
 # 代际**上限**(同 (store, source_type, source_key) 弃码行数 ≥ 阈值即拦)属批次 2。
 # ⚠ 参数全部具名:psycopg3 不许位置占位符与具名占位符混用。
+# ⚠ 最近一次弃码**整批聚合一次**(g CTE,走 product_events_event_idx),不许写回逐候选
+#   的 LATERAL:那版每个 (feed 行 × 候选) 都按 store 把该店整段事件史(几百万行的账本里
+#   该店那一截)扫一遍 —— 与 2026-09-26 实际结果卡死日报链、2026-08-14
+#   audit_listing_conflicts 挂死是同一个形状。FAILED 行只增不减,候选越积越多。
 _SQL_ATTEMPTS = """
+WITH t AS (
+    SELECT * FROM unnest(%(stores)s::text[], %(asins)s::text[]) AS t(store, asin)
+),
+g AS (
+    SELECT e.store, e.detail ->> 'source_key' AS asin, max(occurred_at) AS since
+    FROM catalog.product_events e
+    WHERE e.event = %(abandoned)s
+      AND e.store = ANY(%(stores)s::text[])
+    GROUP BY 1, 2
+)
 SELECT t.store, t.asin, count(*)
 FROM ops.feed_items f
 LEFT JOIN catalog.listing_sources ls
   ON ls.store = f.store AND ls.sku = f.sku AND ls.source_type = 'amz'
-JOIN unnest(%(stores)s::text[], %(asins)s::text[]) AS t(store, asin)
-  ON f.store = t.store AND coalesce(ls.source_key, f.sku) = t.asin
-LEFT JOIN LATERAL (
-    SELECT max(occurred_at) AS since
-    FROM catalog.product_events e
-    WHERE e.store = t.store
-      AND e.event = %(abandoned)s
-      AND e.detail ->> 'source_key' = t.asin
-) g ON true
+JOIN t ON f.store = t.store AND coalesce(ls.source_key, f.sku) = t.asin
+LEFT JOIN g ON g.store = t.store AND g.asin = t.asin
 WHERE f.feed_type = 'MP_ITEM'
   AND (g.since IS NULL OR f.submitted_at > g.since)
 GROUP BY t.store, t.asin
 """
 
 
-def _retry_rows(rows: list[dict], verdicts: dict
+# 最近一次 list_new 上架提交失败、且报错里有「不是有效字段」的 (店铺, 身份键)。
+# 给 `-p requeue_invalid_field=1` 用(一次性放行,所有者 2026-10-24):这一类
+# 是**我们自己的映射缺陷**(数组元素子字段名靠 LLM 猜,见 mp_mapper._field_block
+# 与 mp_conform.fix_array_items),同一载荷重发必然同拒,三次重试被白白烧光。
+# 缺陷修好后这批行再给一轮;只认「最近一次」失败 —— 放行后若换成别的错误,
+# 下一轮就不再命中,不会变成无限重试。身份键口径与 _SQL_ATTEMPTS 相同。
+# ⚠ LIKE 的 % 在 psycopg 具名参数 SQL 里要写成 %%。
+_SQL_LAST_INVALID_FIELD = """
+WITH t AS (
+    SELECT * FROM unnest(%(stores)s::text[], %(asins)s::text[]) AS t(store, asin)
+),
+last AS (
+    SELECT DISTINCT ON (t.store, t.asin) t.store, t.asin, f.feed_id, f.sku, f.status
+    FROM ops.feed_items f
+    LEFT JOIN catalog.listing_sources ls
+      ON ls.store = f.store AND ls.sku = f.sku AND ls.source_type = 'amz'
+    JOIN t ON f.store = t.store AND coalesce(ls.source_key, f.sku) = t.asin
+    WHERE f.feed_type = 'MP_ITEM' AND f.workflow = 'list_new'
+    ORDER BY t.store, t.asin, f.submitted_at DESC
+)
+SELECT l.store, l.asin
+FROM last l
+WHERE l.status = 'failed'
+  AND EXISTS (SELECT 1 FROM ops.feed_item_errors x
+              WHERE x.feed_id = l.feed_id AND x.sku = l.sku
+                AND x.description LIKE '%%is not a valid field%%')
+"""
+
+
+def _drop_dup_retry(fresh: list[dict], retry: list[dict]) -> list[dict]:
+    """输入:新行队列 + 重试队列 → 输出:去掉已在新行队列里的重试行(按表格行号)。"""
+    in_fresh = {r["rownum"] for r in fresh}
+    return [r for r in retry if r["rownum"] not in in_fresh]
+
+
+def _retry_rows(rows: list[dict], verdicts: dict,
+                requeue_invalid_field: bool = False
                 ) -> tuple[list[dict], list[tuple[str, str]]]:
-    """输入:上架表全部行 → 输出:(可重试行, 已达上限行)。
+    """输入:上架表全部行(+ 是否一次性放行「不是有效字段」类)→ 输出:(可重试行, 已达上限行)。
+
+    `requeue_invalid_field=True`:已达上限、但最近一次失败是「不是有效字段」的行
+    再给一轮(见 _SQL_LAST_INVALID_FIELD),这些行带 `_requeued=True`。
 
     O=FAILED 的行要**重新排队**:失败原因多半是可修的(UPC 撞库领新号即可、
     字段问题改完 mapper 即可),旧系统靠 main 看 N=DATA_ERROR 接回重试。
@@ -856,14 +923,28 @@ def _retry_rows(rows: list[dict], verdicts: dict
                      "asins": [r["asin"] for r in cand],
                      "abandoned": product_events.SKU_ABANDONED})
         tried = {(s, k): int(n) for s, k, n in cur.fetchall()}
+        over = [r for r in cand
+                if tried.get((r["store"], r["asin"]), 0) >= MAX_LIST_ATTEMPTS]
+        release: set = set()
+        if requeue_invalid_field and over:
+            cur.execute(_SQL_LAST_INVALID_FIELD,
+                        {"stores": [r["store"] for r in over],
+                         "asins": [r["asin"] for r in over]})
+            release = {(s, k) for s, k in cur.fetchall()}
     retry, exhausted = [], []
     for r in cand:
-        if tried.get((r["store"], r["asin"]), 0) >= MAX_LIST_ATTEMPTS:
-            exhausted.append((r["store"], r["asin"]))
-            continue
+        key = (r["store"], r["asin"])
+        requeued = False
+        if tried.get(key, 0) >= MAX_LIST_ATTEMPTS:
+            if key not in release:
+                exhausted.append(key)
+                continue
+            requeued = True
         # 重新排队:清掉上一轮的 feedid/结果,让主链当新行处理
-        retry.append({**_with_pt(r, verdicts),
-                      "feed_id": "", "listed": "", "list_result": ""})
+        row = {**_with_pt(r, verdicts), "feed_id": "", "listed": "", "list_result": ""}
+        if requeued:
+            row["_requeued"] = True
+        retry.append(row)
     return retry, exhausted
 
 
@@ -874,12 +955,14 @@ def _retry_rows(rows: list[dict], verdicts: dict
 # conventions §九)。
 _FAMILY_LISTED_SQL = """
 SELECT w.sku, w.variant_group_id,
-       coalesce(w.variant_group_info->>'isPrimary', '') AS is_primary
+       coalesce(w.variant_group_info->>'isPrimary', '') AS is_primary,
+       w.variant_group_info->'groupingAttributes' AS grouping
 FROM catalog.walmart_items w
 LEFT JOIN catalog.listing_sources ls
   ON ls.store = w.store AND ls.sku = w.sku AND ls.source_type = 'amz'
 WHERE w.store = %(store)s AND w.missing_since IS NULL
   AND coalesce(ls.source_key, w.sku) = ANY(%(asins)s::text[])
+ORDER BY w.sku
 """
 
 
@@ -899,24 +982,76 @@ def _variant_plan(conn, store: str, r: dict, spec) -> dict:
     p = r.get("_p") or {}
     fam = variant_group.parse_family(p.get("variation_asins"), r["asin"])
     gid, has_primary = "", False
+    listed: list[tuple[str, object]] = []
     if store and len(fam) > 1:
         try:
             with conn.cursor() as cur:
                 cur.execute(_FAMILY_LISTED_SQL,
                             {"store": store, "asins": [a for a in fam
                                                        if a != r["asin"]]})
-                for _sku, g, prim in cur.fetchall():
-                    gid = gid or (str(g) if g else "")
+                fetched = cur.fetchall()
+                carriers = collections.Counter(str(g) for _s, g, *_ in fetched if g)
+                for sku_, g, prim, grouping in fetched:
+                    if not g or (str(g) == str(sku_) and carriers[str(g)] == 1):
+                        # 单品(含 spec 必填三件套时 mp_conform 用自己 SKU 占位的
+                        # 那种组号)不是变体组:不提供组号、不算主变体、不参与撞值。
+                        # 组号等于自己 SKU、但还有别的兄弟挂在这个号上 = 早年以它
+                        # 为锚建起来的真组,照常算(对抗审查复核)
+                        continue
+                    gid = gid or str(g)
                     has_primary = has_primary or str(prim).lower() in ("yes", "true")
+                    listed.append((str(g), grouping))
         except Exception as e:      # noqa: BLE001
             logger.warning("%s 查同族在架信息失败(按本店无同族处理): %s",
                            r["asin"], e)
     props = (spec or {}).get("properties") or {}
     enum = mp_conform.variant_attr_enum(props)
-    return variant_group.plan(
+    plan = variant_group.plan(
         r["asin"], p.get("variant_attributes"), p.get("variation_asins"),
         p.get("parent_asin"), enum,
         existing_group_id=gid, family_has_primary=has_primary)
+    # 在架兄弟已经占了哪些取值组合(_drop_dup_combos 拿它判撞值)。取本族**全部**
+    # 真变体组的并集:真正进哪个组由发号登记表定(mint_group_code ①),与这里查到
+    # 的第一个组号未必一致;并集只会多拦不会漏拦
+    plan["listed_combos"] = [
+        c for c in (_combo_key(a.get("value") for a in grouping
+                               if isinstance(a, dict))
+                    for _g, grouping in listed if isinstance(grouping, list))
+        if c]
+    return plan
+
+
+_ZERO_FRACTION_RE = re.compile(r"([+-]?(?:0|[1-9]\d*))\.0+")
+
+
+def _norm_variant_value(v) -> str:
+    """输入:一个变体取值(亚马逊原串 / 一致化后的值 / 沃尔玛回传值)→ 输出:比较用的串。
+
+    去空白、不分大小写;array 型属性一致化后包了一层 → 拆开;整数值统一成整数串
+    (一致化把 '2 Pack' 抽成 2,沃尔玛回传可能是 2 / 2.0 / '2')。
+    """
+    if isinstance(v, list) and len(v) == 1:
+        v = v[0]
+    if isinstance(v, bool):
+        return str(v).casefold()
+    if isinstance(v, (int, float)) and float(v).is_integer():
+        return str(int(v))
+    s = str(v).strip().casefold()
+    # 只把 '2.0' 这种写法归成 '2';'00' / '0' / '000' 是女装三个不同尺码,
+    # '07'、'+2'、'1e3' 也都原样(对抗审查复核:float() 一刀切会把它们并掉)
+    m = _ZERO_FRACTION_RE.fullmatch(s)
+    return m.group(1) if m else s
+
+
+def _combo_key(values) -> tuple:
+    """输入:一个成员声明的变体取值 → 输出:比较用的取值多重集(排序元组)。
+
+    只比**值不比属性名**:在架兄弟的取值来自沃尔玛回传的 groupingAttributes,属性名
+    是沃尔玛内部名(color 回来叫 actual_color),与我们发的名字对不上,值是原样回来的。
+    保留重复(color=Natural、pattern=Natural 是两个值,不并成一个)。
+    """
+    return tuple(sorted(v for v in (_norm_variant_value(x) for x in values
+                                    if x is not None) if v))
 
 
 def _plan_variants(ready: list[dict], n_var: dict) -> None:
@@ -951,13 +1086,14 @@ def _plan_variants(ready: list[dict], n_var: dict) -> None:
                 r["_vplan"] = None
     _drop_degenerate_dims(ready)
     _remap_unmapped_dims(ready)
+    _drop_dup_combos(ready)
     _dedupe_primary(ready)
     for r in ready:
         vp = r.get("_vplan")
         if not vp:
             continue
         n_var[vp["code"]] += 1
-        if len(vp.get("attr_pairs") or ()) > 1:
+        if vp.get("mode") == "variant" and len(vp.get("attr_pairs") or ()) > 1:
             # 多维发出的行数:这一栏为 0 而库里明明有 color+size 的家族,
             # 就是多维那条链没生效(2026-08-17 补齐后的验收点)
             n_var["其中多维"] += 1
@@ -999,6 +1135,12 @@ def _drop_degenerate_dims(ready: list[dict]) -> None:
         if len(rows) < 2:
             continue                     # 一条判不出组内差异,不动
         names = [n for n, _ in rows[0]["_vplan"]["attr_pairs"]]
+        if any(len(c) >= len(names) for r in rows
+               for c in (r["_vplan"].get("listed_combos") or ())):
+            # 本轮只是组的一部分:在架兄弟声明了不少于本轮的维度,本轮全同 ≠ 组内全同
+            # (在架 Red/King、Blue/King,本轮 Red/Queen、Blue/Queen —— 剔了 size 就
+            # 撞上在架兄弟)。真撞值交给 _drop_dup_combos(2026-10-25 对抗审查)
+            continue
         for name in names:
             vals = {str(dict(r["_vplan"]["attr_pairs"]).get(name))
                     for r in rows if name in dict(r["_vplan"]["attr_pairs"])}
@@ -1073,13 +1215,20 @@ def _remap_unmapped_dims(ready: list[dict]) -> None:
             if not enum:
                 continue
             used = {n for n, _ in (rows[0]["_vplan"].get("attr_pairs") or ())}
+            # 在架兄弟声明的维度比本轮映上的多 ⇒ 本轮只是组的一部分,映不上的那维在组里
+            # 很可能是有差异的(早先多成员那一轮靠重映射映上了):本轮取值全同不能当没
+            # 差异,只看见 1 个成员也照样问(同 PT 同维度同枚举走 llm_cache,一般命中)。
+            # 不这样做,剩下的维度就成了在架组合的子集,被 _drop_dup_combos 判撞
+            wider = any(len(c) > len(used) for r in rows
+                        for c in (r["_vplan"].get("listed_combos") or ()))
             raw = {r["asin"]: variant_group.parse_attrs(
                 (r.get("_p") or {}).get("variant_attributes")) for r in rows}
             for dim in sorted(set(rows[0]["_vplan"]["unmapped_dims"])):
                 values = {a: v[dim] for a, v in raw.items() if dim in v}
                 if len(values) < len(rows):
                     continue            # 有成员没这个维度,不是整组的共同维度
-                if len(rows) > 1 and len({str(v) for v in values.values()}) < 2:
+                if (len(rows) > 1 and not wider
+                        and len({str(v) for v in values.values()}) < 2):
                     _mark(rows, "degenerate_dims", dim)
                     logger.info("变体家族 %s 的 %s 取值全同,不送重映射", fkey, dim)
                     continue
@@ -1090,7 +1239,7 @@ def _remap_unmapped_dims(ready: list[dict]) -> None:
                 # 头注的事故说明),而这里的异常**没有 except 兜着**,会一路
                 # 冒到 run() 让整条 list_new 失败(dry-run 也一样)
                 got = variant_remap.hardcoded(pt, dim, values, enum)
-                if not got and len(rows) > 1:
+                if not got and (len(rows) > 1 or wider):
                     if conn is None:
                         conn = stack.enter_context(db.pg_conn())
                     got = variant_remap.llm_remap(conn, pt, dim, values, enum)
@@ -1151,6 +1300,70 @@ def _mark(rows: list[dict], field: str, value: str) -> None:
     for r in rows:
         vp = r["_vplan"]
         r["_vplan"] = {**vp, field: sorted(set(vp.get(field) or ()) | {value})}
+
+
+def _drop_dup_combos(ready: list[dict]) -> None:
+    """输入:带 _vplan 的待提交行 → 输出:无(就地把组内取值组合撞了的成员改按单品)。
+
+    所有者 2026-10-25 定:**同一变体组里每个取值组合只留一条,撞了的改按单品上架**
+    (不进组,商品照常上)。起因是 Bed Runners:沃尔玛这个 PT 的变体属性只有
+    character/color/multipackQuantity/pattern/theme,没有尺寸 —— 亚马逊 color×size
+    的家族剔掉 size 后,同色不同尺寸在沃尔玛变体选择里一模一样(组 GP4GVR4B42EB
+    在架 Blue Flora 3 条、Red Flora 2 条;全店 860 个组 1576 个重复成员,存量所有者
+    定了先不动)。`_drop_degenerate_dims` 只管「某维度组内全同」,管不到这种「剩下
+    的组合撞了」。
+
+    撞值按**发出去的值**比(`mp_conform.variant_sent_pairs`:剔掉 PT 不认的属性、
+    '2 Pack' 抽成 2;一个都不剩的行一致化时本来就退单品,不占也不撞):
+      · 与**在架兄弟**比值的多重集(沃尔玛回传的属性名与我们的对不上),相同或一方
+        包含另一方即撞 —— 包含也算:在架兄弟声明了 color+尺寸、新成员这轮只映上
+        color 时,它在组里同样分不出来;
+      · 与**本轮同族**比 (属性名, 值) 对,同样相同或包含即撞;同一 ASIN 在表上贴了
+        两行时不算自己撞自己。
+    本轮同族维度多的先、同维度按 ASIN 字母序先到先留(重跑结果不漂;缺维度的那条
+    不会把维度齐全的兄弟挤出去)。必须跑在 `_dedupe_primary` 之前:被改成单品的行
+    不能再占主变体名额。
+    已知边界(所有者知情,不补):① 同一天先后两次上架,前一次刚提交、还没被
+    catalog_sync 收进 walmart_items 的兄弟看不见(组号已登记,取值没地方查);
+    ② 先到先留的那条若在预备期掉队(标题不足/必填缺失/没领到 UPC)或被沃尔玛拒,
+    被它挤下的兄弟仍按单品上,不回补。
+    """
+    by_family: dict[tuple, list[dict]] = {}
+    for r in ready:
+        vp = r.get("_vplan")
+        if vp and vp.get("mode") == "variant" and vp.get("attr_pairs"):
+            by_family.setdefault((r.get("store"), vp.get("family_key")),
+                                 []).append(r)
+    for (store, fkey), rows in sorted(by_family.items(),
+                                      key=lambda kv: (str(kv[0][0]),
+                                                      str(kv[0][1]))):
+        listed = [collections.Counter(c) for r in rows
+                  for c in (r["_vplan"].get("listed_combos") or ()) if c]
+        cand = []
+        for r in rows:
+            props = (pt_spec.load_pt(r.get("product_type") or "") or {}
+                     ).get("properties") or {}
+            sent, _ = mp_conform.variant_sent_pairs(props, r["_vplan"]["attr_pairs"])
+            cand.append((r, frozenset((n, _norm_variant_value(v)) for n, v in sent)))
+        seen: list[tuple[frozenset, str]] = []
+        for r, pairs in sorted(cand, key=lambda x: (-len(x[1]), x[0]["asin"])):
+            if not pairs:
+                continue
+            vals = collections.Counter(v for _, v in pairs)
+            hit = "在架兄弟" if any(not (vals - c) or not (c - vals)
+                                    for c in listed) else ""
+            hit = hit or next((f"本轮同族 {a}" for p, a in seen
+                               if a != r["asin"] and (pairs <= p or p <= pairs)), "")
+            if not hit:
+                seen.append((pairs, r["asin"]))
+                continue
+            vp = r["_vplan"]
+            shown = ",".join(f"{n}={v}" for n, v in vp["attr_pairs"])
+            logger.warning("变体家族 %s(%s)%s 的取值 %s 与%s撞了,改按单品上架",
+                           fkey, store, r["asin"], shown, hit)
+            r["_vplan"] = {**vp, "mode": "single", "code": "dup_combo",
+                           "is_primary": False,
+                           "reason": f"组内取值 {shown} 与{hit}撞了,按单品上架"}
 
 
 def _dedupe_primary(ready: list[dict]) -> None:
@@ -1246,7 +1459,9 @@ def _spec_precheck(ready: list[dict]) -> str:
             orderable = mp_mapper.build_orderable(
                 ph, _UPC_PLACEHOLDER, r["_price"], r["_qty"], "0",
                 pt=r["product_type"], product=r["_p"], llm_fields=llm_o)
-            vp = _variant_plan(conn, r.get("store") or "", r, spec)
+            # 用 _plan_variants 定下来的那份(剔全同维度/重映射/撞值退单品/主变体去重
+            # 都在里面),与真跑 conform 收到的同一份;不在这里重算
+            vp = r.get("_vplan")
             if vp and vp.get("mode") == "variant" and not vp.get("group_id"):
                 # 组号真跑时才发(mint_group_code 是写库函数,空跑不许调),这里
                 # 只给载荷一个形态合法的占位串走完一致化。**只填副本**,
@@ -1343,13 +1558,14 @@ def _llm_cost_lines(items: int = 0) -> list[str]:
 
 
 class _GateCtx(NamedTuple):
-    """两道闸共用的只读上下文:库侧快照 + 三张按店配置表 + 在册凭证。"""
+    """两道闸共用的只读上下文:库侧快照 + 按店配置(限额表各列)+ 在册凭证。"""
     state: _GateState           # _load_gate_state() 的库侧快照
     stores_by_name: dict        # 店名 → 凭证(不在里面 = 凭证缺失,整店跳过)
     quota: dict                 # 店 → 限额表「上架限制」(读不到按 999 不限)
     mults: dict                 # 店 → 四区间倍率(services/store_limits)
     lead_caps: dict             # 店 → 「配送时长限制」上限天数
     store_chs: dict             # 店 → 「配送限制」渠道(没标=不限)
+    stock_caps: dict            # 店 → 「最大库存」N(没设=不在字典里)
 
 
 class _StoreGate(NamedTuple):
@@ -1374,7 +1590,7 @@ def _gate_by_store(rows: list[dict], ctx: _GateCtx) -> _StoreGate:
     """输入:待上架行 + 闸门上下文 → 输出:`_StoreGate`(候选行/理由/计数/配额/报警/摘要行)。
 
     闸门链 ①③④ 的按店那半边:凭证 → 非 ACTIVE 店 → PT spec → 风控 →
-    本店去重 → 产品占用 → ASIN 黑名单 →(不明消失史只报警)。
+    本店去重 → 退役冷却 → ASIN 黑名单 →(不明消失史只报警)。
     **判据顺序即业务语义,逐条不许挪**(顺序改了 N 列理由就换一个,
     运营看到的"为什么没上"跟着变)。
 
@@ -1409,11 +1625,8 @@ def _gate_by_store(rows: list[dict], ctx: _GateCtx) -> _StoreGate:
             continue
         allow_by_store[store_name] = max(0, ctx.quota.get(store_name, 999)
                                          - st.today_used.get(store_name, 0))
-        # 规划外店(谭总系)**不受产品/品牌占用管**(所有者定稿 2026-08-15
-        # 「既不占用、也不拦别人」,2026-08-19 生产实证补全行侧方向)。
-        # 去重闸对它们照常生效:2026-08-28 起去重是**本店**语义(自己拦自己
-        # 防重复上架),不存在"被别人拦"的问题
-        unplanned = alloc_survey.is_excluded(store_name)
+        # 去重闸对规划外店(谭总系)照常生效:2026-08-28 起去重是**本店**语义
+        # (自己拦自己防重复上架),不存在"被别人拦"的问题
         for r in srows:
             if pt_spec.load_pt(r["product_type"]) is None:
                 counts["no_spec"] += 1
@@ -1426,13 +1639,13 @@ def _gate_by_store(rows: list[dict], ctx: _GateCtx) -> _StoreGate:
                 continue
             if (store_name, r["asin"]) in st.listed_pairs:
                 # 本店已在架(2026-08-28 取消全局去重:只拦同店重复,
-                # 跨店同 ASIN 交给分配链 + 占用闸决定)
+                # 跨店同 ASIN 交给分配链决定)
                 counts["dedup"] += 1
                 reasons.append((r["rownum"], "本店已在架:同店重复上架拦截"))
                 continue
             # ── 退役冷却闸(批次 2):位置就是语义 ──────────────────────────
             # 在去重闸**之后**:已在架的行压根不是"再上架",不该走到这儿;
-            # 在占用/黑名单闸**之前**:那两道问"这个产品该不该由这家店上",
+            # 在黑名单闸**之前**:那一道问"这个产品该不该上",
             # 这一道问"这个 (店, 产品) 现在能不能上"——后者是更硬的时序事实。
             # 命中只写 N 理由**不写终态**(与既有闸门同语义:冷却期满
             # 之后下一轮自动续上)。
@@ -1445,13 +1658,6 @@ def _gate_by_store(rows: list[dict], ctx: _GateCtx) -> _StoreGate:
                 # 后不等冷却就重上,沃尔玛侧那条记录还在,必然再失败一次
                 counts["cooldown"] += 1
                 reasons.append((r["rownum"], "退役冷却中"))
-                continue
-            holder = None if unplanned else st.owned_asin.get(r["asin"])
-            if holder and holder != store_name:
-                # 占用闸:与快照闸的区别是**下架也不释放**——"店没了产品还
-                # 被占着"正是所有者要的语义(§二);同店占用放行(本来就是它的)
-                counts["claimed"] += 1
-                reasons.append((r["rownum"], f"产品占用:已属于 {holder}"))
                 continue
             bl = st.banned.get(r["asin"])
             if bl:
@@ -1475,8 +1681,8 @@ def _gate_by_store(rows: list[dict], ctx: _GateCtx) -> _StoreGate:
 def _gate_by_row(cands: list[dict], products: dict, ctx: _GateCtx) -> _RowGate:
     """输入:按店闸的候选行 + 采集数据 + 闸门上下文 → 输出:`_RowGate`(幸存行/理由/计数/回显)。
 
-    闸门链 ⑤⑥ 的按行那半边:数据源 → 定制品 → 库存三态 → 库存下限 →
-    品牌风控 → 品牌占用 → 产品渠道 → 店铺渠道 → 运费 → 落地价倍率 →
+    闸门链 ⑤⑥ 的按行那半边:数据源 → 定制品 → 库存三态 → 库存门槛与本店最大库存 →
+    品牌风控 → 产品渠道 → 店铺渠道 → 运费 → 落地价倍率 →
     配送时长 → 素材。
     **判据顺序即业务语义,逐条不许挪**(每道闸都假设前面那道已经拦掉了它
     处理不了的形状,例如店铺渠道闸靠"产品渠道未采到"上一行先拦)。
@@ -1515,7 +1721,7 @@ def _gate_by_row(cands: list[dict], products: dict, ctx: _GateCtx) -> _RowGate:
             reasons.append((r["rownum"], "定制品不上架"))
             continue
         # ⚠ 库存三态,**绝不能 or 0 兜底**(契约 3b:None=没采到,0=确实缺货):
-        #   有真值 → 走 MIN_INVENTORY 闸(防亚马逊只剩三两件时上架超卖)
+        #   有真值 → 走门槛与本店最大库存(换算唯一实现 store_limits.stock_for)
         #   无真值 + in_stock → 亚马逊高库存不显示具体数,按保守常量铺货
         #   无真值 + 其余状态 → 不知道有没有货,不上架
         stock = p.get("stock")
@@ -1528,9 +1734,15 @@ def _gate_by_row(cands: list[dict], products: dict, ctx: _GateCtx) -> _RowGate:
                 reasons.append((r["rownum"],
                                 f"库存未知(状态 {p.get('stock_state') or '缺失'})"))
                 continue
-        if stock < amz_source.MIN_INVENTORY:
+        # 门槛决定**上不上**,本店「最大库存」N 决定**上多少**(所有者定稿
+        # 2026-09-25):低于门槛不上架,理由写门槛的值(门槛以后可能调,
+        # 数字跟着常量走);过了门槛,上架数量 = min(亚马逊库存, N)
+        qty, qty_why = store_limits.stock_for(stock,
+                                              ctx.stock_caps.get(store_name))
+        if qty_why == store_limits.QTY_BELOW_MIN:
             counts["filtered"] += 1
-            reasons.append((r["rownum"], f"库存不足:{stock}"))
+            reasons.append((r["rownum"],
+                            f"亚马逊库存不足{amz_source.MIN_INVENTORY}"))
             continue
         # 品牌与制造商两个字段都查(所有者批复 2026-08-12):brand=Generic
         # 而真品牌在 manufacturer 是亚马逊常态,只查 brand 黑名单必漏
@@ -1539,20 +1751,6 @@ def _gate_by_row(cands: list[dict], products: dict, ctx: _GateCtx) -> _RowGate:
         if why:
             counts["risk"] += 1
             reasons.append((r["rownum"], why))
-            continue
-        # 品牌占用闸(A1):品牌排他 ⇒ 同品牌只能在一家店。放在这里而不是
-        # 前面那批闸,是因为品牌要等 amz_source 取回产品数据才知道。
-        # 键与占用侧同一套归一算法(brand_key 唯一出处),否则大小写差一点
-        # 就漏拦;真·无品牌(两字段皆占位符)不参与品牌排他,只受产品占用管
-        bkey = brand_key.brand_key(p.get("brand"), p.get("manufacturer"))
-        # 规划外店(谭总系)不做品牌归属:上架不受品牌占用管(也不占,
-        # load 侧已剔;所有者定稿 2026-08-15,2026-08-19 补全行侧)
-        bholder = (st.owned_brand.get(bkey)
-                   if bkey and not alloc_survey.is_excluded(r["store"])
-                   else None)
-        if bholder and bholder != r["store"]:
-            counts["claimed"] += 1
-            reasons.append((r["rownum"], f"品牌占用:{bkey} 已属于 {bholder}"))
             continue
         # 配送方式决定用哪套区间(FBA 0-30/30-1000 vs FBM 15-80/80-1000)。
         # **未知不猜**(所有者 2026-08-09:这是必须要获取的信息)——猜错一档
@@ -1593,7 +1791,7 @@ def _gate_by_row(cands: list[dict], products: dict, ctx: _GateCtx) -> _RowGate:
             continue
         # 配送时长超限 ⇒ **不上架**(所有者定稿 2026-08-16 走进生产;
         # 此前是"上架但库存写 0")。不上架就不占 UPC、不占配额,比上一个
-        # 卖不动的更省。上限按店读限额表「配送时长限制」,查不到回落 8 天。
+        # 卖不动的更省。上限按店读限额表「配送时长限制」,查不到回落 7 天。
         # **没采到(None)不算超时**——or 0 会把"未知"读成"当天达",方向反了。
         lead_cap = store_limits.cap_for(ctx.lead_caps, store_name,
                                         amz_source.MAX_LEAD_DAYS)
@@ -1611,7 +1809,11 @@ def _gate_by_row(cands: list[dict], products: dict, ctx: _GateCtx) -> _RowGate:
             counts["no_material"] += 1
             reasons.append((r["rownum"], gap))
             continue
-        qty = int(stock)
+        # 上架数量 = 上面 stock_for 的换算结果(亚马逊库存超过 N 时是 N,
+        # 其余是亚马逊原数)。封顶计数放在这里而不是换算处:被后面几道闸拦掉
+        # 的行不算"按上限上架了"(「按 10 铺货」那个计数就是算早了的反例)
+        if qty_why == store_limits.QTY_CAPPED:
+            counts["stock_capped"] += 1
         echo[3] = w_price               # 算出定价的行回显 L 列
         # 发货重量:**解析器说了算**,不是"有没有 attrs.weight 这个键"
         # (2026-09-06 事故后改口)。`shipping_weight_ex` 的归因分桶报进摘要 ——
@@ -1626,8 +1828,18 @@ def _gate_by_row(cands: list[dict], products: dict, ctx: _GateCtx) -> _RowGate:
 
 
 def run(params: dict) -> str:
-    """输入:params(execute/store/check_spec/limit)→ 输出:闸门链与提交摘要。"""
+    """输入:params(execute/store/check_spec/limit/from_csv)→ 输出:闸门链与提交摘要。"""
+    unknown = set(params) - {"execute", "dry_run", "store", "limit", "from_csv",
+                             "check_spec", "gap_wait", "workers",
+                             "submit_jitter_ms", "requeue_invalid_field"}
+    if unknown:
+        raise ValueError(f"list_new 不支持参数:{sorted(unknown)}")
     execute = bool(params.get("execute"))
+    from services import alloc_sheet
+    want = (alloc_sheet.read_fixed_plan(params["from_csv"])
+            if "from_csv" in params else None)
+    if want is not None and (set(params) & {"store", "limit"}):
+        raise ValueError("from_csv 不与 store/limit 混用，清单范围必须明确")
     # 人工上限(试点闸,所有者节奏「一店一品 → 10 个 → 全店」):缺省 None =
     # 与今天逐字一致,只有显式传值才截断。缺省即真跑、一跑就是全店 ready 行
     # 全部抽码 + 提交 MP_ITEM,码已发、UPC 已 used,不可逆 —— 纪律没有默认值
@@ -1641,6 +1853,13 @@ def run(params: dict) -> str:
     # 第一轮起跑抖动(毫秒;0=关)。去同步,不降峰值 —— 见 SUBMIT_JITTER_MS 头注
     jitter_ms = int(params.get("submit_jitter_ms", SUBMIT_JITTER_MS))
     rows = listing_sheet.read_rows()
+    if want is not None:
+        present = {(r["store"], r["asin"]) for r in rows}
+        missing = [(s, a) for a, s in want.items() if (s, a) not in present]
+        if missing:
+            raise ValueError(f"定向清单有 {len(missing)} 行未在上架表找到对应店铺/ASIN，"
+                             f"拒绝提交:{missing[:20]}")
+        rows = [r for r in rows if want.get(r["asin"]) == r["store"]]
     if params.get("store"):
         rows = [r for r in rows if r["store"] == params["store"]]
     # 审核闸**读库不读表**(所有者定稿 2026-08-16)。表里「审核结果」是投影,
@@ -1670,11 +1889,21 @@ def run(params: dict) -> str:
             n_unaudited += 1
             audit_reasons.append(
                 (r["rownum"], f"审核未过:{st or '未审'}(过审后自动续上)"))
-    retry, exhausted = _retry_rows(rows, verdicts)
+    retry, exhausted = _retry_rows(
+        rows, verdicts,
+        requeue_invalid_field=str(params.get("requeue_invalid_field", "")) in ("1", "true"))
+    # open_rows 与 _retry_rows 在「是否上架=No、无 feedid、上架结果=FAILED」的行上
+    # 重叠(heal_unknown 的 FAILED 分支、提交被拒都会留下这种行):两边各收一份 ⇒
+    # 同一 SKU 在同一个 MP_ITEM feed 里发两遍、可能领两个 UPC(2026-10-24 对抗
+    # 审查实证)。保留 fresh 那份,下游不读 listed/feed_id/list_result。
+    retry = _drop_dup_retry(fresh, retry)
+    n_requeued = sum(1 for r in retry if r.get("_requeued"))
     pending = fresh + retry
     mode = "" if execute else "🧪 [DRY-RUN] "
     lines = [f"{mode}上架表 {len(rows)} 行:待上架 {len(pending)}"
-             + (f"(其中重试 {len(retry)})" if retry else "")]
+             + (f"(其中重试 {len(retry)}"
+                + (f",含达上限后一次性放行 {n_requeued}" if n_requeued else "")
+                + ")" if retry else "")]
     if n_unaudited or n_rejected:
         # ⚠ 必须点名:审核闸从"读表「审核结果」"改成"读库"之后,**没审过的行会静默
         # 消失在待上架里**。不说的话表现是"表里明明有几百行却一行也不上"
@@ -1697,20 +1926,22 @@ def run(params: dict) -> str:
 
     # 读取次序与拆函数之前一字不差(闸门状态 → 配额 → 三张按店表 → 凭证)
     ctx = _GateCtx(
-        state=_load_gate_state(),
+        state=_load_gate_state([r["asin"] for r in pending]),
         quota=_load_quota(),
         # 四个区间倍率列与维护链**同一份读取**(services/store_limits):上架价与
         # 维护价两套口径会自己跟自己打架 —— 本链此前另抄了一份 _load_multipliers
         mults=store_limits.price_multipliers(),
         lead_caps=store_limits.lead_day_caps(),     # 按店「配送时长限制」
         store_chs=store_targets.store_channels(),   # 按店「配送限制」(没标=不限)
+        stock_caps=store_limits.stock_caps(),       # 按店「最大库存」(没设=不限)
         stores_by_name={s["name"]: s for s in stores_svc.load_stores()})
     stores_by_name = ctx.stores_by_name
     n = {"inactive": 0, "quota": 0, "no_spec": 0, "risk": 0, "dedup": 0,
          "cooldown": 0,
-         "blacklist": 0, "claimed": 0, "no_data": 0, "filtered": 0,
+         "blacklist": 0, "no_data": 0, "filtered": 0,
          "no_upc": 0, "stock_assumed": 0, "invalid": 0,
          "lead_days": 0, "no_material": 0, "channel": 0, "custom": 0,
+         "stock_capped": 0,
          # 重量兜底按**归因**分桶(键 = "wt_" + mp_mapper 的归因词);
          # 只报非零的那几桶,口径见 gate_line 里的重量段
          **{f"wt_{r}": 0 for r in mp_mapper.WEIGHT_REASONS if r != "parsed"}}
@@ -1728,9 +1959,9 @@ def run(params: dict) -> str:
     for k, v in sg.counts.items():
         n[k] += v
 
-    # 上架必须用当天最新数据(所有者定稿 2026-08-19):**全部候选**先推采集
-    # 刷新(不再只推缺数据的),等窗口 + 按批摄取之后才取数定价。日界批次名
-    # 天然防重:当天第二轮撞名沿用(新增候选那轮刷不到,用库中现值,次日续)。
+    # 上架必须用当天最新数据(所有者定稿 2026-08-19;2026-09-10 收敛为
+    # 「12 小时内采过的不再刷」):候选里快照过旧的先推采集刷新,等窗口 +
+    # 按批摄取之后才取数定价。批次名按时间戳,防重靠新鲜度判据(见 _push_scrape)。
     all_want = sorted({r["asin"] for r in candidates})
     scrape_note, gap_names = _push_scrape(all_want, execute)
     gap_line = None
@@ -1805,6 +2036,9 @@ def run(params: dict) -> str:
         # 亮出来:这些行的库存不是真值,是保守常量(高库存页面不显示具体数)
         gate_line += (f";库存数未采到按 {amz_source.IN_STOCK_QTY} 铺货"
                       f" {n['stock_assumed']} 行")
+    if n["stock_capped"]:
+        # 设了「最大库存」的店:亚马逊库存超过 N 的行按 N 上架,不是亚马逊原数
+        gate_line += f";按本店最大库存上架 {n['stock_capped']} 行"
     if n_var:
         gate_line += (";变体:" + ",".join(f"{k} {v}" for k, v in
                                           sorted(n_var.items())))

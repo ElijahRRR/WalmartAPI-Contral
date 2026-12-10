@@ -11,6 +11,16 @@ from services import feed_track, listing_sheet
 from workflows import list_new as ln
 
 
+@pytest.fixture(autouse=True)
+def _freshness_without_db(monkeypatch):
+    """`list_new._push_scrape` 2026-09-10 起先查 `amz_source.latest_seen`(读库)。
+    本文件的用例全靠打桩不连库,缺省当"从没采过"(全部过旧 ⇒ 推全部,即 2026-09-10
+    之前的形态);要验新鲜判据的用例自己再打一次桩(后打的赢)。"""
+    monkeypatch.setattr(ln.amz_source, "latest_seen", lambda asins: {
+        a: ln.amz_source.Seen(None, None, False) for a in asins})
+
+
+
 def test_classify_receipt_priority():
     c = listing_sheet.classify_receipt
     # SKU_LOCKED 优先于一切(即使 status=success)
@@ -104,16 +114,47 @@ def test_write_submit_cols_ninth_value_writes_the_sku_column(monkeypatch):
                         lambda s, ups: (sent.extend(ups), len(ups))[1])
     eight = ["标题", "9.9", 3, "19.9", "Yes", "F1", "2026-09-02", ""]
     listing_sheet.write_submit_cols([(2, eight)])
-    assert [r for r, _ in sent] == ["D2:D2", "J2:P2"]      # 标题 + 提交七列
-    assert sent[1][1] == [eight[1:]]
+    # 标题 + 提交七列 + 回执三列(新 feed 在途,同一次清空,见下一个用例)
+    assert [r for r, _ in sent] == ["D2:D2", "J2:S2"]
+    assert sent[1][1] == [eight[1:] + ["", "", ""]]
     sent.clear()
     listing_sheet.write_submit_cols([(3, eight + ["A0X1Y2Z3W4V5"])])
     # SKU 与标题在今天的表里相邻 ⇒ 粘成一段,值仍各归各位
-    assert [r for r, _ in sent] == ["C3:D3", "J3:P3"]
+    assert [r for r, _ in sent] == ["C3:D3", "J3:S3"]
     assert sent[0][1] == [["A0X1Y2Z3W4V5", "标题"]]
     sent.clear()
     listing_sheet.write_submit_cols([(4, eight + [""])])   # 空第 9 值不写
-    assert [r for r, _ in sent] == ["D4:D4", "J4:P4"]
+    assert [r for r, _ in sent] == ["D4:D4", "J4:S4"]
+
+
+def test_write_submit_cols_clears_stale_receipt_when_a_new_feed_goes_out(monkeypatch):
+    """2026-10-24 生产实证(A109黄威威 B0H59WHW42):FAILED 行重排后又提交两次,
+    表上 feedid/上架日期 是第三次的,上架结果/报错/feed查询日期 却还是第一次的
+    (10-04 早于 上架日期 10-06)。反哺器只跟 上架结果 为空/处理中 的行,旧
+    FAILED 挡住了后两次回执。新 feed 在途(Yes / Unknown)时同一次清掉回执三列;
+    提交被拒(No)没有新 feed,回执三列不动。"""
+    sent = []
+    monkeypatch.setattr(feishu, "sheet_write_ranges",
+                        lambda s, ups: (sent.extend(ups), len(ups))[1])
+    lay = listing_sheet.layout()
+    receipt_cols = {lay[f] for f in ("list_result", "list_fail_reason",
+                                     "feed_check_date")}
+
+    def _cols(rng):
+        a, b = (x.rstrip("0123456789") for x in rng.split(":"))
+        return {c for c in receipt_cols if a <= c <= b}
+
+    for listed, clears in (("Yes", True), ("Unknown", True), ("No", False)):
+        sent.clear()
+        listing_sheet.write_submit_cols(
+            [(5, ["", "", "", "", listed, "", "2026-10-24", "x", "S1"])])
+        touched = set().union(*(_cols(r) for r, _ in sent))
+        assert (touched == receipt_cols) is clears, listed
+        if clears:
+            vals = dict(zip(["list_result", "list_fail_reason", "feed_check_date"],
+                            sent[-1][1][0][-3:]))
+            assert vals == {"list_result": "", "list_fail_reason": "",
+                            "feed_check_date": ""}
 
 
 def test_clear_for_relist_never_clears_the_sku_column(monkeypatch):
@@ -237,13 +278,12 @@ def test_list_new_dry_run_gate_chain(monkeypatch):
     ]
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         {"T_OFF"}, {}, {("T1", "B0LISTED01")},
         {"B0BANNED01": ("E", "沃尔玛-知产")},
         {"B0ASIN0002"},                # 不明消失史:放行但报警(第 2 行)
         {"banned_pts": {"BannedPT"}, "brands": set()},
-        {}, {},                        # 占用台账为空 = 占用闸恒放行
-        {}))                           # 退役冷却闸也恒放行
+        {}))                           # 退役冷却闸恒放行
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers", lambda: {})
     monkeypatch.setattr(ln.stores_svc, "load_stores", lambda names=None: [
@@ -441,6 +481,58 @@ def test_failed_rows_requeue_until_cap(monkeypatch):
     assert ln._retry_rows(solo, fake_verdicts(solo)) == ([], [])
 
 
+def test_requeue_invalid_field_releases_only_capped_rows_whose_last_error_matches(
+        monkeypatch):
+    """一次性放行(所有者 2026-10-24):数组子字段映射缺陷修好后,因「不是有效字段」
+    连拒三次而达上限的行再给一轮;别的原因达上限的照旧停手;不传参数行为不变。"""
+    rows = [
+        _sheet_row(2, asin="B0FABRIC01", list_result="FAILED",
+                   feed_id="F1", listed="Yes"),          # 3 次,最近一次=不是有效字段
+        _sheet_row(3, asin="B0OTHER001", list_result="FAILED",
+                   feed_id="F2", listed="Yes"),          # 3 次,别的原因
+        _sheet_row(4, asin="B0RETRY01", list_result="FAILED",
+                   feed_id="F3", listed="Yes"),          # 1 次 → 正常重试
+    ]
+    seen: list = []
+
+    class _Cur:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+        def execute(self, sql, args):
+            seen.append(sql)
+            self.sql = sql
+            if "feed_item_errors" in sql:
+                assert "%%is not a valid field%%" in sql    # psycopg 具名参数里 % 要转义
+                assert "f.workflow = 'list_new'" in sql
+                assert set(args) == {"stores", "asins"}
+                assert sorted(args["asins"]) == ["B0FABRIC01", "B0OTHER001"]
+
+        def fetchall(self):
+            if "feed_item_errors" in self.sql:
+                return [("T1", "B0FABRIC01")]
+            return [("T1", "B0FABRIC01", 3), ("T1", "B0OTHER001", 3),
+                    ("T1", "B0RETRY01", 1)]
+
+    class _Conn:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def cursor(self): return _Cur()
+
+    monkeypatch.setattr(ln.db, "pg_conn", lambda: _Conn())
+    retry, exhausted = ln._retry_rows(rows, fake_verdicts(rows),
+                                      requeue_invalid_field=True)
+    assert sorted(r["asin"] for r in retry) == ["B0FABRIC01", "B0RETRY01"]
+    assert [r["asin"] for r in retry if r.get("_requeued")] == ["B0FABRIC01"]
+    assert exhausted == [("T1", "B0OTHER001")]
+    # 不传参数:不查报错表,两条达上限的都停手(与改动前逐字相同)
+    seen.clear()
+    retry, exhausted = ln._retry_rows(rows, fake_verdicts(rows))
+    assert [r["asin"] for r in retry] == ["B0RETRY01"]
+    assert sorted(exhausted) == [("T1", "B0FABRIC01"), ("T1", "B0OTHER001")]
+    assert not any("feed_item_errors" in s for s in seen)
+
+
 def test_list_new_skips_when_shipping_missing(monkeypatch):
     """运费没采到 ⇒ 落地价算不出来 ⇒ 不上架(所有者定稿 2026-08-10)。
 
@@ -457,9 +549,9 @@ def test_list_new_skips_when_shipping_missing(monkeypatch):
     }
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers",
@@ -490,9 +582,9 @@ def test_lead_cap_uses_this_rows_store_not_the_last_one(monkeypatch):
                 "B0SLOWISH2": {**base, "asin": "B0SLOWISH2", "lead_days": 10}}
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers",
@@ -535,9 +627,9 @@ def test_store_channel_gate(monkeypatch):
     }
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers", lambda: {
@@ -571,9 +663,9 @@ def test_silent_buckets_now_write_reasons(monkeypatch):
             _sheet_row(5, store="T_OFF")]                    # 非 ACTIVE 店
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         {"T_OFF"}, {}, set(), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers", lambda: {})
@@ -604,9 +696,9 @@ def test_custom_product_gate(monkeypatch):
     }
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers",
@@ -626,16 +718,16 @@ def test_custom_product_gate(monkeypatch):
 def test_other_stores_presence_no_longer_blocks_listing(monkeypatch):
     """取消全局去重(所有者定稿 2026-08-28)的正面钉死:该 ASIN 在**别的店**
     在架(含死档案行)不再拦本店上架 —— 2026-08-28 事件里任何店的退市档案
-    都会把 ASIN 对全船队封死,这正是要拆掉的那半边。跨店纪律归占用闸。"""
+    都会把 ASIN 对全船队封死,这正是要拆掉的那半边。跨店纪律归分配链(2026-11-25 占用闸已撤)。"""
     rows = [_sheet_row(rownum=2, store="T1", asin="B0FREE0001")]
     base = {"title": "T", "price": 20.0, "stock": 50, "shipping": 3.0,
             "stock_state": "in_stock", "lead_days": 2, "channel": "FBM"}
     products = {"B0FREE0001": {**base, "asin": "B0FREE0001"}}
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, {("A109", "B0FREE0001"), ("A102", "B0FREE0001")},
-        {}, set(), {"banned_pts": set(), "brands": set()}, {}, {},
+        {}, set(), {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers",
@@ -667,9 +759,9 @@ def test_quota_slices_after_filters(monkeypatch):
                 "B0GOODONE2": {**base, "asin": "B0GOODONE2", "stock": 50}}
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {"T1": 1})
     monkeypatch.setattr(ln.store_limits, "price_multipliers",
@@ -680,7 +772,8 @@ def test_quota_slices_after_filters(monkeypatch):
     monkeypatch.setattr(ln.amz_source, "fetch_products", lambda a: products)
 
     out = ln.run({"execute": False})
-    assert "库存不足:1" in out
+    # 理由文案(所有者定稿 2026-09-25):写门槛的值,数字跟着常量走
+    assert f"第2行:亚马逊库存不足{ln.amz_source.MIN_INVENTORY}" in out
     assert "共 1 行将进入" in out
     assert "B0GOODONE1" in out           # 幸存者顶上配额位(旧写法这里是 0 行)
     assert "超配额 1" in out             # 超额的是第二个幸存者,不是被淘汰行
@@ -716,9 +809,9 @@ def test_material_gate_drops_before_llm_and_quota(monkeypatch):
                            "productSecondaryImageURL": {"minItems": 2}}}
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers",
@@ -734,8 +827,11 @@ def test_material_gate_drops_before_llm_and_quota(monkeypatch):
     assert "共 1 行将进入" in out         # 只有素材齐全那行进预备期
 
 
-def test_push_scrape_daily_dedup(monkeypatch):
-    """缺数据自动推采集(所有者批复 2026-08-12):日界批次名撞名即防重。"""
+def test_push_scrape_skips_fresh_rows_and_names_batches_by_time(monkeypatch):
+    """上架链刷新(2026-09-10 收敛):只推 12 小时内没有快照的候选,判据出自
+    `amz_source.latest_seen`(与审核链同一出处);批次名按时间戳,不按日界 ——
+    日界名会让同日再跑时新增候选撞名 409 推不出去。"""
+    import re
     calls = []
     monkeypatch.setattr(ln.scraper, "submit_batch",
                         lambda name, asins: (calls.append((name, asins)),
@@ -748,19 +844,26 @@ def test_push_scrape_daily_dedup(monkeypatch):
                             (name, status)))
     monkeypatch.setattr(ln.scrape_batches, "prioritize",
                         lambda name, bid: (jumped.append(name), True)[1])
+    fresh = {"B2"}
+    monkeypatch.setattr(ln.amz_source, "latest_seen", lambda asins: {
+        a: ln.amz_source.Seen(None, None, a in fresh) for a in asins})
     note, names = ln._push_scrape(["B1", "B2"], execute=True)
-    assert "已推采集" in note and calls[0][1] == ["B1", "B2"]
-    assert calls[0][0].startswith("listing_gap_")
+    assert "推采集刷新 1 个" in note and calls[0][1] == ["B1"]   # B2 12h 内采过
+    assert "1 个 12 小时内采过、不重刷" in note
+    assert re.fullmatch(r"listing_gap_\d{8}T\d{6}", calls[0][0]), calls[0][0]
     assert names == [calls[0][0]]            # 可等待的批次名交还调用方
     assert booked == [(calls[0][0], "pushed")] and jumped == [calls[0][0]]
+    # 全部新鲜:一个不推、不等
+    note0, names0 = ln._push_scrape(["B2"], execute=True)
+    assert "都在 12 小时内采过" in note0 and names0 == [] and len(calls) == 1
 
     def boom(name, asins):
         raise ln.scraper.BatchExistsError(7, name)
     monkeypatch.setattr(ln.scraper, "submit_batch", boom)
     note2, names2 = ln._push_scrape(["B3"], execute=True)
-    assert "已推过" in note2 and len(names2) == 1   # 撞名沿用既有批次,照样可等
+    assert "已有同名" in note2 and len(names2) == 1   # 409 = 上一次其实推成了,照样可等
     note3, names3 = ln._push_scrape(["B4"], execute=False)   # dry-run 不推
-    assert "DRY-RUN" in note3 and names3 == []
+    assert "DRY-RUN" in note3 and "刷新 1 个" in note3 and names3 == []
     assert ln._push_scrape([], True) == (None, [])
 
 
@@ -846,7 +949,8 @@ def _wire_feed_poll(monkeypatch):
     monkeypatch.setattr(feed_poll, "_REFLECTOR_CHAINS", [
         [("上架表", listing_sheet.sync_from_ledger),
          ("上架表自愈", listing_sheet.heal_unknown)]])
-    monkeypatch.setattr(feed_poll.feed_track, "poll_all", lambda by: "轮询完毕")
+    monkeypatch.setattr(feed_poll.feed_track, "poll_all",
+                        lambda by, execute=True, **_: "轮询完毕")
     monkeypatch.setattr(feed_poll.stores_svc, "load_stores",
                         lambda names=None: [])
     rows = [_sheet_row(2, feed_id="F1", listed="Yes", list_result="处理中",
@@ -905,9 +1009,14 @@ def test_feed_poll_dry_run_writes_nothing_anywhere(monkeypatch):
     `feed_poll --dry-run` 会真的烧号,批次 2 还要往这条路上加不可逆的弃码。
     """
     feed_poll, calls = _wire_feed_poll(monkeypatch)
+    polled = []
+    monkeypatch.setattr(feed_poll.feed_track, "poll_all", lambda by, execute=True, **_: (
+        polled.append(execute), "轮询完毕")[1])
     out = feed_poll.run({"execute": True, "dry_run": True})
     assert calls == {"sheet": [], "abandon": [], "used": [], "released": []}
     assert "[DRY-RUN]" in out and "将弃码 1 个" in out
+    # 2026-09-25 起空跑连台账也不落:轮询本体收到 execute=False
+    assert polled == [False]
 
 
 def test_feed_poll_real_run_still_writes(monkeypatch):
@@ -951,9 +1060,9 @@ def test_fresh_filter_excludes_prohibited(monkeypatch):
             _sheet_row(3)]
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers", lambda: {})
@@ -965,48 +1074,43 @@ def test_fresh_filter_excludes_prohibited(monkeypatch):
     assert "待上架 1" in out          # PROHIBITED 行不领任务
 
 
-def test_claim_gates_block_other_stores_only(monkeypatch):
-    """占用闸:别店占着就拦,自家占着放行,真·无品牌不受品牌排他管。
-
-    与快照闸的分工:快照闸看"现在在不在架",占用闸看"归谁"——商品下架后
-    快照闸失守而占用闸仍在,这正是所有者要的"店没停运就不许别店碰"。
+def test_claims_no_longer_gate_listing(monkeypatch):
+    """占用闸已撤(所有者 2026-11-25:「产品占用和品牌占用已由其他流程做,取消这个
+    限制」):产品/品牌归谁由分配链在写上架表之前把关,行上了上架表就照上。
+    本链不再读 catalog.claims —— 台账里别店占着同一个 ASIN / 同一个品牌也不拦。
     """
-    rows = [
-        _sheet_row(2, asin="B0OWNED001"),                  # 产品被别店占
-        _sheet_row(3, asin="B0MINE0001"),                  # 自家占着 → 放行
-        _sheet_row(4, asin="B0BRANDED1"),                  # 品牌被别店占
-        _sheet_row(5, asin="B0NOBRAND1"),                  # 无品牌 → 不受品牌闸管
-    ]
+    rows = [_sheet_row(2, asin="B0OWNED001"),      # 台账里产品属于别店
+            _sheet_row(3, asin="B0BRANDED1")]      # 台账里品牌属于别店
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    read_claims = []
+    from services import claims
+    monkeypatch.setattr(claims, "load_active",
+                        lambda conn, kind: read_claims.append(kind) or (
+                            {"B0OWNED001": "OTHER"} if kind == claims.PRODUCT
+                            else {"acme": "OTHER"}))
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(), {}, set(),
         {"banned_pts": set(), "brands": set()},
-        {"B0OWNED001": "OTHER", "B0MINE0001": "T1"},        # 产品占用
-        {"acme": "OTHER"},                                  # 品牌占用
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
-    monkeypatch.setattr(ln.store_limits, "price_multipliers", lambda: {})
     monkeypatch.setattr(ln.stores_svc, "load_stores", lambda names=None: [{"name": "T1"}])
     monkeypatch.setattr(ln.pt_spec, "load_pt", lambda pt: {"properties": {}})
     base = {"title": "T", "price": 20.0, "stock": 50, "shipping": 0.0,
             "stock_state": "in_stock", "lead_days": 2, "channel": "FBM"}
     monkeypatch.setattr(ln.amz_source, "fetch_products", lambda asins: {
-        "B0MINE0001": {**base, "asin": "B0MINE0001", "brand": "beta"},
+        "B0OWNED001": {**base, "asin": "B0OWNED001", "brand": "beta"},
         "B0BRANDED1": {**base, "asin": "B0BRANDED1", "brand": "Acme"},
-        "B0NOBRAND1": {**base, "asin": "B0NOBRAND1", "brand": "Generic"},
     })
     monkeypatch.setattr(ln.store_limits, "price_multipliers",
                         lambda: {"T1": {"fbm_range1": "200%"}})
     out = ln.run({"execute": False})
 
-    assert "产品占用:已属于 OTHER" in out          # 别店占的产品被拦
-    assert "品牌占用:acme 已属于 OTHER" in out     # 别店占的品牌被拦
-    # 自家占的产品、以及无品牌(Generic 是占位符,不参与品牌排他)的,
-    # 都要走到待提交——占用闸只拦"别的店占着"的
-    assert "T1 B0MINE0001 定价" in out
-    assert "T1 B0NOBRAND1 定价" in out
+    assert "占用" not in out
+    assert "T1 B0OWNED001 定价" in out and "T1 B0BRANDED1 定价" in out
     assert "共 2 行将进入" in out
+    assert read_claims == []                     # 台账一次都没读
+    assert not hasattr(ln, "claims")             # 连 import 都撤了
 
 
 def test_listed_pairs_cover_every_store_for_self_dedup(monkeypatch):
@@ -1044,9 +1148,8 @@ def test_listed_pairs_cover_every_store_for_self_dedup(monkeypatch):
     monkeypatch.setattr(ln.blacklist, "load_banned_asins", lambda c: {})
     monkeypatch.setattr(ln.risk_gate, "load_gate",
                         lambda c: {"banned_pts": set(), "brands": set()})
-    monkeypatch.setattr(ln.claims, "load_active", lambda c, k: {})
 
-    pairs = ln._load_gate_state().listed_pairs
+    pairs = ln._load_gate_state([]).listed_pairs
     assert ("A085", "B0MINE0001") in pairs
     assert ("谭总4", "B0TANZONG1") in pairs   # 规划外店也进:自己拦自己
     # 集合是对,不是裸 ASIN:别的店在架不构成任何拦截依据
@@ -1129,7 +1232,7 @@ def test_attempts_are_counted_per_store_and_identity_key():
 
 
 def test_attempts_fall_back_to_cross_code_counting_without_an_abandon_event():
-    """没有弃码事件 ⇒ LATERAL 返 NULL ⇒ 谓词恒真 ⇒ 退化成今天的跨码累计。
+    """没有弃码事件 ⇒ g 里没有这一对 ⇒ LEFT JOIN 落 NULL ⇒ 谓词恒真 ⇒ 退化成今天的跨码累计。
 
     这就是本批"零行为变化"在这一处的落点:全库此刻没有任何 sku_abandoned
     事件(abandon 零接线),所以代际过滤一行都不筛。
@@ -1142,7 +1245,17 @@ def test_attempts_only_count_after_the_last_abandon_event():
     q = ln._SQL_ATTEMPTS
     assert "max(occurred_at) AS since" in q
     assert "FROM catalog.product_events e" in q
-    assert "e.store = t.store" in q
+    assert "LEFT JOIN g ON g.store = t.store AND g.asin = t.asin" in q   # 按 (店, 身份键)
+
+
+def test_attempts_aggregate_the_abandon_events_once_not_per_candidate():
+    """最近一次弃码整批聚合一次(g CTE),不许逐候选 LATERAL 探事件账本:
+    逐候选探 = 每行把该店整段事件史扫一遍(2026-09-26 日报链卡死同一个形状)。"""
+    q = " ".join(ln._SQL_ATTEMPTS.split())
+    assert "LATERAL" not in q
+    assert ("g AS ( SELECT e.store, e.detail ->> 'source_key' AS asin, max(occurred_at) AS since"
+            " FROM catalog.product_events e WHERE e.event = %(abandoned)s"
+            " AND e.store = ANY(%(stores)s::text[]) GROUP BY 1, 2 )") in q
 
 
 def test_attempts_generation_filter_reads_the_event_detail_not_the_asin_column():
@@ -1154,7 +1267,7 @@ def test_attempts_generation_filter_reads_the_event_detail_not_the_asin_column()
     事件名走 product_events 常量,不写字面量(registry / 常量唯一出处纪律)。
     """
     q = ln._SQL_ATTEMPTS
-    assert "e.detail ->> 'source_key' = t.asin" in q
+    assert "e.detail ->> 'source_key' AS asin" in q
     assert "coalesce(e.asin, e.sku)" not in q
     assert "%(abandoned)s" in q
     assert ln.product_events.SKU_ABANDONED == "sku_abandoned"
@@ -1306,9 +1419,9 @@ def test_submit_loop_is_cross_store_concurrent(monkeypatch):
 
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers",
@@ -1406,9 +1519,9 @@ def _wire_execute_env(monkeypatch, rows, products):
     monkeypatch.setattr(ln, "SUBMIT_JITTER_MS", 0)
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers",
@@ -1646,8 +1759,9 @@ def test_still_failed_store_is_absent_in_first_line_and_keeps_its_half_work(
 
 
 def test_same_round_scrape_refreshes_all_candidates(monkeypatch):
-    """同轮闭环(2026-08-19 升级:上架必须用当天最新数据):**全部候选**先推
-    采集刷新(不只缺数据的)→ 等窗口 → 按批摄取 → 才取数定价提交。
+    """同轮闭环(2026-08-19 升级:上架必须用当天最新数据;2026-09-10 起
+    `_push_scrape` 内部只推 12 小时内没快照的,这里打桩不管):候选先推
+    采集刷新 → 等窗口 → 按批摄取 → 才取数定价提交。
 
     wait_settled/_ingest_batches 打桩(它们各自有自己的测试),这里只验接线:
     推的是全候选、次序对(推→等→摄取→才取数)、只拉自己那批、摘要说人话。
@@ -1781,74 +1895,6 @@ def test_main_title_three_shapes():
     assert az.main_title({"title": "尾巴不匹配 | X",
                           "attrs": {"subtitle": "Y"}}) is None
     assert az.main_title({"title": "", "attrs": {"subtitle": "Y"}}) is None
-
-
-def test_out_of_scope_store_skips_claim_gates(monkeypatch):
-    """规划外店(谭总系)上架**不受产品/品牌占用管**(所有者定稿 2026-08-15
-    「既不占用、也不拦别人」;2026-08-19 生产实证补全这个方向)。
-    同一现状下规划内的店照旧被占用闸拦,豁免不外溢。
-    2026-08-28 取消全局去重后,「别店在架」本身不再拦任何人 —— T1 被拦
-    只因占用闸(跨店纪律由 claims 台账独自承担)。
-    """
-    rows = [_sheet_row(2, store="谭总4", asin="B0AAAAAOK1"),
-            _sheet_row(3, store="T1", asin="B0AAAAAOK1")]
-    products = {"B0AAAAAOK1": {**_PRODUCT_OK, "asin": "B0AAAAAOK1",
-                               "brand": "SomeBrand"}}
-    seen = _wire_execute_env(monkeypatch, rows, products)
-    # 该 ASIN 已在**别店**在架(不构成拦截)+ 产品/品牌都被别店占用(拦 T1)
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
-        set(), {}, {("A085", "B0AAAAAOK1")}, {}, set(),
-        {"banned_pts": set(), "brands": set()},
-        {"B0AAAAAOK1": "A085"},
-        {ln.brand_key.brand_key("SomeBrand", None): "A085"},
-        {}))
-    monkeypatch.setattr(ln.stores_svc, "load_stores",
-                        lambda names=None: [{"name": "谭总4"}, {"name": "T1"}])
-    monkeypatch.setattr(ln.store_limits, "price_multipliers",
-                        lambda: {s: {"fbm_range1": "200%"}
-                                 for s in ("谭总4", "T1")})
-    out = ln.run({"execute": True})
-    # T1 被**占用闸**拦在领号之前(claimed 计数历来不进闸门行,理由走 N 列),
-    # 谭总4 豁免占用照常提交 —— 两个可观测面共同证明拦截发生在占用闸:
-    assert [w["asin"] for w in seen["claim_wants"]] == ["B0AAAAAOK1"]  # 只有谭总
-    assert seen["submitted"] == [("谭总4", 1)]
-    assert "本店已在架" not in out              # 别店在架不再是拦截理由
-
-
-def test_out_of_scope_holders_do_not_block_others(monkeypatch):
-    """占用台账里持有人是规划外店的行,加载时剔除——它们不占任何产品/品牌。"""
-    import contextlib
-
-    class _Cur:
-        def execute(self, sql, args=None):
-            self.sql = sql
-
-        def fetchall(self):
-            return []
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-    class _Conn:
-        def cursor(self):
-            return _Cur()
-
-    monkeypatch.setattr(ln.db, "pg_conn",
-                        contextlib.contextmanager(lambda: iter([_Conn()])))
-    monkeypatch.setattr(ln.blacklist, "load_banned_asins", lambda c: {})
-    monkeypatch.setattr(ln.risk_gate, "load_gate",
-                        lambda c: {"banned_pts": set(), "brands": set()})
-    monkeypatch.setattr(
-        ln.claims, "load_active",
-        lambda c, kind: ({"B0TANZHELD1": "谭总4", "B0NORMAL01": "A085"}
-                         if kind == ln.claims.PRODUCT
-                         else {"somebrand": "谭总4"}))
-    gs = ln._load_gate_state()
-    assert gs.owned_asin == {"B0NORMAL01": "A085"}   # 谭总持有的不拦别人
-    assert gs.owned_brand == {}
 
 
 # ── LLM 花费上报(所有者 2026-08-21:「上架我也希望可以输出花了多少钱」)────
@@ -2024,9 +2070,9 @@ def _wire_dry_env(monkeypatch, rows, *, listed=(), cooling=None):
     stores = sorted({r["store"] for r in rows})
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(listed), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         dict(cooling or {})))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers",
@@ -2447,12 +2493,12 @@ def test_gate_state_fields_are_appended_not_inserted():
     """新字段**追加在末尾**:_GateState 是按位置构造的,插中间全部错位,
 
     而错位不报错(集合与字典长得都一样)。末尾曾还有一个 `over_gen`
-    (代际上限闸),所有者 2026-09-06 连闸删除,末尾只剩 cooling。
+    (代际上限闸),所有者 2026-09-06 连闸删除;gate 与 cooling 之间的
+    `owned_asin` / `owned_brand`(占用闸)所有者 2026-11-25 连闸删除。
     """
-    assert ln._GateState._fields[:8] == (
+    assert ln._GateState._fields == (
         "inactive", "today_used", "listed_pairs", "banned", "unexplained",
-        "gate", "owned_asin", "owned_brand")
-    assert ln._GateState._fields[8:] == ("cooling",)
+        "gate", "cooling")
 
 
 def test_cooldown_sql_scopes_the_registry_join_to_amz():
@@ -2605,9 +2651,9 @@ def test_weight_fallbacks_are_bucketed_by_reason_in_the_summary(monkeypatch):
     }
     monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
     monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
-    monkeypatch.setattr(ln, "_load_gate_state", lambda: ln._GateState(
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
         set(), {}, set(), {}, set(),
-        {"banned_pts": set(), "brands": set()}, {}, {},
+        {"banned_pts": set(), "brands": set()},
         {}))
     monkeypatch.setattr(ln, "_load_quota", lambda: {})
     monkeypatch.setattr(ln.store_limits, "price_multipliers",
@@ -2622,3 +2668,104 @@ def test_weight_fallbacks_are_bucketed_by_reason_in_the_summary(monkeypatch):
     assert "无采集重量 1" in out and "无单位记号 1" in out and "超 11 磅 1" in out
     assert "单位不认识" not in out          # 零值那一桶不打印(排版规范规矩 2)
     assert "共 4 行将进入" in out           # 兜底不拦上架,四行全进
+
+
+def test_store_max_stock_gate(monkeypatch):
+    """门槛决定**上不上**,限额表「最大库存」N 决定**上多少**(所有者定稿
+    2026-09-25):亚马逊库存 <5 不上架(理由写门槛的值);过了门槛,上架数量
+    = min(亚马逊库存, N);没设 N 的店是亚马逊原数。"""
+    rows = [_sheet_row(2, store="T_CAP3", asin="B0CAPBIG01"),
+            _sheet_row(3, store="T_CAP3", asin="B0CAPLOW01"),
+            _sheet_row(4, store="T_CAP3", asin="B0CAPNULL1"),
+            _sheet_row(5, store="T_CAP20", asin="B0MIDLOW01"),
+            _sheet_row(6, store="T_CAP20", asin="B0MIDBIG01"),
+            _sheet_row(7, store="T_FREE", asin="B0FREENUL1"),
+            _sheet_row(8, store="T_FREE", asin="B0FREEBIG1")]
+    base = {"title": "T", "price": 20.0, "stock_state": "in_stock",
+            "lead_days": 2, "channel": "FBM", "shipping": 3.0}
+    stock = {"B0CAPBIG01": 50, "B0CAPLOW01": 4, "B0CAPNULL1": None,
+             "B0MIDLOW01": 12, "B0MIDBIG01": 25, "B0FREENUL1": None,
+             "B0FREEBIG1": 50}
+    products = {a: {**base, "asin": a, "stock": s} for a, s in stock.items()}
+    stores = ("T_CAP3", "T_CAP20", "T_FREE")
+    monkeypatch.setattr(ln.listing_sheet, "read_rows", lambda: rows)
+    monkeypatch.setattr(ln, "load_verdicts", lambda a: fake_verdicts(rows))
+    monkeypatch.setattr(ln, "_load_gate_state", lambda asins: ln._GateState(
+        set(), {}, set(), {}, set(),
+        {"banned_pts": set(), "brands": set()},
+        {}))
+    monkeypatch.setattr(ln, "_load_quota", lambda: {})
+    monkeypatch.setattr(ln.store_limits, "price_multipliers",
+                        lambda: {s: {"fbm_range1": "200%"} for s in stores})
+    monkeypatch.setattr(ln.store_limits, "stock_caps",
+                        lambda: {"T_CAP3": 3, "T_CAP20": 20})
+    monkeypatch.setattr(ln.stores_svc, "load_stores",
+                        lambda names=None: [{"name": s} for s in stores])
+    monkeypatch.setattr(ln.pt_spec, "load_pt", lambda pt: {"properties": {}})
+    monkeypatch.setattr(ln.amz_source, "fetch_products", lambda a: products)
+
+    out = ln.run({"execute": False})
+    assert f"第3行:亚马逊库存不足{ln.amz_source.MIN_INVENTORY}" in out  # 4 件:门槛
+    fill = ln.amz_source.IN_STOCK_QTY
+    for line in ("T_CAP3 B0CAPBIG01 定价 46.0 库存 3 待提交",     # 50 → 封顶 3
+                 "T_CAP3 B0CAPNULL1 定价 46.0 库存 3 待提交",     # 保守铺货量也封顶
+                 "T_CAP20 B0MIDLOW01 定价 46.0 库存 12 待提交",   # 12 < 20:原数
+                 "T_CAP20 B0MIDBIG01 定价 46.0 库存 20 待提交",   # 25 → 封顶 20
+                 f"T_FREE B0FREENUL1 定价 46.0 库存 {fill} 待提交",
+                 "T_FREE B0FREEBIG1 定价 46.0 库存 50 待提交"):   # 没设 N:原数
+        assert line in out, line
+    assert "按本店最大库存上架 3 行" in out
+    assert "共 6 行将进入" in out
+    assert "最大库存" not in out.split("闸门:")[1].split(";")[0]  # N 不拦任何行
+
+
+def test_retry_copy_dropped_when_row_already_in_fresh():
+    """是否上架=No、无 feedid、上架结果=FAILED 的行同时被 open_rows 与 _retry_rows
+    收下(2026-10-24 对抗审查实证):只留 fresh 那份,同一 SKU 不在一个 feed 里发两遍。"""
+    fresh = [{"rownum": 7, "asin": "B0HEALED01"}, {"rownum": 8, "asin": "B0NEW0001"}]
+    retry = [{"rownum": 7, "asin": "B0HEALED01", "_requeued": True},
+             {"rownum": 9, "asin": "B0RETRY01"}]
+    assert [r["rownum"] for r in ln._drop_dup_retry(fresh, retry)] == [9]
+    assert ln._drop_dup_retry([], retry) == retry
+
+
+def test_csv_scope_filters_same_asin_other_store_and_unselected_rows(monkeypatch, tmp_path):
+    rows = [_sheet_row(2, store='T1', asin='B0AAAA0001'),
+            _sheet_row(3, store='T2', asin='B0AAAA0001'),
+            _sheet_row(4, store='T1', asin='B0BBBB0002')]
+    _wire_dry_env(monkeypatch, rows)
+    p = tmp_path / 'plan.csv'
+    p.write_text('店铺,ASIN\nT1,B0AAAA0001\n')
+    asked = []
+    monkeypatch.setattr(ln, 'load_verdicts', lambda a: (
+        asked.append(a) or fake_verdicts(rows)))
+    out = ln.run({'from_csv': str(p), 'execute': False})
+    assert asked == [['B0AAAA0001']]
+    assert '上架表 1 行' in out
+    assert '共 1 行将进入' in out
+    assert '第3行' not in out and '第4行' not in out
+
+
+def test_csv_scope_missing_pair_refuses_before_any_listing_work(monkeypatch, tmp_path):
+    p = tmp_path / 'plan.csv'
+    p.write_text('店铺,ASIN\nT1,B0AAAA0001\n')
+    monkeypatch.setattr(ln.listing_sheet, 'read_rows', lambda: [
+        _sheet_row(2, store='T2', asin='B0AAAA0001')])
+    monkeypatch.setattr(ln, 'load_verdicts', lambda a: pytest.fail('scope invalid'))
+    with pytest.raises(ValueError, match='对应店铺/ASIN'):
+        ln.run({'from_csv': str(p), 'execute': True})
+
+
+@pytest.mark.parametrize('value', ['', ' ', None])
+def test_csv_scope_empty_path_never_reads_global_sheet(monkeypatch, value):
+    monkeypatch.setattr(ln.listing_sheet, 'read_rows',
+                        lambda: pytest.fail('must not read global sheet'))
+    with pytest.raises(ValueError, match='路径为空'):
+        ln.run({'from_csv': value, 'execute': True})
+
+
+def test_misspelled_scope_parameter_cannot_submit_globally(monkeypatch):
+    monkeypatch.setattr(ln.listing_sheet, 'read_rows',
+                        lambda: pytest.fail('unknown scope must fail closed'))
+    with pytest.raises(ValueError, match='不支持参数'):
+        ln.run({'from_scv': 'plan.csv', 'execute': True})

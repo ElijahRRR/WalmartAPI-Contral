@@ -10,7 +10,12 @@ resources.py;两边互不引用对方的业务常量(设计 §三:eBay 全部新
 import os
 import re
 from datetime import date, datetime
+from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
+
+from registry import paths
+from registry.resources import Bitable
 
 # ── 环境 ─────────────────────────────────────────────────────────────
 
@@ -195,3 +200,58 @@ BRAND_CLAIMS_TABLE = "catalog.ebay_brand_claims"
 
 TABLES = (TOKENS_TABLE, API_USAGE_TABLE, CALLS_TABLE, ACCOUNTS_TABLE,
           LISTINGS_TABLE, BRAND_CLAIMS_TABLE)
+
+# ── 令牌时效 ─────────────────────────────────────────────────────────
+
+ACCESS_SKEW_SECONDS = 300        # 短期令牌离到期不足这么久就先刷新,不等它过期
+REFRESH_WARN_DAYS = 30           # 长期令牌剩余不足这么多天:摘要首行预警
+REFRESH_FAIL_DAYS = 7            # 不足这么多天:按失败处理,逼人去重新授权
+HTTP_TIMEOUT_SECONDS = 30.0
+READ_RETRIES = 2                 # 只读请求遇到网络故障或 5xx 时最多再试几次(写请求不重试)
+
+# ── 飞书表(设计 §九)────────────────────────────────────────────────
+#
+# 三张配置表由所有者填。代码只引用这里的字段常量,不写表头字面量。
+# 代理五个字段的名字与沃尔玛「店铺凭证表」一致,填法也一致。
+
+_EBAY_APP_TOKEN = os.environ.get("FEISHU_EBAY_APP_TOKEN", "")
+
+# 一行 = 一个开发者应用在一个环境下的密钥与出口。
+APPS = Bitable(
+    name="eBay 应用表",
+    app_token=_EBAY_APP_TOKEN,
+    table_id=os.environ.get("FEISHU_EBAY_APPS_TABLE_ID", ""),
+    fields=SimpleNamespace(
+        app="应用",
+        env="环境",                    # sandbox / production
+        client_id="AppID",
+        client_secret="CertID",
+        runame="RuName",
+        proxy_type="代理类型",
+        proxy_host="IP地址或域名",
+        proxy_port="端口",
+        proxy_user="IP登录账号",
+        proxy_pass="IP登录密码",
+    ),
+)
+
+# 一行 = 一个卖家账号。
+ACCOUNTS = Bitable(
+    name="eBay 账号表",
+    app_token=_EBAY_APP_TOKEN,
+    table_id=os.environ.get("FEISHU_EBAY_ACCOUNTS_TABLE_ID", ""),
+    fields=SimpleNamespace(
+        account="账号",
+        app="应用",
+        env="环境",                    # sandbox / production
+        enabled="启用",
+        marketplace="站点",            # 留空 = 美站
+        capacity="刊登容量",           # 留空 = ACCOUNT_CAPACITY_DEFAULT
+    ),
+)
+
+
+def accounts_snapshot_file() -> Path:
+    """输入:无 → 输出:eBay 应用与账号的本地快照路径(含密钥,写入后 chmod 600,不进 git)。"""
+    return paths.cache_dir() / "ebay_accounts_snapshot.json"
+

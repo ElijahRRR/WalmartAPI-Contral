@@ -2369,4 +2369,46 @@ CREATE INDEX IF NOT EXISTS ebay_calls_sku_idx ON ops.ebay_calls (sku, id DESC);
 -- 「还在途吗」的选行面:未落定的行。
 CREATE INDEX IF NOT EXISTS ebay_calls_open_idx
     ON ops.ebay_calls (env, account, step) WHERE status IN ('pending', 'no_verdict');
+-- ── 类目树与类目属性(设计 §八)。数据来自 eBay,可重拉;沙箱与生产的树可能
+-- 不同,所以也带 env。
+
+-- 每个站点当前在用的树版本。同步时先比版本,变了才重拉整棵树。
+CREATE TABLE IF NOT EXISTS audit.ebay_category_trees (
+    env             text NOT NULL,
+    marketplace_id  text NOT NULL,
+    tree_id         text NOT NULL,
+    tree_version    text NOT NULL,
+    node_count      integer NOT NULL,
+    leaf_count      integer NOT NULL,
+    fetched_at      timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (env, marketplace_id)
+);
+
+-- 类目节点。只存当前版本:换版时该站点的行在同一事务里整体替换。
+-- eBay 的类目树是严格的树(每个节点一个父),**只有叶子能挂 listing**。
+CREATE TABLE IF NOT EXISTS audit.ebay_categories (
+    env             text NOT NULL,
+    marketplace_id  text NOT NULL,
+    category_id     text NOT NULL,
+    name            text NOT NULL,
+    parent_id       text,                   -- 根节点为 NULL
+    level           integer NOT NULL,
+    is_leaf         boolean NOT NULL,       -- 硬闸:类目映射只许指向叶子
+    path            text NOT NULL,          -- 「A > B > C」,给人和 LLM 看
+    tree_version    text NOT NULL,
+    PRIMARY KEY (env, marketplace_id, category_id)
+);
+
+-- 各类目的属性要求(哪些必填、是否限定取值、允许值)。aspects 是 eBay 响应里
+-- 那个数组**原样**:约束与取值不折算,折算过的东西换个规则就得重拉。
+-- tree_version 记拉取时的树版本;与当前版本不同即视为过期。
+CREATE TABLE IF NOT EXISTS audit.ebay_category_aspects (
+    env             text NOT NULL,
+    marketplace_id  text NOT NULL,
+    category_id     text NOT NULL,
+    tree_version    text NOT NULL,
+    aspects         jsonb NOT NULL,
+    fetched_at      timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (env, marketplace_id, category_id)
+);
 -- ══ eBay 扩展 结束 ═══════════════════════════════════════════════════

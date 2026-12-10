@@ -198,8 +198,13 @@ ACCOUNTS_TABLE = "catalog.ebay_accounts"
 LISTINGS_TABLE = "catalog.ebay_listings"
 BRAND_CLAIMS_TABLE = "catalog.ebay_brand_claims"
 
+CATEGORY_TREES_TABLE = "audit.ebay_category_trees"
+CATEGORIES_TABLE = "audit.ebay_categories"
+CATEGORY_ASPECTS_TABLE = "audit.ebay_category_aspects"
+
 TABLES = (TOKENS_TABLE, API_USAGE_TABLE, CALLS_TABLE, ACCOUNTS_TABLE,
-          LISTINGS_TABLE, BRAND_CLAIMS_TABLE)
+          LISTINGS_TABLE, BRAND_CLAIMS_TABLE,
+          CATEGORY_TREES_TABLE, CATEGORIES_TABLE, CATEGORY_ASPECTS_TABLE)
 
 # ── 令牌时效 ─────────────────────────────────────────────────────────
 

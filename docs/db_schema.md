@@ -1480,4 +1480,18 @@ ASIN 恢复 done 且图片成功上传后升级为 file_token；已存在 file_t
 「还在途吗」只有一个判据:该 SKU 有 `pending` / `no_verdict` 的流水行
 (`registry.ebay.CALL_OPEN_STATUSES`)。首次落定即定稿,落定的 UPDATE 带旧状态条件。
 
-类目树、类目属性、类目映射的表随对应工作流那一步再加。
+### 类目树与类目属性(audit schema)
+
+数据来自 eBay,可重拉;沙箱与生产的树可能不同,所以三张表也带 `env`。
+写入方只有 `services/ebay_taxonomy`(`ebay_taxonomy_sync` 工作流)。
+
+| 表 | 一行是什么 | 要点 |
+|---|---|---|
+| `audit.ebay_category_trees` | 一个站点当前在用的树 | 主键 (env, marketplace_id);存树 id、版本、节点数、叶子数。同步时先比版本,变了才重拉 |
+| `audit.ebay_categories` | 一个类目节点 | 主键 (env, marketplace_id, category_id)。只存当前版本:换版时该站点的行在同一事务里整体替换。`is_leaf` 是硬闸(eBay 只许把 listing 挂在叶子上);`path` 形如「A > B > C」给人和 LLM 看 |
+| `audit.ebay_category_aspects` | 一个类目的属性要求 | 主键 (env, marketplace_id, category_id)。`aspects` 是 eBay 响应里那个数组**原样**(约束与取值不折算);`tree_version` 与当前树版本不同即视为过期,读方拿不到(`ebay_taxonomy.aspects_of` 回 None) |
+
+**残缺的树拒绝写入**:响应自报的树 id 对不上、不属于该站点、没有叶子、或节点数不到
+旧树的一半,同步都报错并保留旧树(带 `-p force=1` 才越过最后一条)。
+
+类目映射的表随类目映射工作流那一步再加。

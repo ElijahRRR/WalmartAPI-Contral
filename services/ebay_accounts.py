@@ -312,6 +312,36 @@ def load_accounts(names: list[str] | None = None) -> tuple[list[dict], dict, str
     return usable, skipped, note
 
 
+def configured_apps() -> tuple[list[dict], dict, str]:
+    """输入:无 → 输出:(当前环境里能发应用级调用的应用 dict, {应用: 原因}, 说明)。
+
+    应用级调用(类目树这类不属于任何卖家的接口)只需要应用密钥与出口,不需要
+    哪个账号启用,所以单独一个入口:密钥齐、出口不是半配即可(不要求 RuName)。
+    应用 dict 的形状与账号 dict 相同,只是 `name` 为空串。
+    """
+    env = ebay.env()
+    tables, note = read_tables()
+    rows = [a for a in tables["apps"] if a["env"] == env]
+    count: dict[str, int] = {}
+    for a in rows:
+        count[a["app"]] = count.get(a["app"], 0) + 1
+    ready, skipped = [], {}
+    for a in rows:
+        name = a["app"]
+        if count[name] > 1:
+            skipped[name] = f"应用表里这个应用在 {env} 环境有多行"
+        elif not a["client_id"] or not a["client_secret"]:
+            skipped[name] = "缺 AppID 或 CertID"
+        elif a["egress"] == EGRESS_PARTIAL:
+            skipped[name] = "代理只填了一半"
+        else:
+            ready.append({"name": "", "app": name, "env": env, "client_id": a["client_id"],
+                          "client_secret": a["client_secret"], "runame": a["runame"],
+                          "proxy": a["proxy"], "marketplace": ebay.DEFAULT_MARKETPLACE})
+    ready.sort(key=lambda a: a["app"])
+    return ready, skipped, note
+
+
 def app_context(account: dict) -> dict:
     """输入:账号 dict → 输出:它所属应用的 dict(应用级调用用;没有卖家,name 为空串)。"""
     return {**account, "name": ""}

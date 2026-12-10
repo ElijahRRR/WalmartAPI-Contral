@@ -1,0 +1,119 @@
+# eBay 类目映射检索评测的人工判定(Claude,2026-12-10)。
+# 每行一个亚马逊叶子(取自 amazon_leaves_sample.json,按根分层每根 4 个);acceptable = 官方结构文件
+# US_New_Structure_Jun2026.csv 里被判为「合理落点」的 eBay 叶子 id(逗号分隔);空 = 判定时候选里没有合理叶子,
+# 唯一例外:Caps, Foils & Wraps 那行写了官方文件里存在却没检索到的 Hair Color(31412),用来记录已知缺口。
+browse_node_id	amazon_path	acceptable
+23747356011	Amazon Devices & Accessories > Amazon Devices > Car Dash Cameras	174121,169335
+21579970011	Amazon Devices & Accessories > Amazon Devices > Smart Home Security & Lighting > Motion Detectors	115940,57016
+17900247011	Amazon Devices & Accessories > Amazon Devices > Device Bundles > Home Security from Amazon Bundles	20589,48638,260552
+21579965011	Amazon Devices & Accessories > Amazon Devices > Echo Smart Speakers & Displays > Smart Displays	184435,185068
+262691011	Arts, Crafts & Sewing > Sewing > Trim & Embellishments > Bias Tape	180926
+12898651	Arts, Crafts & Sewing > Printmaking > Screen Printing > Accessories	183117,46736,183114,183115,183116
+8090804011	Arts, Crafts & Sewing > Beading & Jewelry Making > Jewelry Making Tools & Accessories > Jewelry Sizers & Mandrels	183697,162089
+12897361	Arts, Crafts & Sewing > Organization & Storage > Storage Cabinets	183187,83965
+15736631	Automotive > Exterior Accessories > Running Boards & Steps > Step Rails	33650
+15729651	Automotive > Interior Accessories > Gauges > Electrical > Flashers	
+15728361	Automotive > Replacement Parts > Gaskets > Carburetor Baffle Plate	33551
+15715661	Automotive > Performance Parts & Accessories > Gaskets > Oil	175564,184818
+8446250011	Baby > Travel Gear > Strollers & Accessories > Accessories > Seat Liners	180916
+23508740011	Baby > Baby Care > Hair Care > Hair Accessories > Ties	18786,82591
+302854011	Baby > Activity & Entertainment > Playard Bedding > Mattress Protection > Bassinet & Cradle Mattress Protection	162041
+6104947011	Baby > Diapering > Cloth Diapers & Accessories > Laundry Detergent	260134,20399
+11058141	Beauty & Personal Care > Hair Care > Styling Tools & Appliances > Hair Dryers & Accessories > Hair Dryers	11858
+3779221	Beauty & Personal Care > Shave & Hair Removal > Women's > Waxing > Powders	82565,260785
+3784181	Beauty & Personal Care > Hair Care > Hair Coloring Products > Coloring & Highlighting Tools > Caps, Foils & Wraps	31412
+7655033011	Beauty & Personal Care > Shave & Hair Removal > Men's > Shaving Accessories > Razor & Brush Stands	168191,106315
+13922568011	Books > Arts & Photography > Other Media > Glass	261186
+465684	Books > Health, Fitness & Dieting > Diseases & Physical Ailments > Respiratory	261186
+7009083011	Books > Children's Books > Education & Reference > Science Studies	261186,171223
+8622833011	Books > Arts & Photography > Photography & Video > Lifestyle & Events > Lifestyle	261186
+16307631	CDs & Vinyl > International Music > South & Central America > Costa Rica	176984,176985
+63719	CDs & Vinyl > Folk > Traditional Folk	176984,176985
+63758	CDs & Vinyl > International Music > Caribbean & Cuba > Trinidad	176984,176985
+63856	CDs & Vinyl > Latin Music > Tejano	176984,176985
+172435	Camera & Photo > Accessories	162480
+3017941	Camera & Photo > DSLR Cameras	31388
+525460	Camera & Photo > Digital Picture Frames	150044
+172421	Camera & Photo > Camcorders	11724
+21550399011	Cell Phones & Accessories > Accessories > Maintenance, Upkeep & Repairs > Lens Protectors	58540,42425
+23690037011	Cell Phones & Accessories > Accessories > Mounts > Handlebar Mounts	35190
+2407782011	Cell Phones & Accessories > Accessories > Signal Boosters	68030
+11139605011	Cell Phones & Accessories > Accessories > Automobile Accessories > Pads & Mats	42425
+2371148011	Clothing, Shoes & Jewelry > Sport Specific Clothing > Volleyball > Women > Jerseys	59333,2919
+2528696011	Clothing, Shoes & Jewelry > Women > Clothing > Pants > Wear to Work	63863
+2371143011	Clothing, Shoes & Jewelry > Sport Specific Clothing > Tennis > Women > Shorts	11555
+2349039011	Clothing, Shoes & Jewelry > Women > Shops > Maternity > Dresses > Casual	63861
+9003136011	Collectible Coins > Coin Sets	41109,526,173611,3374,141151
+9003133011	Collectible Coins > Individual Coins	
+215456153011	Computers & Accessories > External Components > External Hard Drives > Crypto Hardware Wallets	162
+172635	Computers & Accessories > Printers	1245
+3015438011	Computers & Accessories > Routers > Network Antennas	86720
+20941687011	Computers & Accessories > Routers > Network Attached Storage > Enclosures	158817,106273
+10980641	Electronics > Marine Electronics > Marine Stereos	168105
+21232639011	Electronics > Camera & Photo > Underwater Photography > Underwater Lighting > Continuous Lights	91567,3860
+23739101011	Electronics > Wearable Technology > Arm & Wristband Accessories > Cables	123422,58353
+3411001	Electronics > GPS & Navigation > Sports & Handheld GPS > Golf Course GPS Units	260368
+5263609011	Entertainment Collectibles > Magazines	280
+5263607011	Entertainment Collectibles > Flyers	2369,18835,18820
+5263600011	Entertainment Collectibles > Books	261186
+5525078011	Entertainment Collectibles > Framed Record Award Sets	104657
+21412378011	Grocery & Gourmet Food > Snacks & Sweets > Snack Foods > Meat Snacks > Jerky	258005
+347103011	Grocery & Gourmet Food > Pantry Staples > Cooking & Baking > Cooking Oils, Vinegars & Sprays > Oils > Truffle	257989
+16319431	Grocery & Gourmet Food > Produce > Fresh Vegetables > Corn	258002,79631
+213377998011	Grocery & Gourmet Food > Frozen > Appetizers & Snacks > Bread Pizza	179187,79631
+121190508011	Handmade Products > Handmade Home Décor	10034
+121190737011	Handmade Products > Handmade Baby	1261
+121179460011	Handmade Products > Handmade Jewelry	262023
+121190509011	Handmade Products > Handmade Kitchen & Dining	177014
+3774941	Health & Household > Diet & Sports Nutrition > Weight Loss > Appetite Control & Suppressants	181008
+3774141	Health & Household > Vitamins, Minerals & Supplements > Antioxidants > Resveratrol	11776,19262,180960
+3773121	Health & Household > Vitamins, Minerals & Supplements > Digestive Supplements > Charcoal	11776,19262,180960
+3774721	Health & Household > Vitamins, Minerals & Supplements > Vitamins > Vitamin B > B6 (Pyridoxal Phosphate)	11776
+16350721	Home & Kitchen > Storage & Organization > Bathroom Storage & Organization > Towel Racks	20442
+16183927011	Home & Kitchen > Seasonal Décor > Wreath Hangers > Decorative Accessories > Decorative Telephones	41373,182098
+107166613011	Home & Kitchen > Furniture > Living Room Furniture > Bean Bags, Covers & Refills > Bean Bag Refills	48319
+14163731	Home & Kitchen > Kitchen & Dining > Coffee, Tea & Espresso > Espresso Machine & Coffeemaker Combos	38252
+17290509011	Industrial & Scientific > Fasteners > Nails > Wood Joiner Nails	30541
+8297469011	Industrial & Scientific > Professional Medical Supplies > Instruments & Surgical Tools > Retractors & Spreaders	159689
+307025011	Industrial & Scientific > Fasteners > Screws > Self-Tapping Screws	26217,180976
+16411541	Industrial & Scientific > Power Transmission Products > Brakes & Clutches > Clutches > Hydraulic	181767
+678496011	Kitchen & Dining > Bar Tools & Drinkware > Bar Tools > Ice Buckets & Tongs > Ice Buckets	63506,262363
+13218331	Kitchen & Dining > Bar Tools & Drinkware > Liqueur & Spirits Glasses > Old Fashioned Glasses	20696,262360
+2566781011	Kitchen & Dining > Bar Tools & Drinkware > Bar Tools > Muddlers	258476,20690
+13218031	Kitchen & Dining > Bar Tools & Drinkware > Liqueur & Spirits Glasses > Cordial Glasses	20696,262360
+2959126011	Movies & TV > Blu-ray > Action & Adventure	617
+2959099011	Movies & TV > DVD > Action & Adventure	617
+2959128011	Movies & TV > Blu-ray > Comedy	617
+2959101011	Movies & TV > DVD > Comedy	617
+490832011	Office Products > Office Supplies > Forms, Recordkeeping & Money Handling > Award & Certificate Supplies > Plaques	159710,25350,31587,59903
+490867011	Office Products > Office Furniture & Accessories > Cabinets, Racks & Shelves > Racks & Displays	3300,11893
+1069760	Office Products > Office Supplies > Paper > Notebooks & Writing Pads > Memo & Scratch Pads	20164
+15400151	Office Products > Office Electronics > Printers & Accessories > Printer Parts & Accessories > Printer Trays & Drawers > Printer Trays	11197
+13881891	Patio, Lawn & Garden > Patio Furniture & Accessories > Hammocks, Stands & Accessories > Hammock Stands	20719
+4543152011	Patio, Lawn & Garden > Mowers & Outdoor Power Tools > Lawn Mowers & Tractors > Walk-Behind Lawn Mowers	260921
+1272921011	Patio, Lawn & Garden > Pools, Hot Tubs & Supplies > Parts & Accessories > Slides, Ladders & Diving Boards > Inflatable Water Slides	181072,145992
+17716202011	Patio, Lawn & Garden > Pools, Hot Tubs & Supplies > Swimming Pools > Side Wall Swimming Pools	116405
+23128582011	Pet Supplies > Fish & Aquatic Pets > Aquarium Accessories > Aquarium Heaters & Chillers > Aquarium Heaters	177799
+2975230011	Pet Supplies > Birds > Birdcage Accessories > Perches	46291
+8399176011	Pet Supplies > Horses > Health Supplies > Vitamins & Supplements > Vitamins & Minerals	134754
+3024202011	Pet Supplies > Dogs > Grooming > Dematting Tools > Combs	46305
+229550	Software > Children's Software > Early Learning	182,3783
+290545	Software > Programming & Web Development > Database > SQL	80356
+229546	Software > Business & Office > Training	3768
+229552	Software > Children's Software > Games	182,139973
+3413661	Sports & Outdoors > Hunting & Fishing > Hunting > Eyewear & Hearing Protection > Safety Glasses	151549
+3422281	Sports & Outdoors > Exercise & Fitness > Yoga > Foam Wedges	179809
+3409691	Sports & Outdoors > Hunting & Fishing > Fishing > Lures, Baits & Attractants > Teasers	7300,36169
+374854011	Sports & Outdoors > Fan Shop > Office Products > Desk Lamps	112581
+9430244011	Sports Collectibles > Trading Cards > Lots	261329
+3311058011	Sports Collectibles > Hockey Sticks & Blades	20859
+3311044011	Sports Collectibles > Balls	21208,20863,36105,72567,108179,261800,261792,68789,20870
+3311062011	Sports Collectibles > Magazines	64488,280
+553474	Tools & Home Improvement > Building Supplies > Ladders > Extension Ladders	184233,112567
+6291368011	Tools & Home Improvement > Electrical > Switches & Dimmers > Outlet Switches	259281
+2445470011	Tools & Home Improvement > Power & Hand Tools > Power Tool Parts & Accessories > Woodworking Project Plans & Kits > Woodworking Project Kits	3129,183153
+5486418011	Tools & Home Improvement > Lighting & Ceiling Fans > Ceiling Lights > Island Lights	81256
+166307011	Toys & Games > Learning & Education > Rock Tumblers	
+676721011	Toys & Games > Arts & Crafts > Craft Kits > Paint with Water Kits	10900,116655
+196606011	Toys & Games > Baby & Toddler Toys > Mirrors	179013
+11608080011	Toys & Games > Remote- & App-Controlled Toys > Quadcopters & Multirotors	182185,182207

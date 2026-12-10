@@ -318,6 +318,26 @@ CATMAP_NOT_HIGH = "映射不是高"
 CATMAP_NOT_LEAF = "目标类目已不是叶子"
 
 CATMAP_LOCAL_TOP_K = 15        # 本地检索取前几个
+CATMAP_PARENT_EXTRA = 3        # 另用父段单独查,补几个兜底候选
+CATMAP_ROOT_EXTRA = 2          # 另用根段单独查,补几个兜底候选
+# 本地检索里打折的 eBay 顶级类目:收藏、古董、纪念品、服务类等,很少是全新零售货
+# 的落点,但同名叶子极多(「Collectibles > … > Books」上百个),不打折会挤掉候选位。
+# 只打折不排除:亚马逊确有收藏类节点(Collectible Coins 等)时它们照样能上来。
+# 「Catedor Test」是官方结构文件里原样出现的顶级类目,看名字像 eBay 的测试类目(未核实)。
+#
+# 键是路径前缀,值是「查询里出现这些词就不打折」的豁免词(空 = 用前缀末段自己的词)。
+# 「Home & Garden > Kids & Teens at Home」是 eBay 给儿童家居单开的一整棵镜像子树
+# (Flatware、Night Lights、Pillows & Covers 都有一份),不打折时成人家居商品常被
+# 挑进去(2026-12-10 首批人工判定实见);它的豁免词写明,因为末段的 home 太泛。
+CATMAP_DEMOTED_PREFIXES = {
+    "Collectibles": (), "Antiques": (), "Entertainment Memorabilia": (),
+    "Sports Mem, Cards & Fan Shop": (), "Specialty Services": (), "Real Estate": (),
+    "Tickets & Experiences": (), "Travel": (), "Stamps": (), "Coins & Paper Money": (),
+    "Catedor Test": (),
+    "Home & Garden > Kids & Teens at Home": ("kid", "teen", "child", "children", "boy", "girl",
+                                             "toddler", "baby", "nursery"),
+}
+CATMAP_DEMOTED_FACTOR = 0.6
 CATMAP_MAX_CANDIDATES = 25     # 两路合并后最多给 LLM 看几个
 CATMAP_SAMPLE_TITLES = 5       # 每个节点取几条样本标题
 CATMAP_MAX_PATHS = 3           # 一个节点(DAG)最多带几条完整路径

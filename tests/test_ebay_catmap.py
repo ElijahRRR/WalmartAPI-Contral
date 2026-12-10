@@ -119,7 +119,8 @@ def test_picture_frames_find_the_home_decor_frames_leaf(index):
 def test_handsaws_find_hand_tool_saws(index):
     cands = cm.local_candidates(
         index, "Handsaws", ["Tools & Home Improvement > Power & Hand Tools > Hand Tools > Saws > Handsaws"], [])
-    assert _ids(cands)[0] == "122853"                   # Home & Garden > … > Hand Tools > Saws
+    # Home & Garden > … > Hand Tools > Saws 与 Business & Industrial > … > Saws > Hand Saws 都对
+    assert _ids(cands)[0] == "258319" and "122853" in _ids(cands)[:5]
 
 
 def test_a_dag_node_with_two_paths_gets_candidates_from_both(index):
@@ -697,3 +698,92 @@ def test_pg_a_suggestion_row_is_overwritten_by_the_latest(pg):
                             f"{ebay.CATEGORY_MAP_SUGGESTIONS_TABLE} WHERE env = %s", (pg["env"],)).fetchall()
     assert len(rows) == 1 and rows[0][0] == ebay.SUGGEST_NO_PICK and rows[0][1] is None
     assert rows[0][2][0]["source"] == "local"                             # 候选原样留存
+
+
+# ── 用所有者给的亚马逊全量类目实测(夹具是抽样,原件 41MB 不进仓库)────────
+
+_FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
+
+
+def _eval_rows():
+    with open(os.path.join(_FIXTURES, "ebay_catmap_eval.tsv"), encoding="utf-8") as f:
+        lines = [l.rstrip("\n") for l in f if not l.startswith("#")]
+    header, *rows = [l.split("\t") for l in lines if l]
+    assert header == ["browse_node_id", "amazon_path", "acceptable"]
+    return [(nid, path, {x for x in ok.split(",") if x}) for nid, path, ok in rows]
+
+
+def test_the_amazon_sample_covers_every_root_and_names_its_source():
+    with open(os.path.join(_FIXTURES, "amazon_leaves_sample.json"), encoding="utf-8") as f:
+        sample = json.load(f)
+    meta = sample["meta"]
+    assert meta["source_file"] == "amazon_taxonomy_reconciled_20260814.json"
+    assert meta["source_sha256_16"] == "856e1070d5d04b47"
+    roots = {r["L1 根类目"] for r in sample["leaves"]}
+    assert len(roots) == 34 and meta["rows"] == len(sample["leaves"]) >= 250
+    ids = {r["browse_node_id"] for r in sample["leaves"]}
+    assert {nid for nid, _p, _ok in _eval_rows()} <= ids
+
+
+def test_retrieval_hit_rate_on_the_hand_judged_sample(index):
+    """2026-12-10 人工判定的 114 个分层抽样节点:候选里有合理 eBay 叶子的个数。
+
+    调优前(只取主检索前 10,无兜底候选、无打折、无合成词)102/114;下限按调优后的
+    实测值设,掉下来说明检索改坏了,不是放宽下限的理由。
+    """
+    rows = _eval_rows()
+    hit_all = hit_10 = 0
+    for _nid, path, ok in rows:
+        ids = [c["category_id"] for c in cm.local_candidates(index, path.split(" > ")[-1], [path], [])]
+        hit_all += bool(ok & set(ids))
+        hit_10 += bool(ok & set(ids[:10]))
+    assert len(rows) == 114
+    assert hit_all >= 109 and hit_10 >= 105, (hit_all, hit_10)
+
+
+@pytest.mark.parametrize("name,path,want", [
+    ("Showerheads", "Home & Kitchen > Bath > Bathroom Accessories > Showerheads", "71282"),
+    ("Doormats", "Patio, Lawn & Garden > Outdoor Décor > Doormats", "20573"),
+    ("Flagpole Hardware", "Patio, Lawn & Garden > Outdoor Décor > Flagpole Hardware", "43536"),
+])
+def test_compound_words_meet_their_split_spelling(index, name, path, want):
+    assert want in [c["category_id"] for c in cm.local_candidates(index, name, [path], [])]
+
+
+def test_the_kids_mirror_subtree_does_not_win_adult_home_goods(index):
+    """eBay 的「Kids & Teens at Home」镜像子树不打折时会抢走成人家居商品。"""
+    cands = cm.local_candidates(index, "Throw Pillow Covers",
+                                ["Home & Kitchen > Bedding > Decorative Pillows, Inserts & Covers"
+                                 " > Throw Pillow Covers"], [])
+    assert not cands[0]["path"].startswith("Home & Garden > Kids & Teens at Home")
+    kids = cm.local_candidates(index, "Kids' Throw Pillows",
+                               ["Home & Kitchen > Kids' Home Store > Kids' Throw Pillows"], [])
+    assert any("Kids & Teens at Home" in c["path"] for c in kids[:5])
+
+
+def test_a_named_root_is_not_demoted(index):
+    """亚马逊「Collectible Coins」点到 eBay「Coins & Paper Money」时不打折。"""
+    cands = cm.local_candidates(index, "Coin Sets", ["Collectible Coins > Coin Sets"], [])
+    assert any(c["path"].startswith("Coins & Paper Money") for c in cands[:5])
+
+
+def test_the_first_batch_is_a_suggestion_file_with_valid_leaves(official):
+    """docs/ebay_catmap_first_batch.tsv:只是建议;每个 eBay id 在官方结构里是叶子,路径一致。"""
+    path = os.path.join(os.path.dirname(__file__), "..", "docs", "ebay_catmap_first_batch.tsv")
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    head = [l for l in text.splitlines() if l.startswith("#")]
+    assert any("建议,不是已放行" in l for l in head)
+    assert any("US_New_Structure_Jun2026.csv" in l for l in head)
+    header, *rows = [l.split("\t") for l in text.splitlines() if l and not l.startswith("#")]
+    assert header == ["browse_node_id", "亚马逊完整路径", "产品样本数", "eBay类目id", "eBay类目完整路径",
+                      "置信度", "理由", "候选前5"]
+    by_id = {n["category_id"]: n for n in official}
+    assert len(rows) == 200
+    for r in rows:
+        assert len(r) == 8, r[:2]
+        if r[5] == "无合适候选":
+            assert r[3] == "" and r[4] == ""
+        else:
+            assert r[5] in ("高", "中", "低") and r[6]
+            assert by_id[r[3]]["is_leaf"] and by_id[r[3]]["path"] == r[4]

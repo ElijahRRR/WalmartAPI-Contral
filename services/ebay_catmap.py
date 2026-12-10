@@ -113,6 +113,17 @@ def tokens(text: str) -> list[str]:
     return [_stem(w) for w in _TOKEN.findall(plain) if w not in _STOP and not w.isdigit()]
 
 
+def compounds(text: str) -> set[str]:
+    """输入:类目名 → 输出:相邻两词拼起来的合成词(Shower Heads → showerhead)。
+
+    亚马逊与 eBay 对同一个东西常常一边写合成词、一边拆开写(Showerheads /
+    Shower Heads、Doormats / Door Mats、Flagpole / Flag Poles),纯按词比对就对不上
+    (2026-12-10 首批人工判定实见)。只给 eBay 叶子名加,查询侧不变。
+    """
+    words = tokens(text)
+    return {_stem(a + b) for a, b in zip(words, words[1:])}
+
+
 class LeafIndex:
     """本地类目树叶子的词面索引。一轮建一次,每个亚马逊节点查一次。
 
@@ -125,8 +136,9 @@ class LeafIndex:
     def __init__(self, leaves: list[dict]):
         self.leaves = [l for l in leaves if l.get("is_leaf")]
         self.by_id = {str(l["category_id"]): l for l in self.leaves}
-        self._name = [set(tokens(l["name"])) for l in self.leaves]
-        self._path = [set(tokens(l["path"])) for l in self.leaves]
+        self._base = [set(tokens(l["name"])) for l in self.leaves]     # 覆盖度只按原词算
+        self._name = [b | compounds(l["name"]) for b, l in zip(self._base, self.leaves)]
+        self._path = [set(tokens(l["path"])) | compounds(l["name"]) for l in self.leaves]
         df = Counter(t for p in self._path for t in p)
         n = max(len(self.leaves), 1)
         self.idf = {t: math.log(1 + n / k) for t, k in df.items()}
@@ -137,6 +149,20 @@ class LeafIndex:
 
     def __len__(self) -> int:
         return len(self.leaves)
+
+    @staticmethod
+    def _demote(path: str, query: dict[str, float]) -> float:
+        """输入:叶子路径 + 查询 → 输出:打折系数。
+
+        落在 registry 登记的前缀下就打折;查询里出现该前缀的豁免词(没登记就用前缀
+        末段的词,如亚马逊「Collectible Coins」对 eBay「Coins & Paper Money」)就不打折。
+        """
+        for prefix, exempt in ebay.CATMAP_DEMOTED_PREFIXES.items():
+            if path == prefix or path.startswith(prefix + PATH_SEP):
+                words = exempt or tokens(prefix.split(PATH_SEP)[-1])
+                if not any(t in query for t in words):
+                    return ebay.CATMAP_DEMOTED_FACTOR
+        return 1.0
 
     def search(self, query: dict[str, float], k: int) -> list[tuple[dict, float]]:
         """输入:{词: 权重} + 取几个 → 输出:[(叶子行, 分数)],分数从高到低;没有共同词的叶子不出现。"""
@@ -150,7 +176,7 @@ class LeafIndex:
                 scores[i] = scores.get(i, 0.0) + w * idf * hit
         out = []
         for i, s in scores.items():
-            name, path = self._name[i], self._path[i]
+            name, path = self._base[i], self._path[i]
             # 叶子名被查询覆盖得越全越像:「Frames」被「…Picture Frames」全覆盖,
             # 「Speaker Frames」只覆盖一半。叶子名没有实词(全是虚词)时不罚。
             cover = (sum(1 for t in name if t in query) / len(name)) if name else 1.0
@@ -158,7 +184,8 @@ class LeafIndex:
             # Frames」多出三个查询里没有的词,「Home & Garden > Home Décor > Frames」只多一个。
             mass = sum(self.idf[t] for t in path) or 1.0
             precision = sum(self.idf[t] for t in path if t in query) / mass
-            out.append((i, s * (0.4 + 0.6 * cover) * (0.3 + 0.7 * precision)))
+            out.append((i, s * (0.4 + 0.6 * cover) * (0.3 + 0.7 * precision)
+                        * self._demote(self.leaves[i]["path"], query)))
         out.sort(key=lambda x: (-x[1], self.leaves[x[0]]["path"]))
         return [(self.leaves[i], round(s, 4)) for i, s in out[:k]]
 
@@ -191,11 +218,30 @@ def node_query(name: str, paths: list[str], titles: list[str]) -> dict[str, floa
 
 def local_candidates(index: LeafIndex, name: str, paths: list[str], titles: list[str],
                      k: int = ebay.CATMAP_LOCAL_TOP_K) -> list[dict]:
-    """输入:索引 + 亚马逊节点 → 输出:候选 [{category_id, name, path, score, source:'local', rank}]。"""
+    """输入:索引 + 亚马逊节点 → 输出:候选 [{category_id, name, path, score, source:'local', rank}]。
+
+    主检索取前 k 个;另用路径上的**父段**与**根段**各单独查一次,补几个「大类级」
+    兜底候选(排在后面)。理由:很多亚马逊叶子名在 eBay 没有对应词,真正的落点
+    只能从上层看出来 —— 亚马逊「Books > … > Respiratory」在 eBay 就是
+    「Books & Magazines > Books」,而叶子名里一个 book 都没有(2026-12-10 用所有者
+    给的亚马逊全量类目抽样实测)。
+    """
     hits = index.search(node_query(name, paths, titles), k)
+    seen = {str(l["category_id"]) for l, _ in hits}
+    extra = []
+    for path in paths[:1]:
+        segs = [s.strip() for s in path.split(PATH_SEP.strip()) if s.strip()]
+        for seg, n in ((segs[-2] if len(segs) > 2 else None, ebay.CATMAP_PARENT_EXTRA),
+                       (segs[0] if len(segs) > 1 else None, ebay.CATMAP_ROOT_EXTRA)):
+            if not seg:
+                continue
+            for leaf, s in index.search(dict.fromkeys(tokens(seg), 1.0), n):
+                if str(leaf["category_id"]) not in seen:
+                    seen.add(str(leaf["category_id"]))
+                    extra.append((leaf, None))
     return [{"category_id": str(l["category_id"]), "name": l["name"], "path": l["path"],
              "score": s, "source": ebay.CATMAP_SRC_LOCAL, "rank": r}
-            for r, (l, s) in enumerate(hits, start=1)]
+            for r, (l, s) in enumerate(hits + extra, start=1)]
 
 
 def api_candidates(resp: dict, leaf_ids: set[str], tree_version: str) -> tuple[list[dict], str]:

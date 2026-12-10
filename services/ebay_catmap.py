@@ -1,0 +1,669 @@
+"""亚马逊类目 → eBay 叶子类目的映射(设计 docs/ebay_design.md §一 D7、§八)。
+
+三件事,各只有一个出处:
+
+  · **候选检索**(纯函数):对一个亚马逊节点(名字 + 完整路径 + 几条样本标题),
+    在本地类目树的**叶子**里按词面相似度取前 K 个。另一个来源是 eBay 的类目
+    建议接口,只在生产环境且有可用应用时并进来(沙箱返回的是样板数据)。
+  · **建议**:一个节点调一次 LLM,让它从候选里选一个并给置信度与理由。
+    两道机器闸 —— 选中的 id 必须在本次候选集里、必须是当前树的叶子 ——
+    不过就记「没选出来」,**不许硬塞**。LLM 只写建议,永不写「已放行」。
+  · **放行与读方**:把映射提到「已放行」的唯一入口是人工点名的
+    `ebay_catmap_promote`(→ `promote`);上架链只经 `category_for` /
+    `category_verdicts` 读,只认「已放行 + 高 + 目标类目在当前树里仍是叶子」。
+
+对沃尔玛侧的表(`catalog.products`、`audit.amazon_taxonomy`、
+`audit.amazon_node_paths`)**只读**;写入只碰 `registry.ebay.TABLES` 里的两张映射表。
+"""
+
+import csv
+import json
+import logging
+import math
+import re
+import unicodedata
+from collections import Counter
+from pathlib import Path
+
+from api import llm
+from api.ebay import taxonomy
+from registry import db, ebay
+from services import ebay_taxonomy, llm_cache
+
+logger = logging.getLogger("services.ebay_catmap")
+
+PATH_SEP = ebay_taxonomy.PATH_SEP
+
+# ── 官方类目结构文件(refdata/ebay_categories/)────────────────────────
+
+
+def parse_structure_csv(path: Path) -> list[dict]:
+    """输入:eBay 类目变更页下载的「新类目结构」CSV → 输出:节点行(形状同 ebay_taxonomy.flatten,不含根)。
+
+    文件格式(eBay 官方原件,2026-06 版实测):前两行是标题与空行,第三行表头
+    `L1..L6, Cat ID`;之后每行恰有一个层级列有名字,按先序(父在子前)排列。
+    文件**不标叶子**:叶子是推出来的 —— 下一行不比它深,它就没有孩子。
+    层级跳级(下一行比它深两层以上)说明文件坏了,直接抛错,不猜。
+
+    **只给测试与离线查看用**:`audit.ebay_categories` 的唯一写入方是
+    `services/ebay_taxonomy`(经类目接口),本函数不落库。
+    """
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.reader(f))
+    head_at = next((i for i, r in enumerate(rows) if r and r[0].strip() == "L1"), None)
+    if head_at is None:
+        raise ValueError(f"{path.name} 里找不到「L1 … Cat ID」表头")
+    header = [h.strip() for h in rows[head_at]]
+    if header[-1] != "Cat ID" or header[:-1] != [f"L{i}" for i in range(1, len(header))]:
+        raise ValueError(f"{path.name} 的表头不认识:{header}")
+    depth_cols = len(header) - 1
+    nodes, trail = [], []
+    for line_no, r in enumerate(rows[head_at + 1:], start=head_at + 2):
+        if not any(c.strip() for c in r):
+            continue
+        named = [(i, c.strip()) for i, c in enumerate(r[:depth_cols]) if c.strip()]
+        cid = r[depth_cols].strip() if len(r) > depth_cols else ""
+        if len(named) != 1 or not cid:
+            raise ValueError(f"{path.name} 第 {line_no} 行不是「一个层级名 + 类目 id」:{r}")
+        level, name = named[0][0] + 1, named[0][1]
+        if level > len(trail) + 1:
+            raise ValueError(f"{path.name} 第 {line_no} 行跳级(L{len(trail)} 之后直接 L{level})")
+        trail = trail[:level - 1] + [(cid, name)]
+        nodes.append({"category_id": cid, "name": name,
+                      "parent_id": trail[-2][0] if level > 1 else None,
+                      "level": level, "path": PATH_SEP.join(n for _, n in trail)})
+    for i, node in enumerate(nodes):
+        nxt = nodes[i + 1]["level"] if i + 1 < len(nodes) else 0
+        node["is_leaf"] = nxt <= node["level"]
+    ids = Counter(n["category_id"] for n in nodes)
+    dup = [cid for cid, k in ids.items() if k > 1]
+    if dup:
+        raise ValueError(f"{path.name} 里类目 id 重复:{dup[:5]}")
+    return nodes
+
+
+# ── 候选检索(纯函数,不连库、不联网)────────────────────────────────
+
+_TOKEN = re.compile(r"[a-z0-9]+")
+# 只滤掉没有区分度的虚词;「other」也滤掉:eBay 每个父类下都有一个
+# 「Other …」叶子,它们只靠这个词匹配不上任何东西。
+_STOP = frozenset("""
+a an and or the for with of in on to by from at as is are be
+other others more misc miscellaneous new
+""".split())
+
+
+def _stem(word: str) -> str:
+    """极简的复数归一:frames→frame、accessories→accessory、boxes→box。只为对齐单复数,不求语言学正确。"""
+    if len(word) <= 3 or word.endswith(("ss", "us", "is")):
+        return word
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"
+    if word.endswith(("ches", "shes", "xes", "zes", "sses")):
+        return word[:-2]
+    if word.endswith("s"):
+        return word[:-1]
+    return word
+
+
+def tokens(text: str) -> list[str]:
+    """输入:任意文本 → 输出:归一后的词(去重音、小写、去虚词、单复数对齐),保序可重复。"""
+    plain = unicodedata.normalize("NFKD", text or "")
+    plain = "".join(c for c in plain if not unicodedata.combining(c)).lower()
+    return [_stem(w) for w in _TOKEN.findall(plain) if w not in _STOP and not w.isdigit()]
+
+
+class LeafIndex:
+    """本地类目树叶子的词面索引。一轮建一次,每个亚马逊节点查一次。
+
+    文档 = 叶子名(主字段)+ 祖先路径(次字段);idf 按叶子数算。
+    """
+
+    #: 命中叶子名 vs 只命中祖先路径的权重
+    NAME_HIT, PATH_HIT = 1.0, 0.35
+
+    def __init__(self, leaves: list[dict]):
+        self.leaves = [l for l in leaves if l.get("is_leaf")]
+        self.by_id = {str(l["category_id"]): l for l in self.leaves}
+        self._name = [set(tokens(l["name"])) for l in self.leaves]
+        self._path = [set(tokens(l["path"])) for l in self.leaves]
+        df = Counter(t for p in self._path for t in p)
+        n = max(len(self.leaves), 1)
+        self.idf = {t: math.log(1 + n / k) for t, k in df.items()}
+        self._posting: dict[str, list[int]] = {}
+        for i, p in enumerate(self._path):
+            for t in p:
+                self._posting.setdefault(t, []).append(i)
+
+    def __len__(self) -> int:
+        return len(self.leaves)
+
+    def search(self, query: dict[str, float], k: int) -> list[tuple[dict, float]]:
+        """输入:{词: 权重} + 取几个 → 输出:[(叶子行, 分数)],分数从高到低;没有共同词的叶子不出现。"""
+        scores: dict[int, float] = {}
+        for t, w in query.items():
+            idf = self.idf.get(t)
+            if not idf:
+                continue
+            for i in self._posting[t]:
+                hit = self.NAME_HIT if t in self._name[i] else self.PATH_HIT
+                scores[i] = scores.get(i, 0.0) + w * idf * hit
+        out = []
+        for i, s in scores.items():
+            name, path = self._name[i], self._path[i]
+            # 叶子名被查询覆盖得越全越像:「Frames」被「…Picture Frames」全覆盖,
+            # 「Speaker Frames」只覆盖一半。叶子名没有实词(全是虚词)时不罚。
+            cover = (sum(1 for t in name if t in query) / len(name)) if name else 1.0
+            # 路径里查询没提到的词越多越不像:「Collectibles > Animals > Cats > Picture
+            # Frames」多出三个查询里没有的词,「Home & Garden > Home Décor > Frames」只多一个。
+            mass = sum(self.idf[t] for t in path) or 1.0
+            precision = sum(self.idf[t] for t in path if t in query) / mass
+            out.append((i, s * (0.4 + 0.6 * cover) * (0.3 + 0.7 * precision)))
+        out.sort(key=lambda x: (-x[1], self.leaves[x[0]]["path"]))
+        return [(self.leaves[i], round(s, 4)) for i, s in out[:k]]
+
+
+def node_query(name: str, paths: list[str], titles: list[str]) -> dict[str, float]:
+    """输入:亚马逊节点名 + 它的完整路径(可多条,DAG)+ 样本标题 → 输出:{词: 权重}。
+
+    节点名最重;路径越靠近叶子越重,根最轻(「Home & Kitchen」这种根对选 eBay 叶子
+    几乎没信息);标题里的词按「在几条标题里出现」给权重,只出现一次的品牌词、
+    型号词自然被压低。多个来源命中同一个词取最大值,不累加。
+    """
+    q: dict[str, float] = {}
+
+    def put(words, w):
+        for t in words:
+            q[t] = max(q.get(t, 0.0), w)
+
+    put(tokens(name), 3.0)
+    for path in paths:
+        segs = [s for s in path.split(PATH_SEP.strip()) if s.strip()]
+        for depth, seg in enumerate(reversed(segs[:-1] if segs and segs[-1].strip() == name.strip()
+                                              else segs)):
+            put(tokens(seg), max(2.0 - 0.5 * depth, 0.5))
+    if titles:
+        seen = Counter(t for title in titles for t in set(tokens(title)))
+        for t, n in seen.items():
+            put([t], 1.5 * n / len(titles))
+    return q
+
+
+def local_candidates(index: LeafIndex, name: str, paths: list[str], titles: list[str],
+                     k: int = ebay.CATMAP_LOCAL_TOP_K) -> list[dict]:
+    """输入:索引 + 亚马逊节点 → 输出:候选 [{category_id, name, path, score, source:'local', rank}]。"""
+    hits = index.search(node_query(name, paths, titles), k)
+    return [{"category_id": str(l["category_id"]), "name": l["name"], "path": l["path"],
+             "score": s, "source": ebay.CATMAP_SRC_LOCAL, "rank": r}
+            for r, (l, s) in enumerate(hits, start=1)]
+
+
+def api_candidates(resp: dict, leaf_ids: set[str], tree_version: str) -> tuple[list[dict], str]:
+    """输入:类目建议接口的响应 + 本地叶子 id 集 + 本地树版本 → 输出:(候选, 备注)。
+
+    接口返回的顺序就是 eBay 的相关度(官方规范:第一个最相关),`relevancy` 字段
+    官方写明「内部或将来使用」,不用。响应自报的树版本与本地不同就整份不用
+    (id 可能已经挪过),不在本地叶子里的建议也丢掉 —— 都写进备注,不静默。
+    """
+    got = str(resp.get("categoryTreeVersion") or "")
+    if got and got != tree_version:
+        return [], f"建议接口的树版本 {got} 与本地 {tree_version} 不同,整份不用"
+    out, dropped = [], []
+    for rank, s in enumerate(resp.get("categorySuggestions") or [], start=1):
+        cat = (s or {}).get("category") or {}
+        cid = str(cat.get("categoryId") or "").strip()
+        if not cid:
+            continue
+        if cid not in leaf_ids:
+            dropped.append(cid)
+            continue
+        ancestors = [a.get("categoryName", "") for a in reversed(s.get("categoryTreeNodeAncestors") or [])
+                     if a.get("categoryTreeNodeLevel", 1) != 0]
+        out.append({"category_id": cid, "name": str(cat.get("categoryName") or ""),
+                    "path": PATH_SEP.join([*ancestors, str(cat.get("categoryName") or "")]),
+                    "score": None, "source": ebay.CATMAP_SRC_API, "rank": rank})
+    note = f"建议接口给的 {len(dropped)} 个类目不在本地叶子里,已丢:{'、'.join(dropped[:5])}" \
+        if dropped else ""
+    return out, note
+
+
+def merge_candidates(local: list[dict], api: list[dict], index: LeafIndex,
+                     cap: int = ebay.CATMAP_MAX_CANDIDATES) -> list[dict]:
+    """输入:两路候选 → 输出:合并去重后的候选(路径一律取本地树的,两路都有的标 source='local+api')。
+
+    顺序:两路都命中的在前,然后按本地排名与接口排名交错,截到 cap 个。
+    """
+    by_id: dict[str, dict] = {}
+    for c in local + api:
+        cid = c["category_id"]
+        if cid in by_id:
+            by_id[cid]["source"] = ebay.CATMAP_SRC_BOTH
+            by_id[cid]["api_rank"] = c["rank"] if c["source"] == ebay.CATMAP_SRC_API \
+                else by_id[cid].get("api_rank")
+            continue
+        leaf = index.by_id.get(cid, c)
+        row = {"category_id": cid, "name": leaf["name"], "path": leaf["path"],
+               "source": c["source"], "score": c["score"]}
+        row["local_rank" if c["source"] == ebay.CATMAP_SRC_LOCAL else "api_rank"] = c["rank"]
+        by_id[cid] = row
+
+    def order(c):
+        ranks = [r for r in (c.get("local_rank"), c.get("api_rank")) if r]
+        return (c["source"] != ebay.CATMAP_SRC_BOTH, min(ranks) if ranks else 999, c["category_id"])
+
+    return sorted(by_id.values(), key=order)[:cap]
+
+
+# ── LLM 建议 ─────────────────────────────────────────────────────────
+
+_SYSTEM = (
+    "You map an Amazon.com browse category to exactly one eBay US leaf category. "
+    "You will get the Amazon category (name, full paths, sample product titles) and a list of "
+    "candidate eBay leaf categories. Pick the single candidate that fits the products best, "
+    "using ONLY a category_id from the list. If none of them fits, return null. "
+    "Never invent an id. Confidence: 高 = clearly the right place for these products; "
+    "中 = plausible but a closer category may exist or products are mixed; 低 = weak fit. "
+    'Reply with a JSON object: {"category_id": "<id or null>", "confidence": "高|中|低", '
+    '"reason": "<one short sentence in Chinese>"}'
+)
+
+
+def build_messages(node: dict, candidates: list[dict]) -> list[dict]:
+    """输入:亚马逊节点 + 候选 → 输出:发给 LLM 的 messages(内容确定、可缓存)。"""
+    payload = {
+        "amazon_category": {"browse_node_id": node["browse_node_id"], "name": node["name"],
+                            "paths": node["paths"], "sample_titles": node["titles"]},
+        "candidates": [{"category_id": c["category_id"], "path": c["path"]} for c in candidates],
+    }
+    return [{"role": "system", "content": _SYSTEM},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False, sort_keys=True)}]
+
+
+def judge(answer: dict, candidates: list[dict], leaf_ids: set[str]) -> dict:
+    """输入:LLM 的原始回答 + 本次候选 + 当前树叶子 id 集 → 输出:{status, category_id, confidence, reason, gate_note}。
+
+    机器闸(纯函数):
+      · 回答说都不合适(category_id 为空)→ no_pick;
+      · id 不在本次候选集 / 不是当前树的叶子 / 置信度不是高中低 → gated,
+        category_id 落空,把 LLM 原话写进 gate_note,**不硬塞**。
+    """
+    raw_id = answer.get("category_id") if isinstance(answer, dict) else None
+    cid = "" if raw_id in (None, "", "null") else str(raw_id).strip()
+    conf = str(answer.get("confidence") or "").strip() if isinstance(answer, dict) else ""
+    reason = str(answer.get("reason") or "").strip()[:500] if isinstance(answer, dict) else ""
+    out = {"status": ebay.SUGGEST_NO_PICK, "category_id": None, "confidence": None,
+           "reason": reason, "gate_note": None}
+    if not cid:
+        return out
+    if cid not in {c["category_id"] for c in candidates}:
+        out.update(status=ebay.SUGGEST_GATED, gate_note=f"LLM 选了候选集以外的 {cid}")
+    elif cid not in leaf_ids:
+        out.update(status=ebay.SUGGEST_GATED, gate_note=f"LLM 选的 {cid} 不是当前树的叶子")
+    elif conf not in ebay.CONFIDENCES:
+        out.update(status=ebay.SUGGEST_GATED, gate_note=f"LLM 给的置信度 {conf!r} 不认识(选的是 {cid})")
+    else:
+        out.update(status=ebay.SUGGEST_PICKED, category_id=cid, confidence=conf)
+    return out
+
+
+def ask_llm(conn, node: dict, candidates: list[dict]) -> tuple[dict, str]:
+    """输入:连接(缓存用)+ 节点 + 候选 → 输出:(LLM 原始回答, 模型名)。失败原样抛。
+
+    同一份输入(节点、候选完全相同)命中 `catalog.llm_cache` 就不再付费。
+    """
+    messages = build_messages(node, candidates)
+    purpose = ebay.CATMAP_LLM_PURPOSE
+    key = llm_cache.cache_key(messages, ebay.CATMAP_LLM_TEMPERATURE, ebay.CATMAP_LLM_MAX_TOKENS,
+                              purpose=purpose)
+    model = llm.model_for(purpose)
+    hit = llm_cache.get(conn, key)
+    if hit is not None:
+        return hit, model
+    answer = llm.chat_json(messages, temperature=ebay.CATMAP_LLM_TEMPERATURE,
+                           max_tokens=ebay.CATMAP_LLM_MAX_TOKENS, purpose=purpose)
+    llm_cache.put(conn, key, answer, purpose=purpose)
+    return answer, model
+
+
+# ── 读库:亚马逊侧(只读)与本地类目树 ──────────────────────────────
+
+# 「我们有货的节点」:catalog.products 按 browse_node_id 聚合。
+# listable = 排序用的**近似**口径(审核通过、有标题、eBay 没占着),不是准入判据;
+# 准入由上架链判(设计 §6.1)。
+_SQL_NODES = f"""
+SELECT p.browse_node_id, count(*) AS products,
+       count(*) FILTER (
+           WHERE p.audit_status = 'approved' AND btrim(coalesce(p.title, '')) <> ''
+             AND NOT EXISTS (SELECT 1 FROM {ebay.LISTINGS_TABLE} l
+                             WHERE l.env = %(env)s AND l.asin = p.asin
+                               AND l.status <> '{ebay.LISTING_RELEASED}')) AS listable
+FROM catalog.products p
+WHERE p.marketplace = 'US' AND btrim(coalesce(p.browse_node_id, '')) <> ''
+  AND {{scope}}
+GROUP BY p.browse_node_id
+ORDER BY products DESC, p.browse_node_id
+LIMIT %(limit)s
+"""
+# 缺省范围:没有已放行映射;且(不带 refresh 时)当前树版本下还没出过建议。
+_SCOPE_DEFAULT = f"""NOT EXISTS (SELECT 1 FROM {ebay.CATEGORY_MAP_TABLE} m
+                  WHERE m.env = %(env)s AND m.marketplace_id = %(mkt)s
+                    AND m.browse_node_id = p.browse_node_id AND m.status = '{ebay.MAP_APPROVED}')"""
+_SCOPE_FRESH = f"""NOT EXISTS (SELECT 1 FROM {ebay.CATEGORY_MAP_SUGGESTIONS_TABLE} s
+                  WHERE s.env = %(env)s AND s.marketplace_id = %(mkt)s
+                    AND s.browse_node_id = p.browse_node_id AND s.tree_version = %(ver)s)"""
+_SCOPE_NAMED = "p.browse_node_id = ANY(%(nodes)s)"
+
+_SQL_NODE_NAMES = """
+SELECT node_id, name, path FROM audit.amazon_taxonomy WHERE node_id = ANY(%s)
+"""
+_SQL_NODE_PATHS = """
+SELECT node_id, full_path FROM audit.amazon_node_paths
+WHERE node_id = ANY(%s) ORDER BY node_id, full_path
+"""
+# 没有类目主档的节点(C 桶),退到产品自带的面包屑。
+_SQL_BREADCRUMB = """
+SELECT DISTINCT ON (browse_node_id) browse_node_id, amazon_category
+FROM catalog.products
+WHERE marketplace = 'US' AND browse_node_id = ANY(%s)
+  AND btrim(coalesce(amazon_category, '')) <> ''
+GROUP BY browse_node_id, amazon_category
+ORDER BY browse_node_id, count(*) DESC, amazon_category
+"""
+_SQL_TITLES = """
+SELECT title FROM catalog.products
+WHERE marketplace = 'US' AND browse_node_id = %s AND btrim(coalesce(title, '')) <> ''
+ORDER BY (audit_status = 'approved') DESC, asin
+LIMIT %s
+"""
+_SQL_LEAVES = f"""
+SELECT category_id, name, path, is_leaf FROM {ebay.CATEGORIES_TABLE}
+WHERE env = %s AND marketplace_id = %s AND is_leaf
+"""
+
+
+def load_leaves(env: str, marketplace: str) -> list[dict]:
+    """输入:环境 + 站点 → 输出:当前树的全部叶子 [{category_id, name, path, is_leaf}]。"""
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_SQL_LEAVES, (env, marketplace))
+        return [dict(zip(("category_id", "name", "path", "is_leaf"), r)) for r in cur.fetchall()]
+
+
+def pending_nodes(env: str, marketplace: str, tree_version: str, *, limit: int,
+                  nodes: list[str] | None = None, refresh: bool = False) -> list[dict]:
+    """输入:环境/站点/树版本 + 范围 → 输出:要出建议的亚马逊节点 [{browse_node_id, products, listable}]。
+
+    缺省 = 我们有货、还没有已放行映射、当前树版本下还没出过建议的节点,按产品数
+    从多到少取 limit 个;`refresh` 去掉「出过建议」那一条;`nodes` 点名时只看这些
+    节点(有没有已放行映射都出,清单不免闸 —— 出建议本身不改任何映射)。
+    """
+    if nodes is not None:
+        scope = _SCOPE_NAMED
+    else:
+        scope = _SCOPE_DEFAULT + ("" if refresh else "\n  AND " + _SCOPE_FRESH)
+    args = {"env": env, "mkt": marketplace, "ver": tree_version, "limit": limit,
+            "nodes": nodes or []}
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_SQL_NODES.format(scope=scope), args)
+        return [{"browse_node_id": n, "products": p, "listable": l} for n, p, l in cur.fetchall()]
+
+
+def describe_nodes(node_ids: list[str], titles: int = ebay.CATMAP_SAMPLE_TITLES) -> dict[str, dict]:
+    """输入:亚马逊节点 id → 输出:{id: {browse_node_id, name, paths, titles}}(只读沃尔玛侧的表)。
+
+    名字与路径先取类目主档(多路径全取,DAG);主档里没有的退到产品自带的面包屑;
+    两处都没有的节点不出现在结果里(调用方点名「不认识」)。
+    """
+    out: dict[str, dict] = {}
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_SQL_NODE_NAMES, (node_ids,))
+        for nid, name, path in cur.fetchall():
+            out[nid] = {"browse_node_id": nid, "name": name, "paths": [path] if path else [],
+                        "titles": []}
+        cur.execute(_SQL_NODE_PATHS, (node_ids,))
+        multi: dict[str, list[str]] = {}
+        for nid, full in cur.fetchall():
+            multi.setdefault(nid, []).append(full)
+        for nid, paths in multi.items():
+            if nid in out:
+                out[nid]["paths"] = paths[:ebay.CATMAP_MAX_PATHS]
+        missing = [n for n in node_ids if n not in out]
+        if missing:
+            cur.execute(_SQL_BREADCRUMB, (missing,))
+            for nid, crumb in cur.fetchall():
+                segs = [s.strip() for s in crumb.split(">") if s.strip()]
+                if segs:
+                    out[nid] = {"browse_node_id": nid, "name": segs[-1],
+                                "paths": [PATH_SEP.join(segs)], "titles": []}
+        for nid, node in out.items():
+            cur.execute(_SQL_TITLES, (nid, titles))
+            node["titles"] = [t[:200] for (t,) in cur.fetchall()]
+    return out
+
+
+# ── 写建议 ───────────────────────────────────────────────────────────
+
+_SQL_SAVE_SUGGESTION = f"""
+INSERT INTO {ebay.CATEGORY_MAP_SUGGESTIONS_TABLE} AS s
+    (env, marketplace_id, browse_node_id, status, category_id, category_path, confidence,
+     reason, gate_note, candidates, amazon_name, amazon_path, sample_titles,
+     product_count, listable_count, model, tree_version)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s, %s)
+ON CONFLICT (env, marketplace_id, browse_node_id) DO UPDATE SET
+    status = EXCLUDED.status, category_id = EXCLUDED.category_id,
+    category_path = EXCLUDED.category_path, confidence = EXCLUDED.confidence,
+    reason = EXCLUDED.reason, gate_note = EXCLUDED.gate_note, candidates = EXCLUDED.candidates,
+    amazon_name = EXCLUDED.amazon_name, amazon_path = EXCLUDED.amazon_path,
+    sample_titles = EXCLUDED.sample_titles, product_count = EXCLUDED.product_count,
+    listable_count = EXCLUDED.listable_count, model = EXCLUDED.model,
+    tree_version = EXCLUDED.tree_version, created_at = now()
+"""
+
+
+def save_suggestion(conn, env: str, marketplace: str, tree_version: str, node: dict,
+                    stats: dict, verdict: dict, candidates: list[dict], model: str | None) -> None:
+    """输入:连接 + 节点 + 统计 + 机器闸结论 + 候选 → 输出:无(该节点的建议行被覆盖为这一次)。"""
+    path = next((c["path"] for c in candidates if c["category_id"] == verdict["category_id"]), None)
+    with conn.cursor() as cur:
+        cur.execute(_SQL_SAVE_SUGGESTION, (
+            env, marketplace, node["browse_node_id"], verdict["status"], verdict["category_id"],
+            path, verdict["confidence"], verdict["reason"] or None, verdict["gate_note"],
+            json.dumps(candidates, ensure_ascii=False), node["name"],
+            " | ".join(node["paths"]) or None, json.dumps(node["titles"], ensure_ascii=False),
+            stats.get("products"), stats.get("listable"), model, tree_version))
+
+
+def suggest_one(conn, node: dict, candidates: list[dict], leaf_ids: set[str]) -> tuple[dict, str | None]:
+    """输入:连接 + 节点 + 候选 + 叶子集 → 输出:(机器闸结论, 模型名)。
+
+    没有候选不调 LLM(status=no_candidate)。LLM 调用失败原样上抛,由调用方
+    决定不覆盖旧建议 —— 失败不是「没选出来」。
+    """
+    if not candidates:
+        return {"status": ebay.SUGGEST_NO_CANDIDATE, "category_id": None, "confidence": None,
+                "reason": "", "gate_note": None}, None
+    answer, model = ask_llm(conn, node, candidates)
+    return judge(answer, candidates, leaf_ids), model
+
+
+def suggestions_from_api(app: dict, tree: dict, query: str, leaf_ids: set[str]) -> tuple[list[dict], str]:
+    """输入:应用 + 本地树 + 查询词 + 叶子集 → 输出:(接口候选, 备注)。只在生产环境由调用方调用。"""
+    resp = taxonomy.get_category_suggestions(app, tree["tree_id"], query)
+    return api_candidates(resp, leaf_ids, tree["tree_version"])
+
+
+# ── 读方(上架链用)─────────────────────────────────────────────────
+
+_SQL_VERDICTS = f"""
+SELECT m.browse_node_id, m.category_id, m.confidence, c.is_leaf
+FROM {ebay.CATEGORY_MAP_TABLE} m
+LEFT JOIN {ebay.CATEGORIES_TABLE} c
+       ON c.env = m.env AND c.marketplace_id = m.marketplace_id AND c.category_id = m.category_id
+WHERE m.env = %s AND m.marketplace_id = %s AND m.status = '{ebay.MAP_APPROVED}'
+  AND m.browse_node_id = ANY(%s)
+"""
+_SQL_HAS_TREE = f"""
+SELECT tree_version FROM {ebay.CATEGORY_TREES_TABLE} WHERE env = %s AND marketplace_id = %s
+"""
+
+
+def category_verdicts(env: str, marketplace: str, browse_node_ids) -> dict[str, tuple[str, str | None]]:
+    """输入:环境 + 站点 + 亚马逊节点 id → 输出:{节点: (结论, 类目 id 或 None)},每个节点都有一行。
+
+    结论只有四种(registry.ebay.CATMAP_*):可用 / 没有映射 / 映射不是高 /
+    目标类目已不是叶子(含已不在当前树里)。库读不到时异常**原样上抛**:读不到
+    不等于没有映射。库里没有这个站点的类目树也抛 —— 那是没同步,不是全部失效。
+    """
+    ids = list(dict.fromkeys(str(n).strip() for n in browse_node_ids if str(n or "").strip()))
+    out = {n: (ebay.CATMAP_NONE, None) for n in ids}
+    if not ids:
+        return out
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_SQL_HAS_TREE, (env, marketplace))
+        if cur.fetchone() is None:
+            raise RuntimeError(f"库里没有 {env} {marketplace} 的 eBay 类目树,先跑 ebay_taxonomy_sync")
+        cur.execute(_SQL_VERDICTS, (env, marketplace, ids))
+        rows = cur.fetchall()
+    for nid, cid, conf, is_leaf in rows:
+        if not is_leaf:
+            out[nid] = (ebay.CATMAP_NOT_LEAF, cid)
+        elif conf != ebay.CONF_HIGH:
+            out[nid] = (ebay.CATMAP_NOT_HIGH, cid)
+        else:
+            out[nid] = (ebay.CATMAP_OK, cid)
+    return out
+
+
+def category_for(env: str, marketplace: str, browse_node_ids) -> dict[str, str]:
+    """输入:环境 + 站点 + 亚马逊节点 id → 输出:{节点: eBay 类目 id}。
+
+    只返回「已放行 + 高 + 目标类目在当前树里仍是叶子」的;没有映射的节点不出现。
+    库读不到时异常原样上抛(读不到 ≠ 没有映射)。要分原因计数用 `category_verdicts`。
+    """
+    return {n: cid for n, (v, cid) in category_verdicts(env, marketplace, browse_node_ids).items()
+            if v == ebay.CATMAP_OK}
+
+
+# ── 放行(只由 ebay_catmap_promote 调)──────────────────────────────
+
+_SQL_SUGGESTIONS = f"""
+SELECT browse_node_id, status, category_id, confidence, model, tree_version
+FROM {ebay.CATEGORY_MAP_SUGGESTIONS_TABLE}
+WHERE env = %s AND marketplace_id = %s AND browse_node_id = ANY(%s)
+"""
+_SQL_KNOWN_NODES = """
+SELECT node_id FROM audit.amazon_taxonomy WHERE node_id = ANY(%(ids)s)
+UNION
+SELECT DISTINCT browse_node_id FROM catalog.products
+WHERE marketplace = 'US' AND browse_node_id = ANY(%(ids)s)
+"""
+_SQL_LEAF_INFO = f"""
+SELECT category_id, is_leaf, path FROM {ebay.CATEGORIES_TABLE}
+WHERE env = %s AND marketplace_id = %s AND category_id = ANY(%s)
+"""
+_SQL_APPROVED = f"""
+SELECT id, browse_node_id, category_id, confidence FROM {ebay.CATEGORY_MAP_TABLE}
+WHERE env = %s AND marketplace_id = %s AND browse_node_id = ANY(%s) AND status = '{ebay.MAP_APPROVED}'
+"""
+_SQL_APPROVED_LOCKED = _SQL_APPROVED + "FOR UPDATE\n"
+_SQL_RETIRE = f"""
+UPDATE {ebay.CATEGORY_MAP_TABLE}
+SET status = '{ebay.MAP_RETIRED}', retired_at = now(), retired_run = %s
+WHERE id = %s AND status = '{ebay.MAP_APPROVED}'
+"""
+_SQL_APPROVE = f"""
+INSERT INTO {ebay.CATEGORY_MAP_TABLE}
+    (env, marketplace_id, browse_node_id, category_id, category_path, confidence, status,
+     tree_version, source, suggested_category_id, suggested_confidence, approved_run,
+     approved_by, notes)
+VALUES (%s, %s, %s, %s, %s, %s, '{ebay.MAP_APPROVED}', %s, %s, %s, %s, %s, %s, %s)
+"""
+_SQL_THIS_RUN = """
+SELECT id, operator FROM ops.runs
+WHERE workflow = %s AND status = 'running' ORDER BY id DESC LIMIT 1
+"""
+
+
+def plan_promotion(env: str, marketplace: str, nodes: list[str], confidence: str,
+                   category: str | None = None) -> tuple[list[dict], dict[str, str], str]:
+    """输入:环境/站点 + 点名的节点 + 目标置信度(+ 人工指定的类目)→ 输出:(计划, 拒绝 {节点: 原因}, 树版本)。
+
+    只读,不写。每个节点:类目取人工指定的,否则取它最近一次「选出来了」的建议;
+    闸:节点认识、有类目可放、类目在当前树里且是叶子。已是同一类目同一置信度的
+    已放行行 → 计划里标 unchanged,真跑不动它。
+    """
+    if confidence not in ebay.CONFIDENCES:
+        raise ValueError(f"置信度只能是 {'/'.join(ebay.CONFIDENCES)},给的是 {confidence!r}")
+    if category is not None and len(nodes) != 1:
+        raise ValueError("指定类目(category)只能配恰好一个节点")
+    tree = ebay_taxonomy.current_tree(env, marketplace)
+    if tree is None:
+        raise RuntimeError(f"库里没有 {env} {marketplace} 的 eBay 类目树,先跑 ebay_taxonomy_sync")
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_SQL_SUGGESTIONS, (env, marketplace, nodes))
+        sugg = {r[0]: dict(zip(("node", "status", "category_id", "confidence", "model",
+                                "tree_version"), r)) for r in cur.fetchall()}
+        cur.execute(_SQL_KNOWN_NODES, {"ids": nodes})
+        known = {r[0] for r in cur.fetchall()}
+        want = {n: (category if category is not None
+                    else (sugg.get(n) or {}).get("category_id")) for n in nodes}
+        cur.execute(_SQL_LEAF_INFO, (env, marketplace, [c for c in want.values() if c]))
+        leaf = {cid: (is_leaf, path) for cid, is_leaf, path in cur.fetchall()}
+        cur.execute(_SQL_APPROVED, (env, marketplace, nodes))
+        current = {r[1]: {"id": r[0], "category_id": r[2], "confidence": r[3]} for r in cur.fetchall()}
+    plan, refused = [], {}
+    for n in nodes:
+        s, cid = sugg.get(n), want[n]
+        if n not in known and s is None:
+            refused[n] = "不认识的亚马逊节点(类目主档、产品、建议里都没有)"
+        elif not cid:
+            why = "还没有建议" if s is None else f"建议没选出类目(状态 {s['status']})"
+            refused[n] = f"{why},也没用 category= 指定"
+        elif cid not in leaf:
+            refused[n] = f"类目 {cid} 不在当前类目树({tree['tree_version']})里"
+        elif not leaf[cid][0]:
+            refused[n] = f"类目 {cid} 不是叶子({leaf[cid][1]})"
+        else:
+            old = current.get(n)
+            plan.append({
+                "node": n, "category_id": cid, "category_path": leaf[cid][1],
+                "confidence": confidence, "old": old,
+                "source": ebay.MAP_SRC_MANUAL if category is not None else ebay.MAP_SRC_SUGGESTION,
+                "suggested_category_id": s and s["category_id"],
+                "suggested_confidence": s and s["confidence"], "model": s and s["model"],
+                "unchanged": bool(old) and (old["category_id"], old["confidence"]) == (cid, confidence),
+            })
+    return plan, refused, tree["tree_version"]
+
+
+def promote(env: str, marketplace: str, plan: list[dict], tree_version: str,
+            workflow: str) -> dict:
+    """输入:plan_promotion 的计划 → 输出:{approved, retired, unchanged}。**同一事务**里置旧插新。
+
+    旧的已放行行在事务里加锁再比一遍:被别的运行改过(与计划时看到的不同)就整批
+    回滚并报错,不覆盖。
+    """
+    todo = [p for p in plan if not p["unchanged"]]
+    out = {"approved": 0, "retired": 0, "unchanged": len(plan) - len(todo)}
+    if not todo:
+        return out
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_SQL_THIS_RUN, (workflow,))
+        run = cur.fetchone()
+        run_id, operator = (run[0], run[1]) if run else (None, None)
+        cur.execute(_SQL_APPROVED_LOCKED, (env, marketplace, [p["node"] for p in todo]))
+        locked = {r[1]: {"id": r[0], "category_id": r[2], "confidence": r[3]} for r in cur.fetchall()}
+        for p in todo:
+            if locked.get(p["node"]) != p["old"]:
+                raise RuntimeError(f"节点 {p['node']} 的已放行映射在计划之后被改过,整批不写,重跑一次")
+            if p["old"]:
+                cur.execute(_SQL_RETIRE, (run_id, p["old"]["id"]))
+                out["retired"] += cur.rowcount
+            note = (f"人工指定类目(建议是 {p['suggested_category_id'] or '无'})"
+                    if p["source"] == ebay.MAP_SRC_MANUAL
+                    else f"按建议放行(LLM 置信 {p['suggested_confidence']},模型 {p['model']})")
+            cur.execute(_SQL_APPROVE, (
+                env, marketplace, p["node"], p["category_id"], p["category_path"],
+                p["confidence"], tree_version, p["source"], p["suggested_category_id"],
+                p["suggested_confidence"], run_id, operator, note))
+            out["approved"] += 1
+    return out

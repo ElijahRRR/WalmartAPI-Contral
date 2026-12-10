@@ -51,7 +51,7 @@ def test_the_section_touches_nothing_that_already_existed():
         assert re.match(r"CREATE (SCHEMA|TABLE|UNIQUE INDEX|INDEX) IF NOT EXISTS ", head), stmt
         assert "ebay_" in head, stmt
         if "INDEX" in head:
-            assert re.search(r" ON (catalog|ops|ebay_auth)\.ebay_\w+$", head), stmt
+            assert re.search(r" ON (catalog|ops|audit|ebay_auth)\.ebay_\w+$", head), stmt
 
 
 def test_no_ebay_object_is_defined_outside_the_section():
@@ -94,6 +94,18 @@ def test_status_literals_in_sql_match_the_registry():
     assert f"DEFAULT '{ebay.CALL_PENDING}'" in section
     open_sql = ", ".join(f"'{s}'" for s in ebay.CALL_OPEN_STATUSES)
     assert f"WHERE status IN ({open_sql})" in section
+    # 类目映射:放行表的状态与置信度三档。
+    assert f"DEFAULT '{ebay.MAP_APPROVED}'" in section
+    assert f"CHECK (status IN ('{ebay.MAP_APPROVED}', '{ebay.MAP_RETIRED}'))" in section
+    conf_sql = ", ".join(f"'{c}'" for c in ebay.CONFIDENCES)
+    assert section.count(f"CHECK (confidence IN ({conf_sql}))") == 2
+
+
+def test_one_approved_mapping_per_env_marketplace_and_node():
+    section = " ".join(_section().split())
+    assert ("CREATE UNIQUE INDEX IF NOT EXISTS ebay_category_map_approved_uidx "
+            "ON audit.ebay_category_map (env, marketplace_id, browse_node_id) "
+            f"WHERE status = '{ebay.MAP_APPROVED}'") in section
 
 
 # ── 沙箱 PG ──────────────────────────────────────────────────────────

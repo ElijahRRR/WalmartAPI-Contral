@@ -1,0 +1,6 @@
+# eBay 官方的美站完整类目结构原件。从 eBay 类目变更页(https://pages.ebay.com/sellerinformation/news/categorychanges.html)下载,不手改;换版时整份替换并更新本表。
+# 用途只有两个:给类目映射检索的测试提供真实的 eBay 类目文本;没有开发者密钥时供人离线查看。audit.ebay_categories 只由类目接口写(services/ebay_taxonomy),不从本文件灌。
+# 格式:前两行标题与空行,第三行表头 L1..L6 + Cat ID;之后每行恰有一个层级列有名字,先序排列(父在子前)。文件不标叶子,叶子按「下一行不比它深」推出(services/ebay_catmap.parse_structure_csv)。
+# 2026-12-10 实测:20,418 个节点、18,095 个叶子、36 个顶级类目(含 eBay Motors 与一个名为「Catedor Test」的顶级类目,原样保留)、最深 6 层、类目 id 不重复、无跳级。没有树 id 与树版本号。
+file	represents	fetched	sha256	url
+US_New_Structure_Jun2026.csv	eBay 美站 2026-06-01 起的新类目结构(页面原文:Download the new category structure after June 1st 2026)	2026-12-10	a6b20610d9a957d0e5755755829676cc127534dce23f9e2b10f04685d56f9cc4	https://ir.ebaystatic.com/cr/v/c01/US_New_Structure_Jun2026.csv

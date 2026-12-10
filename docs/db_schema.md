@@ -1494,4 +1494,22 @@ ASIN 恢复 done 且图片成功上传后升级为 file_token；已存在 file_t
 **残缺的树拒绝写入**:响应自报的树 id 对不上、不属于该站点、没有叶子、或节点数不到
 旧树的一半,同步都报错并保留旧树(带 `-p force=1` 才越过最后一条)。
 
-类目映射的表随类目映射工作流那一步再加。
+### 类目映射(audit schema,2026-12-10)
+
+亚马逊类目(`browse_node_id`)→ eBay 叶子类目(设计 §一 D7、§八)。写入方只有
+`services/ebay_catmap`;对亚马逊侧的 `catalog.products`、`audit.amazon_taxonomy`、
+`audit.amazon_node_paths` 只读。两张表都带 `env`,行不物理删除。
+
+| 表 | 一行是什么 | 要点 |
+|---|---|---|
+| `audit.ebay_category_map_suggestions` | 一个亚马逊节点**最近一次**的 LLM 建议 | 主键 (env, marketplace_id, browse_node_id),重出建议覆盖本行。写入方 `ebay_catmap_suggest`。`status`:`picked`(选出且过了机器闸)/ `no_pick`(LLM 说没有合适的)/ `gated`(选了但被机器闸拦下:不在候选集、不是当前树叶子、置信度不认识;`category_id` 为空,原因在 `gate_note`)/ `no_candidate`(没检索到候选,没调 LLM)。LLM 调用失败**不写行**(不覆盖旧建议)。`candidates` 是当时给 LLM 看的候选及来源(`local` / `api` / `local+api`),留作证据。`tree_version` 是出建议时的本地树版本,缺省范围按它跳过「当前版本已出过建议」的节点 |
+| `audit.ebay_category_map` | 一条放行记录 | 写入方只有 `ebay_catmap_promote`(人工逐条点名)。(env, marketplace_id, browse_node_id) 在 `status='approved'` 上唯一;重新放行时旧行置 `retired`、新行 `approved`,同一事务。`source` = `suggestion`(按建议)/ `manual`(人工指定了与建议不同的类目);`approved_run` / `approved_by` 取自那次运行的 `ops.runs` 行 |
+
+**读方只有一个判据**(`services/ebay_catmap.category_for` / `category_verdicts`):
+`status='approved'` **且** `confidence='高'` **且**目标类目在 `audit.ebay_categories`
+(当前树)里仍是叶子。结论四种:可用 / 没有映射 / 映射不是高 / 目标类目已不是叶子
+(含换版后已不在树里)。库读不到、库里没有该站点的类目树,一律抛错 —— 读不到不是
+「没有映射」。
+
+eBay 官方的美站类目结构原件另存在 `refdata/ebay_categories/`(出处见同目录
+`SOURCES.tsv`),**只给测试与离线查看用,不灌进 `audit.ebay_categories`**。

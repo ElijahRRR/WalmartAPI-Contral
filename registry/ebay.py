@@ -277,3 +277,62 @@ def accounts_snapshot_file() -> Path:
     """输入:无 → 输出:eBay 应用与账号的本地快照路径(含密钥,写入后 chmod 600,不进 git)。"""
     return paths.cache_dir() / "ebay_accounts_snapshot.json"
 
+
+
+# ── 类目映射(设计 §一 D7、§八;2026-12-10 加)────────────────────────
+#
+# 亚马逊类目(browse_node_id)→ eBay 叶子类目。LLM 只写建议表;放行表只由人工
+# 点名的 ebay_catmap_promote 写;上架链只认「已放行 + 高 + 目标仍是当前树叶子」。
+
+CATEGORY_MAP_SUGGESTIONS_TABLE = "audit.ebay_category_map_suggestions"
+CATEGORY_MAP_TABLE = "audit.ebay_category_map"
+TABLES = TABLES + (CATEGORY_MAP_SUGGESTIONS_TABLE, CATEGORY_MAP_TABLE)
+
+# 置信度三档(与沃尔玛侧映射表同一组词,但是 eBay 自己的常量,不引用那边)。
+CONF_HIGH, CONF_MID, CONF_LOW = "高", "中", "低"
+CONFIDENCES = (CONF_HIGH, CONF_MID, CONF_LOW)
+
+# 放行表的状态。行不物理删除:重新放行时旧行置 retired。
+MAP_APPROVED = "approved"
+MAP_RETIRED = "retired"
+# 放行的类目从哪来:按建议放行 / 人工指定了与建议不同的类目。
+MAP_SRC_SUGGESTION = "suggestion"
+MAP_SRC_MANUAL = "manual"
+
+# 建议表的状态(一行 = 一个亚马逊节点最近一次建议)。
+SUGGEST_PICKED = "picked"              # LLM 选了一个,且过了两道机器闸
+SUGGEST_NO_PICK = "no_pick"            # LLM 说候选里没有合适的
+SUGGEST_GATED = "gated"                # LLM 选了,但被机器闸拦下(不在候选集 / 不是叶子 / 置信度不认识)
+SUGGEST_NO_CANDIDATE = "no_candidate"  # 一个候选都没检索到,没调 LLM
+SUGGEST_STATUSES = (SUGGEST_PICKED, SUGGEST_NO_PICK, SUGGEST_GATED, SUGGEST_NO_CANDIDATE)
+
+# 候选来源(写进建议表的 candidates,留证据)。
+CATMAP_SRC_LOCAL = "local"             # 本地类目树叶子的词面检索
+CATMAP_SRC_API = "api"                 # eBay 类目建议接口(只在生产环境)
+CATMAP_SRC_BOTH = "local+api"
+
+# 读方给上架链的结论(category_verdicts):每个节点恰好一种。
+CATMAP_OK = "可用"
+CATMAP_NONE = "没有映射"
+CATMAP_NOT_HIGH = "映射不是高"
+CATMAP_NOT_LEAF = "目标类目已不是叶子"
+
+CATMAP_LOCAL_TOP_K = 15        # 本地检索取前几个
+CATMAP_MAX_CANDIDATES = 25     # 两路合并后最多给 LLM 看几个
+CATMAP_SAMPLE_TITLES = 5       # 每个节点取几条样本标题
+CATMAP_MAX_PATHS = 3           # 一个节点(DAG)最多带几条完整路径
+CATMAP_SUGGEST_LIMIT = 50      # ebay_catmap_suggest 缺省一轮处理几个节点
+# LLM 用途:沿用全仓 "default"。要单独的模型或单独记账,得先在
+# registry/resources.LLM_PURPOSE_ENV 登记新用途(那是沃尔玛侧文件,本扩展不改)。
+CATMAP_LLM_PURPOSE = "default"
+CATMAP_LLM_TEMPERATURE = 0.2
+CATMAP_LLM_MAX_TOKENS = 1024
+
+# eBay 官方的美站完整类目结构(类目变更页下载的原件,出处见同目录 SOURCES.tsv)。
+# 只给测试与离线查看用;audit.ebay_categories 只由类目接口写。
+OFFICIAL_CATEGORIES_DIR = Path(__file__).resolve().parent.parent / "refdata" / "ebay_categories"
+
+
+def official_categories_csv() -> Path:
+    """输入:无 → 输出:当前收录的 eBay 美站类目结构 CSV 原件路径。"""
+    return OFFICIAL_CATEGORIES_DIR / "US_New_Structure_Jun2026.csv"

@@ -2411,4 +2411,62 @@ CREATE TABLE IF NOT EXISTS audit.ebay_category_aspects (
     fetched_at      timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (env, marketplace_id, category_id)
 );
+
+-- ── 类目映射(设计 §一 D7、§八):亚马逊类目(browse_node_id)→ eBay 叶子类目。
+-- 对亚马逊侧的表只读;这两张表的写入方只有 services/ebay_catmap。行不物理删除。
+
+-- LLM 建议。一行 = 一个亚马逊节点**最近一次**的建议(重出建议覆盖本行)。
+-- LLM 只写这里,永不写放行表。candidates 是当时给 LLM 看的候选及来源
+-- (local / api / local+api),必须留:事后要能看出它是在什么里面挑的。
+-- status:picked(选出且过了机器闸)/ no_pick(LLM 说没有合适的)/
+-- gated(选了但被机器闸拦下,category_id 为空,原话在 gate_note)/
+-- no_candidate(没检索到候选,没调 LLM)。LLM 调用失败不写行(不覆盖旧建议)。
+CREATE TABLE IF NOT EXISTS audit.ebay_category_map_suggestions (
+    env             text NOT NULL,
+    marketplace_id  text NOT NULL,
+    browse_node_id  text NOT NULL,          -- 亚马逊类目节点
+    status          text NOT NULL,
+    category_id     text,                   -- 选出的 eBay 叶子类目;没选出来为空
+    category_path   text,
+    confidence      text CHECK (confidence IN ('高', '中', '低')),
+    reason          text,                   -- LLM 给的理由
+    gate_note       text,                   -- 机器闸拦下的原因
+    candidates      jsonb NOT NULL,
+    amazon_name     text,
+    amazon_path     text,                   -- 多条路径(DAG)用「 | 」连接
+    sample_titles   jsonb,
+    product_count   integer,                -- 出建议时挂在该节点上的产品数
+    listable_count  integer,                -- 其中可上架的近似数(排序用,不是准入判据)
+    model           text,
+    tree_version    text NOT NULL,          -- 出建议时的本地类目树版本
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (env, marketplace_id, browse_node_id)
+);
+
+-- 已放行的映射。唯一写入方是 ebay_catmap_promote(人工逐条点名)。
+-- 上架链只认 status='approved' 且 confidence='高' 且目标类目在当前树里仍是叶子。
+-- 重新放行同一节点:旧行置 retired、新行 approved,同一事务。
+CREATE TABLE IF NOT EXISTS audit.ebay_category_map (
+    id                    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    env                   text NOT NULL,
+    marketplace_id        text NOT NULL,
+    browse_node_id        text NOT NULL,
+    category_id           text NOT NULL,
+    category_path         text,             -- 放行时的路径,给人看
+    confidence            text NOT NULL CHECK (confidence IN ('高', '中', '低')),
+    status                text NOT NULL DEFAULT 'approved'
+                          CHECK (status IN ('approved', 'retired')),
+    tree_version          text NOT NULL,    -- 放行时的类目树版本
+    source                text NOT NULL,    -- suggestion(按建议)/ manual(人工指定类目)
+    suggested_category_id text,             -- 放行时建议表里的类目(留证据)
+    suggested_confidence  text,
+    approved_run          bigint,           -- ops.runs.id(放行的那次运行)
+    approved_by           text,             -- 那次运行的操作者
+    approved_at           timestamptz NOT NULL DEFAULT now(),
+    retired_at            timestamptz,
+    retired_run           bigint,
+    notes                 text
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ebay_category_map_approved_uidx
+    ON audit.ebay_category_map (env, marketplace_id, browse_node_id) WHERE status = 'approved';
 -- ══ eBay 扩展 结束 ═══════════════════════════════════════════════════

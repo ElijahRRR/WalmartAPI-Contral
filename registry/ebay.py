@@ -336,3 +336,55 @@ OFFICIAL_CATEGORIES_DIR = Path(__file__).resolve().parent.parent / "refdata" / "
 def official_categories_csv() -> Path:
     """输入:无 → 输出:当前收录的 eBay 美站类目结构 CSV 原件路径。"""
     return OFFICIAL_CATEGORIES_DIR / "US_New_Structure_Jun2026.csv"
+
+
+# ── 上架载荷(设计 §6.4、§6.6;2026-12-10 加)──────────────────────────
+#
+# 每个值后面注明出处。规范原件在 refdata/specs/ebay/;tests/test_ebay_conform.py
+# 直接读原件核对这些数字和取值,换版对不上会变红。
+
+# 长度与数量上限(sell_inventory 规范的字段说明原文)。
+TITLE_MAX = 80                  # Product.title:"Max Length: 80"
+DESCRIPTION_MAX = 4000          # Product.description:"Max Length: 4000"
+IMAGES_MAX = 24                 # Product.imageUrls:"up to 24 pictures in one listing"
+# commerce_taxonomy 规范 itemToAspectCardinality:"Up to 30 values can be supplied"
+ASPECT_VALUES_MAX = 30
+
+# 取值(sell_inventory 规范的字段说明里出现的原样写法)。
+CONDITION_NEW = "NEW"                     # InventoryItem.condition
+FORMAT_FIXED_PRICE = "FIXED_PRICE"        # EbayOfferDetailsWithKeys.format
+DURATION_GTC = "GTC"                      # listingDuration:一口价必须是 GTC
+OFFER_PUBLISHED = "PUBLISHED"             # EbayOfferDetailsWithAll.status
+OFFER_UNPUBLISHED = "UNPUBLISHED"
+
+# 类目属性约束的两组取值。⚠ **官方规范 JSON 没有列出这两组枚举**(字段说明只写
+# 「见 API 文档」),取值抄自 2026-08 调研时的官方类型页(记录在
+# docs/ebay_phase1_reference.md §4.4),那些页面现已改版。所以:代码遇到不认识的
+# 取值一律按最保守处理(当成「只能从给定值里选」「只能填一个」),并在摘要里计数;
+# 真账号第一次拉类目属性时要核对实际取值(设计 §十一)。
+ASPECT_MODE_FREE_TEXT = "FREE_TEXT"
+ASPECT_MODE_SELECTION_ONLY = "SELECTION_ONLY"
+ASPECT_CARDINALITY_MULTI = "MULTI"
+ASPECT_CARDINALITY_SINGLE = "SINGLE"
+
+# 商品标识「不适用」时要填的文本。官方规范(InventoryItem.product):该文本因站点
+# 而异,正式取法是 Trading API GeteBayDetails 的 ProductIdentifierUnavailableText。
+# ⚠ 美站这个取值是调研时记录的,没有用真账号取过;列入实测清单。
+IDENTIFIER_UNAVAILABLE_TEXT = {MARKETPLACE_US: "Does not apply"}
+
+# 错误码(sell_inventory 规范里 publishOffer 等操作的错误表)。
+ERR_SYSTEM = "25001"                 # A system error has occurred.(500,APPLICATION)
+ERR_CONCURRENT = "25025"             # Concurrent access ... Please try again later.(500)
+ERR_INCOMPLETE_ACCOUNT = "25018"     # Incomplete account information
+ERR_SELLING_LIMIT = "25026"          # Selling limit exceeded.
+# 可重试:eBay 自己的系统类错误(规范标为 APPLICATION 类)。
+RETRYABLE_ERRORS = frozenset({ERR_SYSTEM, ERR_CONCURRENT})
+# 账号级:再试别的商品也没用,本轮停掉这个账号。
+ACCOUNT_STOP_ERRORS = frozenset({ERR_INCOMPLETE_ACCOUNT, ERR_SELLING_LIMIT})
+
+# 类目属性映射调 LLM 的参数。用途沿用 default(单独记账要在沃尔玛侧登记新用途)。
+ASPECTS_LLM_PURPOSE = "default"
+ASPECTS_LLM_TEMPERATURE = 0.0
+ASPECTS_LLM_MAX_TOKENS = 1500
+ASPECTS_PROMPT_MAX = 30              # 一次给 LLM 看的属性数上限(必填的优先)
+ASPECT_OPTIONS_PROMPT_MAX = 60       # 每个属性给 LLM 看的可选值上限

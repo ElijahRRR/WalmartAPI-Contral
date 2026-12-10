@@ -16,14 +16,15 @@
 
 另:请求发出之前进程就中断的(流水里没有「请求发出」的时刻),确定没发出,直接落失败。
 
-只读 eBay,不补交任何东西。写库只写两处:流水的结论、登记簿的推进。
-`--dry-run` 时照常去 eBay 反查,但一行都不写,只报每条将怎么落。
+只读 eBay,不补交任何东西。写库只写两处:流水的结论、登记簿的推进。收尾时按登记簿
+的现状回写「eBay 上架表」:查清楚的行,表上的 Unknown 变成 Yes 或清掉。
+`--dry-run` 时照常去 eBay 反查,但一行都不写(库和表都不写),只报每条将怎么落。
 """
 
 import logging
 
-from registry import ebay
-from services import ebay_accounts, ebay_submit, notify_fmt
+from registry import db, ebay
+from services import ebay_accounts, ebay_sheet, ebay_submit, notify_fmt
 
 DANGEROUS = True
 
@@ -58,6 +59,19 @@ def run(params: dict) -> str:
             total[k] += out[k]
         sections.append((a["name"], out["rows"]))
 
+    # 回写上架表。表没登记或写不上不算对账失败(库里已经落定),但要说出来。
+    written = 0
+    if accounts and not dry:
+        names = {a["name"] for a in accounts}
+        try:
+            rows = [r for r in ebay_sheet.read_rows() if r["asin"] and r["store"] in names]
+            with db.pg_conn() as conn:
+                written = ebay_sheet.project(conn, env, rows)
+        except Exception as e:                          # noqa: BLE001
+            logger.exception("eBay 上架表回写失败")
+            warns.append(f"⚠ 上架表没回写成功({type(e).__name__}:{e}"[:300]
+                         + ");库里的结论是对的,下一轮上架或对账会再写")
+
     open_before = sum(total.values())
     gist = []
     if failed:
@@ -72,7 +86,7 @@ def run(params: dict) -> str:
         metrics=[("账号", len(accounts)), ("未落定的提交", open_before)],
         notes=[("已达(收编)", total["reached"]), ("未达(下轮上架重走这一步)", total["not_reached"]),
                ("读不到(无结论,不补交)", total["unreadable"]),
-               ("请求没发出", total["not_sent"])],
+               ("请求没发出", total["not_sent"]), ("回写表格行数", written)],
         sections=sections + [("没对账的账号", skipped_rows)],
         warns=warns,
         tail="未达的那几条:python cli.py ebay_list_new 会接着走"

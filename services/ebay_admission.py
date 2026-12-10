@@ -1,47 +1,24 @@
-"""eBay 上架的选品与准入(设计 docs/ebay_design.md §6.1)。
+"""eBay 上架的准入(设计 docs/ebay_design.md §6.1)。
 
-从沃尔玛侧的候选池出发(调用,不改),逐道闸筛出「这个账号现在能上的」产品,并
-为每条准备好内容与价格。每道闸挡下的都计数、留样例,供摘要点名。
+上什么由「eBay 上架表」点名(所有者 2026-12-10:不由程序自动选品)。本模块只回答
+「表上点名的这个产品,这个账号现在能不能上」,能上的备好内容与价格,不能上的给出
+原因。**清单只定范围,不免任何闸。**
 
-闸的顺序是先便宜后贵:先查库里的东西(类目映射、占用、品牌归属),再读货源
-数据(观测新不新、是不是二手货源、是不是定制品、价格算不算得出),最后才是
-要花钱的那一步(让 LLM 找类目属性)。
+闸的顺序是先便宜后贵:先查库里的东西(产品在不在库、审核过没过、类目映射、
+品牌归属),再读货源数据(观测新不新、货源能不能卖、是不是定制品、价格算不算
+得出),最后才是要花钱的那一步(让 LLM 找类目属性)。
 """
 
 import logging
-from collections import Counter
 
 from registry import ebay
-from services import (alloc_survey, amz_source, brand_key, ebay_catmap, ebay_conform,
-                      ebay_listings, ebay_pricing, ebay_source, ebay_taxonomy,
-                      maintenance_intents, product_pool)
+from services import (amz_source, brand_key, ebay_catmap, ebay_conform, ebay_listings,
+                      ebay_pricing, ebay_source, ebay_taxonomy)
 
 logger = logging.getLogger("services.ebay_admission")
 
-_EXAMPLES = 5        # 每种原因留几个样例 ASIN
 PENDING_LLM = "类目属性待生成(空跑不调 LLM)"
-
-
-class _Tally:
-    """按原因计数并留样例。"""
-
-    def __init__(self):
-        self.counts: Counter = Counter()
-        self.examples: dict[str, list[str]] = {}
-
-    def add(self, reason: str, asin: str) -> None:
-        self.counts[reason] += 1
-        bucket = self.examples.setdefault(reason, [])
-        if len(bucket) < _EXAMPLES:
-            bucket.append(asin)
-
-
-def _held_reason(holder: tuple[str, str], account: str) -> str:
-    """输入:(占着的账号, 状态) + 本账号 → 输出:未上原因。被拒过的单独点名(它不会自己再上)。"""
-    who, status = holder
-    if status == ebay.LISTING_REJECTED:
-        return "被 eBay 拒过(不再自动上)"
-    return "本账号已占位或已上架" if who == account else "已被别的 eBay 账号占着"
+_CHUNK = 50
 
 
 def _chunks(items: list, size: int):
@@ -51,18 +28,19 @@ def _chunks(items: list, size: int):
 
 def _prepare(conn, account: dict, bands: list | None, o, product: dict | None,
              category_id: str, rules_cache: dict, cache_only: bool):
-    """输入:一个候选的观测 + 产品数据 + 类目 → 输出:(内容, 价格, "") 或 (None, None, 做不成的原因)。
+    """输入:一个产品的观测 + 产品数据 + 类目 → 输出:(内容, 价格, "") 或 (None, None, 做不成的原因)。
 
-    选新品与续跑上一轮没走完的行共用这一份:两处各写一遍,闸就会一处严一处松。
+    新上架与续跑上一轮没走完的行共用这一份:两处各写一遍,闸就会一处严一处松。
     顺序是先便宜后贵,要花钱的 LLM 放在最后。
     """
     env, marketplace = account["env"], account["marketplace"]
     if product is None:
-        return None, None, "产品中心没有可用的产品数据"
+        return None, None, "产品库里没有这个产品的可用数据(没采集过或没有标题)"
     if o is None or o.scraped_at is None or not o.fresh:
-        return None, None, f"亚马逊观测超过 {ebay.OBSERVATION_MAX_AGE_HOURS} 小时或没有"
-    if maintenance_intents.used_offer(o.offer_condition):
-        return None, None, "货源是二手/翻新(上架一律按全新发)"
+        return None, None, f"亚马逊数据超过 {ebay.OBSERVATION_MAX_AGE_HOURS} 小时没更新或没采过"
+    ok, why = ebay_source.sellable(o)
+    if not ok:
+        return None, None, why
     if product.get("is_custom"):
         return None, None, "定制品"
     price, why = ebay_pricing.price_for(bands, product.get("price"), product.get("shipping"))
@@ -72,7 +50,7 @@ def _prepare(conn, account: dict, bands: list | None, o, product: dict | None,
         rules_cache[category_id] = ebay_taxonomy.aspects_of(env, marketplace, category_id)
     meta = rules_cache[category_id]
     if meta is None:
-        return None, None, "类目属性没同步(先跑 ebay_taxonomy_sync -p categories=)"
+        return None, None, f"类目 {category_id} 的属性没同步(先跑 ebay_taxonomy_sync -p categories=)"
     rules, _unknown = ebay_conform.aspect_rules(meta)
     try:
         llm_aspects = ebay_conform.ask_aspects(conn, product, rules, cache_only=cache_only)
@@ -92,7 +70,7 @@ def prepare_listed(conn, account: dict, bands: list | None, listing: dict, *,
     """输入:连接 + 账号 dict + 定价区间 + 已占位的登记行 → 输出:同 `_prepare`。
 
     给续跑用:上一轮占了位、还没建完报价的行,这一轮要重新备一份内容与价格。类目
-    用占位时定下的那个(登记行里的),不重新查映射;其余的闸与选新品时一条不少。
+    用占位时定下的那个(登记行里的),不重新查映射;其余的闸与新上架时一条不少。
     """
     asin = listing["asin"]
     o = ebay_source.observations([asin]).get(asin)
@@ -102,79 +80,72 @@ def prepare_listed(conn, account: dict, bands: list | None, listing: dict, *,
     return _prepare(conn, account, bands, o, product, str(listing["category_id"]), {}, cache_only)
 
 
-def select(conn, account: dict, bands: list | None, *, want: int,
-           cache_only: bool = False) -> dict:
-    """输入:连接 + 账号 dict + 该账号的定价区间 + 要选几条 → 输出:
-    {ready: [{asin, brand_key, category_id, content, price}], skipped: 计数,
-     examples: {原因: [样例 ASIN]}, pool: 候选池大小, gated: 候选池硬闸计数,
+def _admit_one(conn, account: dict, bands, asin: str, o, product, verdicts: dict,
+               bkey, owners: dict, rules_cache: dict, signatures: set, cache_only: bool):
+    """一个点名的产品过全部闸。输出:(备好的候选, "") 或 (None, 不能上的原因)。"""
+    env, name = account["env"], account["name"]
+    if product is None:
+        return None, "产品库里没有这个产品的可用数据(没采集过或没有标题)"
+    if o is None or o.audit_status != ebay.AUDIT_APPROVED:
+        state = (o.audit_status if o else None) or "还没审核"
+        return None, f"审核没通过(审核状态:{state})"
+    if not o.browse_node_id:
+        return None, "产品没有亚马逊类目节点"
+    verdict, category_id = verdicts[o.browse_node_id]
+    if verdict != ebay.CATMAP_OK:
+        return None, f"类目{verdict}(亚马逊节点 {o.browse_node_id})"
+    if bkey and owners.get(bkey, name) != name:
+        return None, f"品牌「{bkey}」已归 eBay 账号 {owners[bkey]}"
+    content, price, why = _prepare(conn, account, bands, o, product, category_id,
+                                   rules_cache, cache_only)
+    if content is None:
+        return None, why
+    sig = content["signature"]
+    if sig in signatures or ebay_listings.signature_holders(conn, env, name, [sig]):
+        return None, "发出去的内容与本账号已有的刊登相同"
+    signatures.add(sig)
+    return {"asin": asin, "brand_key": bkey, "category_id": category_id,
+            "content": content, "price": price}, ""
+
+
+def admit(conn, account: dict, bands: list | None, asins: list[str], *, want: int,
+          cache_only: bool = False) -> dict:
+    """输入:连接 + 账号 dict + 定价区间 + 点名的 ASIN(按表上的先后)+ 最多要几条 → 输出:
+    {ready: [{asin, brand_key, category_id, content, price}],
+     reasons: {asin: 不能上的原因}, untouched: [没轮到的 ASIN],
      unsynced_categories: [属性没同步的类目]}。
 
-    **分数只管排序,不设淘汰线**:eBay 上的品都没有 eBay 销量,照搬沃尔玛的分数线
-    会把整池否决。`cache_only=True`(空跑)时不新调 LLM:缓存里有就照常校验,
-    没有就记「类目属性待生成」。
+    按给的先后逐条过闸,备够 `want` 条就停,后面的原样放进 `untouched`(没轮到不是
+    不能上,不给原因)。产品是否已被占由调用方先查登记簿,这里不重复查。
+    `cache_only=True`(空跑)时不新调 LLM:缓存里有就照常校验,没有就记
+    「类目属性待生成」。
     """
-    env, name, marketplace = account["env"], account["name"], account["marketplace"]
-    tally = _Tally()
-    out = {"ready": [], "pool": 0, "gated": {}, "unsynced_categories": []}
-    if want <= 0:
-        out.update(skipped=tally.counts, examples=tally.examples)
-        return out
-
-    data = product_pool.load(conn, alloc_survey.sales_window())
-    scored, gated = product_pool.score_all(data)
-    scored.sort(key=lambda r: (-(r.get("score") or 0), r["asin"]))
-    out["pool"], out["gated"] = len(scored), dict(gated)
-    asins = [r["asin"] for r in scored]
-    by_asin = {r["asin"]: r for r in scored}
-
-    # ── 第一段:只查库的闸 ──
-    held = ebay_listings.holders(conn, env, asins)
-    cheap = []
-    for chunk in _chunks(asins, 2000):
-        obs = ebay_source.observations(chunk)
-        nodes = [o.browse_node_id for o in obs.values() if o.browse_node_id]
-        verdicts = ebay_catmap.category_verdicts(env, marketplace, nodes) if nodes else {}
-        keys = {a: brand_key.brand_key(by_asin[a].get("brand"), by_asin[a].get("manufacturer"))
-                for a in chunk}
-        owners = ebay_listings.brand_owners(conn, env, [k for k in keys.values() if k])
-        for asin in chunk:
-            o = obs.get(asin)
-            if asin in held:
-                tally.add(_held_reason(held[asin], name), asin)
-            elif o is None or not o.browse_node_id:
-                tally.add("产品没有亚马逊类目节点", asin)
-            elif verdicts[o.browse_node_id][0] != ebay.CATMAP_OK:
-                tally.add("类目" + verdicts[o.browse_node_id][0], asin)
-            elif keys[asin] and owners.get(keys[asin], name) != name:
-                tally.add("品牌已归别的 eBay 账号", asin)
-            else:
-                cheap.append((asin, o, verdicts[o.browse_node_id][1], keys[asin]))
-        if len(cheap) >= want * ebay.ADMISSION_OVERSAMPLE:
-            break
-
-    # ── 第二段:读货源数据、算价、生成内容 ──
+    env, marketplace = account["env"], account["marketplace"]
+    out = {"ready": [], "reasons": {}, "untouched": [], "unsynced_categories": []}
+    todo = list(dict.fromkeys(a for a in asins if a))
     rules_cache: dict[str, list | None] = {}
     signatures: set[str] = set()
-    for chunk in _chunks(cheap, 50):
-        if len(out["ready"]) >= want:
-            break
-        products = amz_source.fetch_products([c[0] for c in chunk])
-        for asin, o, category_id, bkey in chunk:
+    done = 0                                    # todo 里已经判过的条数
+    while done < len(todo) and len(out["ready"]) < want:
+        chunk = todo[done:done + _CHUNK]
+        obs = ebay_source.observations(chunk)
+        products = amz_source.fetch_products(chunk)
+        nodes = [o.browse_node_id for o in obs.values() if o.browse_node_id]
+        verdicts = ebay_catmap.category_verdicts(env, marketplace, nodes) if nodes else {}
+        keys = {a: brand_key.brand_key(products[a].get("brand"), products[a].get("manufacturer"))
+                for a in chunk if a in products}
+        owners = ebay_listings.brand_owners(conn, env, [k for k in keys.values() if k])
+        for asin in chunk:
             if len(out["ready"]) >= want:
                 break
-            content, price, why = _prepare(conn, account, bands, o, products.get(asin),
-                                           category_id, rules_cache, cache_only)
-            if content is None:
-                tally.add(why, asin)
-                continue
-            sig = content["signature"]
-            if sig in signatures or \
-                    ebay_listings.signature_holders(conn, env, name, [sig]):
-                tally.add("发出去的内容与本账号已有的刊登相同", asin)
-                continue
-            signatures.add(sig)
-            out["ready"].append({"asin": asin, "brand_key": bkey, "category_id": category_id,
-                                 "content": content, "price": price})
+            done += 1
+            ready, why = _admit_one(conn, account, bands, asin, obs.get(asin), products.get(asin),
+                                    verdicts, keys.get(asin), owners, rules_cache, signatures,
+                                    cache_only)
+            if ready is None:
+                out["reasons"][asin] = why
+            else:
+                out["ready"].append(ready)
+    out["untouched"] = todo[done:]
     out["unsynced_categories"] = sorted(c for c, meta in rules_cache.items() if meta is None)
-    out.update(skipped=tally.counts, examples=tally.examples)
     return out

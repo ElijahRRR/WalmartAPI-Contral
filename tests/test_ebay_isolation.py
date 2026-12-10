@@ -139,7 +139,6 @@ _INFRA = {
 }
 # 沃尔玛侧业务模块:只许用点名的这几个(设计 §3.2;加一个要先改设计)。
 _ALLOWED = {
-    "services.product_pool": {"load", "score_all", "norm_channel"},
     "services.amz_source": {"fetch_products", "latest_seen", "Seen", "MARKETPLACE",
                             "MIN_INVENTORY", "IN_STOCK_QTY", "SNAPSHOT_FRESH_HOURS"},
     "services.maintenance_intents": {"classify", "used_offer"},
@@ -148,7 +147,6 @@ _ALLOWED = {
     "services.brand_key": {"brand_key"},
     "services.upc_pool": {"claim", "mark_used", "release"},
     "services.stores": {"registered_names"},
-    "services.alloc_survey": {"sales_window"},
     "api._client": {"backoff"},
 }
 

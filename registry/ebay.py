@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from registry import paths
-from registry.resources import Bitable
+from registry.resources import Bitable, Spreadsheet
 
 # ── 环境 ─────────────────────────────────────────────────────────────
 
@@ -453,3 +453,41 @@ POLICY_NAMES = {"payment": "Standard payment", "return": "Standard returns",
                 "fulfillment": "Free standard shipping"}
 POLICY_KINDS = ("payment", "return", "fulfillment")
 LOCATION_KEY = "main"
+
+
+# ── eBay 上架表(所有者 2026-12-10:上架像沃尔玛那样用飞书表格当入口)──────────
+#
+# 一张飞书**电子表格**,一行 = 让某个 eBay 账号上某个 ASIN。「店铺」「ASIN」两列由人填,
+# 其余列由程序回写。**列按表头名定位**(services/sheet_layout,与沃尔玛上架表同一套):
+# 所有者调列顺序、加自己的列都不影响;表头缺了或重复则整轮拒绝读写。
+#
+# 表只定「上什么」;**上没上、上到哪一步一律以库里的登记簿为准**(catalog.ebay_listings)。
+# 程序回写的几列是登记簿的投影,被人改了或清了,下一轮会按库里的写回去。
+LISTING_SHEET = Spreadsheet(
+    name="eBay 上架表",
+    token=os.environ.get("FEISHU_EBAY_SHEET_TOKEN", ""),
+    sheet_id=os.environ.get("FEISHU_EBAY_LISTING_SHEET_ID", ""),
+    columns=("store", "asin", "sku", "category", "price", "listed", "listing_id",
+             "list_date", "not_listed_reason"),
+    headers={
+        "store": "店铺",                    # 人填:eBay 账号表里的「账号」
+        "asin": "ASIN",                     # 人填
+        "sku": "SKU",                       # 以下程序回写
+        "category": "eBay类目",
+        "price": "eBay价格",
+        "listed": "是否上架",
+        "listing_id": "eBay编号",
+        "list_date": "上架日期",
+        "not_listed_reason": "未上架理由",
+    },
+)
+# 「是否上架」的取值,与沃尔玛上架表同义:Yes = 已发布;Unknown = 有提交结果不明、
+# 等对账(也算已提交,不重复提交);空 = 还没上。
+LISTED_YES = "Yes"
+LISTED_UNKNOWN = "Unknown"
+SHEET_TZ = ZoneInfo("Asia/Shanghai")       # 「上架日期」按北京时间的日期写
+
+# 产品审核通过在库里的写法(catalog.products.audit_status)。沃尔玛侧没有可引用的常量
+# (各处 SQL 里直接写的字面量),这里登记一份,tests/test_ebay_admission.py 拿它与
+# 候选池 SQL 对表,那边改了写法会变红。
+AUDIT_APPROVED = "approved"

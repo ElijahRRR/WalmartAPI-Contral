@@ -102,6 +102,10 @@ FEISHU_EBAY_APPS_TABLE_ID=
 FEISHU_EBAY_ACCOUNTS_TABLE_ID=
 # 「eBay 定价表」的 table_id(同一个多维表格;上架前必须填)
 FEISHU_EBAY_PRICING_TABLE_ID=
+# 「eBay 上架表」是一张飞书**电子表格**(不是多维表格):表格网址 /sheets/ 后面那段,
+# 以及 ?sheet= 后面的工作表 id
+FEISHU_EBAY_SHEET_TOKEN=
+FEISHU_EBAY_LISTING_SHEET_ID=
 """
 
 

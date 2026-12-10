@@ -5,14 +5,15 @@
 查询:每个 ASIN 取最近一次采集,邮编校验对不上的观测不算(与
 `services/amz_source` 的 `_SQL`、`services/maintenance_intents` 的取数逐条对应)。
 
-判断「有货没货、是不是二手货源」不在这里做,调用方用沃尔玛侧现成的判据
-(`maintenance_intents.classify` / `used_offer`)。
+「货源现在能不能卖」只有一个出处 `sellable`:上架判「能不能上」、同步判「放 5 件
+还是 0 件」都问它,判据是沃尔玛侧定过稿的那一份(`maintenance_intents.classify`,
+只传货源侧的信号)加库存门槛(`amz_source.MIN_INVENTORY`),eBay 不另写一套。
 """
 
 from dataclasses import dataclass
 
 from registry import db, ebay, resources
-from services import amz_source
+from services import amz_source, maintenance_intents
 
 
 @dataclass(frozen=True)
@@ -72,3 +73,27 @@ def observations(asins) -> dict[str, Observation]:
             stock_count=stock_count, stock_state=str(stock_state) if stock_state else None,
             stock_status=stock_status, offer_condition=offer_condition)
     return out
+
+
+def sellable(o: Observation) -> tuple[bool, str]:
+    """输入:一次观测 → 输出:(货源现在能不能卖, 不能卖的原因)。
+
+    不能卖的几种:亚马逊已下架、货源是二手/翻新、不可售、无购物车、缺货
+    (`maintenance_intents.classify` 命中任何一档),或亚马逊可见库存低于门槛。
+    有货但没采到具体数量时按沃尔玛侧同一个保守量算(`amz_source.IN_STOCK_QTY`);
+    连有没有货都不知道 → 不能卖(未知不当有货)。
+    ⚠ 调用方要先判观测新不新鲜:这里只回答「按这次观测看」。
+    """
+    action, _code, text = maintenance_intents.classify(
+        outcome=o.outcome, stock_status=o.stock_status, stock_state=o.stock_state,
+        offer_condition=o.offer_condition)
+    if action:
+        return False, f"亚马逊货源现在不能卖:{text}"
+    stock = o.stock_count
+    if stock is None and str(o.stock_state or "") == "in_stock":
+        stock = amz_source.IN_STOCK_QTY
+    if stock is None:
+        return False, "亚马逊库存未知"
+    if stock < amz_source.MIN_INVENTORY:
+        return False, f"亚马逊库存不足 {amz_source.MIN_INVENTORY}"
+    return True, ""

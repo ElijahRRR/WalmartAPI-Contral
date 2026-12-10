@@ -124,7 +124,8 @@ def reserve(conn, account: dict, candidate: dict, workflow: str) -> tuple[dict |
 # ── 读 ───────────────────────────────────────────────────────────────
 
 _COLS = ("sku", "env", "account", "marketplace_id", "asin", "upc", "brand_key", "category_id",
-         "status", "offer_id", "listing_id", "payload_sig", "attempts", "sent_price", "sent_qty")
+         "status", "offer_id", "listing_id", "payload_sig", "attempts", "sent_price", "sent_qty",
+         "published_at", "last_error")
 _SELECT = "SELECT " + ", ".join(f"l.{c}" for c in _COLS) + f" FROM {ebay.LISTINGS_TABLE} l"
 
 
@@ -187,6 +188,35 @@ def signature_holders(conn, env: str, account: str, signatures: list[str]) -> di
                     f"WHERE env = %s AND account = %s AND payload_sig = ANY(%s) "
                     f"AND status IN ({_CAPACITY_IN})", (env, account, list(signatures)))
         return dict(cur.fetchall())
+
+
+def for_asins(conn, env: str, asins: list[str]) -> dict[str, dict]:
+    """输入:环境 + ASIN 列表 → 输出:{asin: 登记行}(只含没被释放的;一个产品最多一行)。
+
+    给上架表用:表上每一行「现在是什么状态」都从这里来 —— 被哪个账号占着、走到
+    哪一步、编号与价格是多少、被拒的原因是什么。
+    """
+    if not asins:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute(f"{_SELECT} WHERE l.env = %s AND l.asin = ANY(%s) "
+                    f"AND l.status <> '{ebay.LISTING_RELEASED}'", (env, list(asins)))
+        return {row["asin"]: row for row in _rows(cur)}
+
+
+def error_text(last_error) -> str:
+    """输入:登记行的 last_error → 输出:给人看的一句原因(没有回空串)。"""
+    if not isinstance(last_error, dict) or not last_error:
+        return ""
+    local = str(last_error.get("local") or "")
+    if local == "catalog_overwrite":
+        return "商品内容被 eBay 目录改写(" + "、".join(last_error.get("fields") or []) + ")"
+    errors = [e for e in last_error.get("errors") or [] if isinstance(e, dict)]
+    first = errors[0] if errors else {}
+    detail = str(first.get("longMessage") or first.get("message") or last_error.get("message") or "")
+    ids = "、".join(str(i) for i in last_error.get("error_ids") or [])
+    text = (local + ":" if local else "") + detail.strip()
+    return (text + (f"(错误码 {ids})" if ids else ""))[:300]
 
 
 def get(conn, sku: str) -> dict | None:

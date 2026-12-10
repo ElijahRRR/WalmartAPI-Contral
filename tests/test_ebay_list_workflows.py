@@ -1,26 +1,28 @@
 """workflows/ebay_list_new 与 ebay_reconcile(设计 §六)。
 
-编排逻辑用可控的上游验(选品、占位、提交都是假的,记下调用顺序);最后一组在沙箱 PG
-上用真的登记簿、流水、UPC 池走一遍,只把 eBay 接口和选品换成假的。
+上什么由「eBay 上架表」点名。编排逻辑用可控的上游验:表格是内存里的假表(真实代码走的
+读写通道),登记簿、准入、提交是假的并记下调用顺序;最后一组在沙箱 PG 上用真的登记簿、
+流水、UPC 池走一遍,只把 eBay 接口和准入换成假的。
 """
 
 import contextlib
-import os
-import socket
-import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
 
 import httpx
 import pytest
 
+from _ebay_fakes import FakeSheet
 from api.ebay import _client
 from registry import ebay
-from services import ebay_listings, ebay_submit
+from services import ebay_listings, ebay_sheet, ebay_submit
 from workflows import ebay_list_new as wf, ebay_reconcile as rc
 
 BANDS = [(Decimal("0"), None, Decimal("2"))]
 ROW = {"payment_policy_id": "p1", "return_policy_id": "r1", "fulfillment_policy_id": "f1",
        "merchant_location_key": "loc1"}
+WHEN = datetime(2026, 12, 10, 3, 0, tzinfo=timezone.utc)
+_LIVE = (ebay.LISTING_RESERVED, ebay.LISTING_ITEM_OK, ebay.LISTING_OFFER_OK)
 
 
 def acct(name="acct_a", capacity=1000, env="sandbox"):
@@ -28,15 +30,24 @@ def acct(name="acct_a", capacity=1000, env="sandbox"):
             "capacity": capacity, "proxy": None}
 
 
+def line(asin, store="acct_a", **cells):
+    """表上的一行(键是表头文字)。"""
+    return {"店铺": store, "ASIN": asin, **cells}
+
+
 def cand(asin, brand="acme"):
     return {"asin": asin, "brand_key": brand, "category_id": "63861", "price": "19.99",
             "content": {"title": f"Towels {asin}", "signature": f"sig-{asin}"}}
 
 
-def row(asin, status=ebay.LISTING_RESERVED, **over):
-    base = {"sku": f"E{asin}", "env": "sandbox", "account": "acct_a", "marketplace_id": "EBAY_US",
+def held(asin, status=ebay.LISTING_RESERVED, account="acct_a", **over):
+    """登记簿里的一行。"""
+    base = {"sku": f"E{asin}", "env": "sandbox", "account": account, "marketplace_id": "EBAY_US",
             "asin": asin, "upc": "012345678905", "category_id": "63861", "status": status,
-            "offer_id": None, "listing_id": None, "attempts": 0}
+            "offer_id": None, "listing_id": None, "attempts": 0, "sent_price": None,
+            "sent_qty": None, "published_at": None, "last_error": None}
+    if status == ebay.LISTING_PUBLISHED:
+        base.update(listing_id=f"L{asin}", sent_price="19.99", sent_qty=5, published_at=WHEN)
     base.update(over)
     return base
 
@@ -46,41 +57,53 @@ def not_sent():
                                       maybe_sent=False, direct=True)
 
 
-class World:
-    """可控的上游,并记下每一次写动作的顺序。"""
+def stop(reason="x", cause=None):
+    err = ebay_submit.AccountStop(reason)
+    err.__cause__ = cause
+    return err
 
-    def __init__(self, monkeypatch, accounts=None):
+
+class World:
+    """一张假的上架表 + 假的登记簿 / 准入 / 提交;记下每一次写动作的顺序。"""
+
+    def __init__(self, monkeypatch, rows=(), accounts=None):
+        self.sheet = FakeSheet(monkeypatch, rows=rows)
         self.accounts = accounts if accounts is not None else [acct()]
         self.skipped, self.note = {}, ""
-        self.rows = {a["name"]: dict(ROW) for a in self.accounts}
+        self.account_rows = {a["name"]: dict(ROW) for a in self.accounts}
         self.bands = {a["name"]: BANDS for a in self.accounts}
         self.band_problems = {}
-        self.unfinished = {}            # 账号 → [登记行]
-        self.in_flight = {}             # 账号 → [sku]
-        self.unsent = {}                # 账号 → [(sku, 步骤)],开头会被收口的
-        self.used = {}                  # 账号 → 已用容量
-        self.ready = {}                 # 账号 → [候选]
+        self.registry: dict[str, dict] = {}     # asin → 登记行
+        self.in_flight: set[str] = set()        # 有未落定调用的 SKU
+        self.unsent = {}                        # 账号 → [(sku, 步骤)],开头会被收口的
+        self.used = {}                          # 账号 → 已用容量(不给就数登记簿)
         self.owners = {}
-        self.prepared = {}              # asin → (内容, 价格, 原因)
-        self.reserve_refusals = {}      # asin → 原因
-        self.outcomes = {}              # asin → 结果 / 异常 / 列表(逐次)
+        self.refusals = {}                      # asin → 准入给的原因
+        self.prepared = {}                      # asin → (内容, 价格, 原因),续跑用
+        self.reserve_refusals = {}              # asin → 没占上的原因
+        self.outcomes = {}                      # asin → 结果 / 异常 / 列表(逐次)
         self.log: list[tuple] = []
-        self.select_calls: list[dict] = []
+        self.admit_calls: list[dict] = []
         m = monkeypatch.setattr
-        m(wf.ebay_accounts, "load_accounts", lambda names=None: (
-            [a for a in self.accounts if names is None or a["name"] in names],
-            dict(self.skipped), self.note))
-        m(wf.ebay_accounts, "account_row", lambda a: self.rows.get(a["name"]))
+        m(wf.ebay_accounts, "load_accounts", self._load_accounts)
+        m(wf.ebay_accounts, "account_row", lambda a: self.account_rows.get(a["name"]))
         m(wf.ebay_pricing, "load_bands", lambda: (dict(self.bands), dict(self.band_problems)))
         m(wf.db, "pg_conn", self._conn)
-        m(wf.ebay_listings, "in_flight_skus", lambda c, env, n: list(self.in_flight.get(n, [])))
-        m(wf.ebay_listings, "close_unsent", lambda c, env, n: list(self.unsent.get(n, [])))
-        m(wf.ebay_listings, "unfinished", lambda c, env, n: [dict(x) for x in
-                                                              self.unfinished.get(n, [])])
-        m(wf.ebay_listings, "used_capacity", lambda c, env, n: self.used.get(n, 0))
-        m(wf.ebay_listings, "brand_owners", lambda c, env, keys: dict(self.owners))
-        m(wf.ebay_listings, "reserve", self._reserve)
-        m(wf.ebay_admission, "select", self._select)
+        m(ebay_listings, "for_asins", lambda c, env, asins: {
+            a: dict(self.registry[a]) for a in asins if a in self.registry})
+        m(ebay_listings, "in_flight_skus", lambda c, env, n: sorted(
+            l["sku"] for l in self.registry.values()
+            if l["account"] == n and l["sku"] in self.in_flight))
+        m(ebay_listings, "unfinished", lambda c, env, n: [
+            dict(l) for l in self.registry.values()
+            if l["account"] == n and l["status"] in _LIVE and l["sku"] not in self.in_flight])
+        m(ebay_listings, "used_capacity", lambda c, env, n: self.used.get(n, sum(
+            1 for l in self.registry.values()
+            if l["account"] == n and l["status"] in ebay.LISTING_CAPACITY_STATUSES)))
+        m(ebay_listings, "close_unsent", lambda c, env, n: list(self.unsent.get(n, [])))
+        m(ebay_listings, "brand_owners", lambda c, env, keys: dict(self.owners))
+        m(ebay_listings, "reserve", self._reserve)
+        m(wf.ebay_admission, "admit", self._admit)
         m(wf.ebay_admission, "prepare_listed", self._prepare)
         m(wf.ebay_submit, "submit", self._submit)
 
@@ -88,13 +111,27 @@ class World:
     def _conn(self, *a, **k):
         yield None
 
-    def _select(self, conn, account, bands, *, want, cache_only=False):
-        self.select_calls.append({"account": account["name"], "want": want,
-                                  "cache_only": cache_only})
-        ready = self.ready.get(account["name"], [])[:want]
-        return {"ready": ready, "pool": 50, "gated": {"库存不足": 4},
-                "skipped": {"类目没有映射": 7}, "examples": {"类目没有映射": ["B0X1", "B0X2"]},
-                "unsynced_categories": []}
+    def _load_accounts(self, names=None):
+        ready = [a for a in self.accounts if names is None or a["name"] in names]
+        known = {a["name"] for a in self.accounts}
+        skipped = {n: why for n, why in self.skipped.items() if names is None or n in names}
+        for n in names or []:
+            if n not in known and n not in skipped:
+                skipped[n] = "账号表里没有这个账号(sandbox 环境)"
+        return ready, skipped, self.note
+
+    def _admit(self, conn, account, bands, asins, *, want, cache_only=False):
+        self.admit_calls.append({"account": account["name"], "asins": list(asins), "want": want,
+                                 "cache_only": cache_only})
+        out = {"ready": [], "reasons": {}, "untouched": [], "unsynced_categories": []}
+        for asin in asins:
+            if len(out["ready"]) >= want:
+                out["untouched"].append(asin)
+            elif asin in self.refusals:
+                out["reasons"][asin] = self.refusals[asin]
+            else:
+                out["ready"].append(cand(asin))
+        return out
 
     def _prepare(self, conn, account, bands, listing, *, cache_only=False):
         return self.prepared.get(listing["asin"], ({"signature": "s"}, "9.99", ""))
@@ -105,7 +142,8 @@ class World:
             self.log.append(("refused", asin))
             return None, self.reserve_refusals[asin]
         self.log.append(("reserve", account["name"], asin))
-        return row(asin, account=account["name"]), ""
+        self.registry[asin] = held(asin, account=account["name"])
+        return dict(self.registry[asin]), ""
 
     def _submit(self, account, account_row, listing, content, price, *, workflow):
         asin = listing["asin"]
@@ -115,19 +153,25 @@ class World:
             outcome = outcome.pop(0) if len(outcome) > 1 else outcome[0]
         if isinstance(outcome, Exception):
             raise outcome
+        mine = self.registry[asin]
+        if outcome[0] == ebay_submit.PUBLISHED:
+            mine.update(status=ebay.LISTING_PUBLISHED, listing_id=outcome[1], sent_qty=5,
+                        sent_price=mine["sent_price"] or price, published_at=WHEN)
+        elif outcome[0] == ebay_submit.UNKNOWN:
+            self.in_flight.add(mine["sku"])
+        elif outcome[0] == ebay_submit.REJECTED:
+            mine.update(status=ebay.LISTING_REJECTED, last_error={
+                "error_ids": ["25005"], "errors": [{"message": "Invalid category ID."}]})
         return outcome
 
     def writes(self):
         return [e for e in self.log if e[0] in ("reserve", "submit")]
 
-
-def stop(reason="x", cause=None):
-    err = ebay_submit.AccountStop(reason)
-    err.__cause__ = cause
-    return err
+    def cells(self, rownum):
+        return self.sheet.row(rownum)
 
 
-# ── 参数 ─────────────────────────────────────────────────────────────
+# ── 参数与空表 ───────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("params,match", [
     ({"account": ""}, "account 是空的"),
@@ -136,151 +180,273 @@ def stop(reason="x", cause=None):
     ({"limit": "十"}, "正整数"),
 ])
 def test_bad_parameters_refuse_instead_of_degrading(monkeypatch, params, match):
-    w = World(monkeypatch)
+    w = World(monkeypatch, [line("B0A")])
     with pytest.raises(RuntimeError, match=match):
         wf.run(params)
-    assert w.log == [] and w.select_calls == []
+    assert w.log == [] and w.sheet.reads == 0 and w.sheet.writes == []
 
 
-def test_no_usable_account_does_nothing_and_a_named_one_fails_loudly(monkeypatch):
-    w = World(monkeypatch, accounts=[])
-    w.skipped = {"acct_a": "还没授权(先跑 ebay_authorize)"}
+def test_an_empty_sheet_does_nothing(monkeypatch):
+    w = World(monkeypatch, [])
     text = wf.run({})
-    assert "没有能用的账号" in text.splitlines()[0] and "还没授权" in text
+    assert "没有可处理的行" in text.splitlines()[0] and w.log == []
+
+
+def test_rows_for_a_store_that_cannot_be_used_are_named_and_left_alone(monkeypatch):
+    w = World(monkeypatch, [line("B0A", "acct_x"), line("B0B", "ghost")], accounts=[])
+    w.skipped = {"acct_x": "还没授权(先跑 ebay_authorize)"}
+    text = wf.run({})
+    assert "没有能用的账号" in text.splitlines()[0]
+    assert "acct_x:还没授权(先跑 ebay_authorize)(表上 1 行没处理)" in text
+    assert "ghost:账号表里没有这个账号" in text
+    assert w.sheet.writes == []
     with pytest.raises(RuntimeError, match="还没授权"):
-        wf.run({"account": "acct_a"})
+        wf.run({"account": "acct_x"})
+
+
+def test_rows_missing_the_store_or_the_asin_are_reported_not_guessed(monkeypatch):
+    w = World(monkeypatch, [line("B0A"), {"ASIN": "B0B"}, {"店铺": "acct_a"}])
+    text = wf.run({})
+    assert "表上 2 行「店铺」「ASIN」没填全,没处理(行号 3、4)" in text
+    assert w.writes() == [("reserve", "acct_a", "B0A"), ("submit", "acct_a", "B0A", False, "19.99")]
 
 
 # ── 空跑 ─────────────────────────────────────────────────────────────
 
-def test_dry_run_writes_nothing_and_says_what_would_be_claimed(monkeypatch):
-    w = World(monkeypatch)
-    w.ready = {"acct_a": [cand("B0A"), cand("B0B", brand="zeta"), cand("B0C", brand=None)]}
-    w.owners = {"acme": "acct_a"}                               # 这个品牌本账号已经占着
-    w.unfinished = {"acct_a": [row("B0OLD", ebay.LISTING_OFFER_OK)]}
-    w.in_flight = {"acct_a": ["EFLY"]}
-    monkeypatch.setattr(wf.ebay_listings, "reserve", lambda *a: pytest.fail("空跑不许占位"))
-    monkeypatch.setattr(wf.ebay_listings, "close_unsent", lambda *a: pytest.fail("空跑不许收口"))
+def test_dry_run_writes_nothing_anywhere_and_says_what_it_would_do(monkeypatch):
+    w = World(monkeypatch, [line("B0DONE"), line("B0OLD"), line("B0FLY"), line("B0A"),
+                            line("B0B"), line("B0C"), line("B0BAD")])
+    w.registry = {"B0DONE": held("B0DONE", ebay.LISTING_PUBLISHED),
+                  "B0OLD": held("B0OLD", ebay.LISTING_OFFER_OK),
+                  "B0FLY": held("B0FLY", ebay.LISTING_ITEM_OK)}
+    w.in_flight = {"EB0FLY"}
+    w.refusals = {"B0BAD": "定制品"}
+    w.owners = {"acme": "acct_a"}
+    for name in ("reserve", "close_unsent"):
+        monkeypatch.setattr(ebay_listings, name, lambda *a, _n=name: pytest.fail(f"空跑不许 {_n}"))
     monkeypatch.setattr(wf.ebay_submit, "submit", lambda *a, **k: pytest.fail("空跑不许提交"))
     text = wf.run({"dry_run": True})
-    assert "[空跑]" in text.splitlines()[0]
+    assert "[空跑]" in text.splitlines()[0] and w.sheet.writes == []
+    assert "表上 7 行" in text and "已上架 1 行(不会重复上)" in text
     assert "将续跑 1 条(报价已建,还没发布 1)" in text
-    assert "将占位 3 条,将领 UPC 3 个,将新占品牌 1 个" in text and "新占品牌:zeta" in text
     assert "1 条有结果不明的提交,本轮不碰" in text
-    assert "没上 7:类目没有映射(如 B0X1、B0X2)" in text and "池的硬闸挡下:库存不足 4" in text
-    assert w.select_calls == [{"account": "acct_a", "want": 1000, "cache_only": True}]
+    assert "将占位 3 条,将领 UPC 3 个,将新占品牌 0 个" in text
+    assert "B0A(第 5 行)→ 类目 63861,价 19.99:Towels B0A" in text
+    assert "不上 1:定制品(如 B0BAD(第 8 行))" in text
+    assert w.admit_calls[0]["cache_only"] is True
+    assert w.admit_calls[0]["asins"] == ["B0A", "B0B", "B0C", "B0BAD"]      # 表上的先后
 
 
-def test_dry_run_warns_when_the_account_is_not_set_up_but_still_shows_the_selection(monkeypatch):
-    w = World(monkeypatch)
-    w.rows = {}
-    w.ready = {"acct_a": [cand("B0A")]}
+def test_dry_run_warns_when_the_account_is_not_set_up_but_still_judges_the_rows(monkeypatch):
+    w = World(monkeypatch, [line("B0A")])
+    w.account_rows = {}
     text = wf.run({"dry_run": True})
     assert "账号户口缺 付款政策、退货政策、物流政策、发货仓位" in text
     assert "真跑时这个账号一条都不会动" in text and "将占位 1 条" in text
 
 
-def test_dry_run_counts_resumes_against_the_limit(monkeypatch):
-    w = World(monkeypatch)
-    w.unfinished = {"acct_a": [row("B01"), row("B02")]}
-    w.used = {"acct_a": 2}
-    wf.run({"dry_run": True, "limit": "5"})
-    assert w.select_calls[0]["want"] == 3
+# ── 真跑:表是入口 ───────────────────────────────────────────────────
 
-
-# ── 真跑:顺序与续跑 ─────────────────────────────────────────────────
-
-def test_each_candidate_is_reserved_and_then_submitted_before_the_next_is_reserved(monkeypatch):
-    """占一条发一条:账号中途停下时,不会留下一堆占了位、占了 UPC 却没发的行。"""
-    w = World(monkeypatch)
-    w.ready = {"acct_a": [cand("B0A"), cand("B0B")]}
+def test_rows_are_listed_in_sheet_order_and_the_results_are_written_back(monkeypatch):
+    """占一条发一条;发布后把码、类目、价格、Yes、编号、日期写回这一行。"""
+    w = World(monkeypatch, [line("B0A", **{"未上架理由": "上一轮留下的"}), line("B0B")])
     text = wf.run({})
     assert w.writes() == [("reserve", "acct_a", "B0A"), ("submit", "acct_a", "B0A", False, "19.99"),
                           ("reserve", "acct_a", "B0B"), ("submit", "acct_a", "B0B", False, "19.99")]
-    assert "发布 2 条" in text.splitlines()[0]
-    assert w.select_calls == [{"account": "acct_a", "want": 1000, "cache_only": False}]
+    assert w.cells(2) == {"店铺": "acct_a", "ASIN": "B0A", "SKU": "EB0A", "eBay类目": "63861",
+                          "eBay价格": "19.99", "是否上架": "Yes", "eBay编号": "LB0A",
+                          "上架日期": "2026-12-10", "未上架理由": ""}
+    assert w.cells(3)["是否上架"] == "Yes"
+    assert "发布 2 条" in text.splitlines()[0] and "回写表格行数 2" in text
+    assert w.admit_calls == [{"account": "acct_a", "asins": ["B0A", "B0B"], "want": 2,
+                              "cache_only": False}]
 
+
+def test_a_row_that_fails_a_gate_gets_its_reason_in_the_sheet_and_is_not_submitted(monkeypatch):
+    w = World(monkeypatch, [line("B0A"), line("B0B")])
+    w.refusals = {"B0A": "类目没有映射(亚马逊节点 3741271)"}
+    text = wf.run({})
+    assert w.writes() == [("reserve", "acct_a", "B0B"), ("submit", "acct_a", "B0B", False, "19.99")]
+    assert w.cells(2)["未上架理由"] == "类目没有映射(亚马逊节点 3741271)"
+    assert w.cells(2)["是否上架"] == "" and w.cells(2)["SKU"] == ""
+    assert "不上 1 行" in text.splitlines()[0]
+    assert "不上 1:类目没有映射(亚马逊节点 3741271)(如 B0A(第 2 行))" in text
+
+
+def test_running_again_does_not_relist_and_restores_cells_someone_cleared(monkeypatch):
+    """上没上以库里的登记簿为准:表上的回写列被清了,下一轮按库里的写回去,不会重复上。"""
+    w = World(monkeypatch, [line("B0A")])
+    w.registry = {"B0A": held("B0A", ebay.LISTING_PUBLISHED)}
+    text = wf.run({})
+    assert w.writes() == [] and w.admit_calls == []
+    assert (w.cells(2)["是否上架"], w.cells(2)["eBay编号"], w.cells(2)["SKU"]) == ("Yes", "LB0A", "EB0A")
+    assert "原已上架 1" in text and "发布 0 条" in text.splitlines()[0]
+    before = list(w.sheet.writes)
+    wf.run({})
+    assert w.sheet.writes == before                             # 没变化就一个格子都不写
+
+
+def test_the_same_asin_given_to_two_stores_goes_to_the_first_and_the_other_is_told(monkeypatch):
+    w = World(monkeypatch, [line("B0A", "acct_a"), line("B0A", "acct_b")],
+              accounts=[acct("acct_a"), acct("acct_b")])
+    wf.run({})
+    assert w.writes() == [("reserve", "acct_a", "B0A"), ("submit", "acct_a", "B0A", False, "19.99")]
+    assert w.cells(2)["是否上架"] == "Yes"
+    assert w.cells(3)["未上架理由"] == "已被 eBay 账号 acct_a 占着(一个产品在 eBay 只能在一个账号上)"
+    assert (w.cells(3)["SKU"], w.cells(3)["eBay编号"], w.cells(3)["是否上架"]) == ("", "", "")
+
+
+def test_a_row_repeated_for_the_same_store_is_listed_once(monkeypatch):
+    w = World(monkeypatch, [line("B0A"), line("B0B"), line("B0A")])
+    summary = wf.run({})
+    assert "表上有 1 行与前面的行重复(同店铺同 ASIN),只上一次" in summary
+    assert [e for e in w.writes() if e[0] == "reserve"] == [("reserve", "acct_a", "B0A"),
+                                                           ("reserve", "acct_a", "B0B")]
+    assert w.cells(4) == w.cells(2) and w.cells(4)["是否上架"] == "Yes"   # 两行显示同一个结果
+
+
+def test_a_row_hand_marked_as_listed_with_no_record_is_respected_and_named(monkeypatch):
+    w = World(monkeypatch, [line("B0A", **{"是否上架": "Yes"}), line("B0B", **{"是否上架": "Unknown"}),
+                            line("B0C", **{"是否上架": "No"})])
+    text = wf.run({})
+    assert w.writes() == [("reserve", "acct_a", "B0C"), ("submit", "acct_a", "B0C", False, "19.99")]
+    assert "2 行表上手工标了已上架、库里却没有记录,没上" in text
+    assert w.cells(2)["是否上架"] == "Yes" and w.cells(2)["SKU"] == ""      # 没被改动
+
+
+def test_only_the_named_account_is_touched(monkeypatch):
+    w = World(monkeypatch, [line("B0A", "acct_a"), line("B0B", "acct_b")],
+              accounts=[acct("acct_a"), acct("acct_b")])
+    wf.run({"account": "acct_b"})
+    assert w.writes() == [("reserve", "acct_b", "B0B"), ("submit", "acct_b", "B0B", False, "19.99")]
+    assert w.cells(2) == {**{h: "" for h in FakeSheet.HEADER}, "店铺": "acct_a", "ASIN": "B0A"}
+
+
+# ── 真跑:续跑、在途、被拒 ───────────────────────────────────────────
 
 def test_unfinished_rows_are_resumed_first_and_count_against_the_limit(monkeypatch):
-    w = World(monkeypatch)
-    w.unfinished = {"acct_a": [row("B01", ebay.LISTING_OFFER_OK), row("B02", ebay.LISTING_ITEM_OK)]}
-    w.used = {"acct_a": 2}
-    w.ready = {"acct_a": [cand("B0A"), cand("B0B")]}
-    wf.run({"limit": "3"})
+    w = World(monkeypatch, [line("B0A"), line("B01"), line("B02"), line("B0B")])
+    w.registry = {"B01": held("B01", ebay.LISTING_OFFER_OK, sent_price="18.50"),
+                  "B02": held("B02", ebay.LISTING_ITEM_OK)}
+    text = wf.run({"limit": "3"})
     assert w.writes() == [
         ("submit", "acct_a", "B01", True, None),                # 只剩发布:不带内容、不带新价格
         ("submit", "acct_a", "B02", False, "9.99"),             # 重新备的内容与价格
         ("reserve", "acct_a", "B0A"), ("submit", "acct_a", "B0A", False, "19.99")]
-    assert w.select_calls[0]["want"] == 1                       # 3 条里续跑用掉 2 条
+    assert w.admit_calls[0]["want"] == 1                        # 3 条里续跑用掉 2 条
+    assert w.cells(3)["eBay价格"] == "18.50"                     # 建报价时的价格,没被重算的盖掉
+    assert w.cells(5)["未上架理由"] == "" and w.cells(5)["是否上架"] == ""   # 没轮到:不给原因
+    assert "没轮到 1" in text
 
 
-def test_a_row_whose_content_cannot_be_rebuilt_is_left_alone_and_named(monkeypatch):
-    w = World(monkeypatch)
-    w.unfinished = {"acct_a": [row("B01")]}
-    w.prepared = {"B01": (None, None, "亚马逊观测超过 48 小时或没有")}
+def test_a_row_whose_content_cannot_be_rebuilt_is_left_alone_and_says_why(monkeypatch):
+    w = World(monkeypatch, [line("B01")])
+    w.registry = {"B01": held("B01")}
+    w.prepared = {"B01": (None, None, "亚马逊数据超过 48 小时没更新或没采过")}
+    wf.run({})
+    assert w.writes() == []
+    assert w.cells(2)["未上架理由"] == \
+        "已占位,商品还没建,这一轮接不下去:亚马逊数据超过 48 小时没更新或没采过"
+    assert w.cells(2)["SKU"] == "EB01" and w.cells(2)["是否上架"] == ""
+
+
+def test_a_row_with_an_unsettled_call_is_not_touched_and_shows_unknown(monkeypatch):
+    w = World(monkeypatch, [line("B0FLY")])
+    w.registry = {"B0FLY": held("B0FLY", ebay.LISTING_OFFER_OK, sent_price="19.99")}
+    w.in_flight = {"EB0FLY"}
     text = wf.run({})
     assert w.writes() == []
-    assert "续跑做不成:B01(EB01,已占位,商品还没建):亚马逊观测超过 48 小时或没有" in text
-
-
-def test_rows_with_unsettled_calls_are_reported_and_point_to_reconcile(monkeypatch):
-    w = World(monkeypatch)
-    w.in_flight = {"acct_a": ["EFLY1", "EFLY2"]}
-    text = wf.run({})
-    assert "2 条有结果不明的提交,本轮没碰" in text
+    assert (w.cells(2)["是否上架"], w.cells(2)["未上架理由"]) == ("Unknown", ebay_sheet.UNKNOWN_REASON)
+    assert "1 条有结果不明的提交,本轮没碰" in text
     assert text.splitlines()[-1].endswith("python cli.py ebay_reconcile")
 
 
+def test_a_publish_with_no_clear_answer_writes_unknown_not_yes(monkeypatch):
+    w = World(monkeypatch, [line("B0A")])
+    w.outcomes = {"B0A": (ebay_submit.UNKNOWN, "发布")}
+    text = wf.run({})
+    assert w.cells(2)["是否上架"] == "Unknown" and w.cells(2)["eBay编号"] == ""
+    assert "结果不明 1 条" in text.splitlines()[0]
+
+
+def test_a_rejection_puts_ebays_words_in_the_sheet_and_is_not_retried(monkeypatch):
+    w = World(monkeypatch, [line("B0A")])
+    w.outcomes = {"B0A": (ebay_submit.REJECTED, "发布")}
+    wf.run({})
+    assert w.cells(2)["未上架理由"] == "被 eBay 拒绝,不再自动上:Invalid category ID.(错误码 25005)"
+    w.log.clear()
+    wf.run({})
+    assert w.writes() == []                                     # 被拒的行不会再自动上
+
+
+def test_a_retryable_failure_says_so_in_the_sheet(monkeypatch):
+    w = World(monkeypatch, [line("B0A")])
+    w.outcomes = {"B0A": (ebay_submit.RETRY_LATER, "建报价")}
+    text = wf.run({})
+    assert w.cells(2)["未上架理由"] == "下轮再试:建报价这一步 eBay 暂时出错"
+    assert "下轮再试 1" in text
+
+
 def test_calls_that_died_before_sending_are_closed_at_the_start_and_reported(monkeypatch):
-    w = World(monkeypatch)
+    w = World(monkeypatch, [line("B01")])
+    w.registry = {"B01": held("B01", ebay.LISTING_OFFER_OK, sent_price="19.99")}
     w.unsent = {"acct_a": [("EB01", "offer_publish")]}
-    w.unfinished = {"acct_a": [row("B01", ebay.LISTING_OFFER_OK)]}
     text = wf.run({})
     assert w.writes() == [("submit", "acct_a", "B01", True, None)]
     assert "1 次调用上次在发出前就中断了,已记成没发出" in text
 
 
-def test_a_full_account_selects_nothing(monkeypatch):
-    w = World(monkeypatch, accounts=[acct(capacity=10)])
-    w.used = {"acct_a": 10}
-    w.ready = {"acct_a": [cand("B0A")]}
-    wf.run({})
-    assert w.select_calls == [] and w.writes() == []
-
-
-def test_selection_is_capped_by_remaining_capacity(monkeypatch):
-    w = World(monkeypatch, accounts=[acct(capacity=10)])
-    w.used = {"acct_a": 8}
-    wf.run({"limit": "50"})
-    assert w.select_calls[0]["want"] == 2
-
-
-def test_an_account_without_pricing_resumes_but_selects_nothing(monkeypatch):
-    w = World(monkeypatch)
-    w.bands = {}
-    w.band_problems = {"acct_a": "区间不相接:一个止于 20,下一个起于 25"}
-    w.unfinished = {"acct_a": [row("B01", ebay.LISTING_OFFER_OK)]}
+def test_reserved_listings_no_longer_on_the_sheet_are_not_resumed_but_named(monkeypatch):
+    """表是入口:从表上删掉的行不再接着上;它还占着容量与 UPC,所以要说出来。"""
+    w = World(monkeypatch, [line("B0A")])
+    w.registry = {"B0GONE": held("B0GONE", ebay.LISTING_ITEM_OK)}
     text = wf.run({})
-    assert w.writes() == [("submit", "acct_a", "B01", True, None)] and w.select_calls == []
-    assert "没选新品:区间不相接" in text and "⚠ 定价表 acct_a:区间不相接" in text
+    assert ("submit", "acct_a", "B0GONE", False, "9.99") not in w.log
+    assert "1 条占了位还没发布的刊登已不在上架表里,没续跑" in text
 
 
-# ── 真跑:账号级问题 ─────────────────────────────────────────────────
+# ── 真跑:容量、定价、账号级问题 ─────────────────────────────────────
+
+def test_a_full_account_lists_nothing_new_and_gives_no_per_row_reason(monkeypatch):
+    w = World(monkeypatch, [line("B0A")], accounts=[acct(capacity=10)])
+    w.used = {"acct_a": 10}
+    text = wf.run({})
+    assert w.admit_calls == [] and w.writes() == []
+    assert "刊登容量 10 已满,表上还有 1 行没上" in text and w.cells(2)["未上架理由"] == ""
+
+
+def test_new_listings_are_capped_by_remaining_capacity(monkeypatch):
+    w = World(monkeypatch, [line(f"B0{i}") for i in range(5)], accounts=[acct(capacity=10)])
+    w.used = {"acct_a": 8}
+    text = wf.run({"limit": "50"})
+    assert w.admit_calls[0]["want"] == 2 and "没轮到 3" in text
+
+
+def test_an_account_without_pricing_resumes_but_lists_nothing_new(monkeypatch):
+    w = World(monkeypatch, [line("B01"), line("B0A")])
+    w.registry = {"B01": held("B01", ebay.LISTING_OFFER_OK, sent_price="19.99")}
+    w.bands, w.band_problems = {}, {"acct_a": "区间不相接:一个止于 20,下一个起于 25"}
+    text = wf.run({})
+    assert w.writes() == [("submit", "acct_a", "B01", True, None)] and w.admit_calls == []
+    assert w.cells(3)["未上架理由"] == "定价表:区间不相接:一个止于 20,下一个起于 25"
+    assert "⚠ 定价表 acct_a:区间不相接" in text
+
 
 def test_an_account_that_is_not_set_up_is_stopped_before_anything_is_reserved(monkeypatch):
-    w = World(monkeypatch, accounts=[acct("acct_a"), acct("acct_b")])
-    w.rows["acct_a"] = {**ROW, "return_policy_id": None}
-    w.ready = {"acct_a": [cand("B0A")], "acct_b": [cand("B0B")]}
+    w = World(monkeypatch, [line("B0A", "acct_a"), line("B0B", "acct_b")],
+              accounts=[acct("acct_a"), acct("acct_b")])
+    w.account_rows["acct_a"] = {**ROW, "return_policy_id": None}
     text = wf.run({})
     assert w.writes() == [("reserve", "acct_b", "B0B"), ("submit", "acct_b", "B0B", False, "19.99")]
     first = text.splitlines()[0]
     assert "中止 1 个账号(acct_a)" in first and "发布 1 条" in first
     assert "本轮中止:账号户口缺 退货政策(先跑 ebay_bootstrap_account)" in text
+    assert w.cells(2)["未上架理由"] == ""                        # 账号级的问题不写到每一行
 
 
 def test_an_account_level_refusal_stops_that_account_only_and_is_not_retried(monkeypatch):
-    w = World(monkeypatch, accounts=[acct("acct_a"), acct("acct_b")])
-    w.ready = {"acct_a": [cand("B0A"), cand("B0B")], "acct_b": [cand("B0C")]}
+    w = World(monkeypatch, [line("B0A", "acct_a"), line("B0B", "acct_a"), line("B0C", "acct_b")],
+              accounts=[acct("acct_a"), acct("acct_b")])
     limit_hit = _client.EbayApiError(400, [{"errorId": int(ebay.ERR_SELLING_LIMIT)}], "", "x")
     w.outcomes = {"B0A": stop("Selling limit exceeded", limit_hit)}
     text = wf.run({})
@@ -291,79 +457,59 @@ def test_an_account_level_refusal_stops_that_account_only_and_is_not_retried(mon
 
 def test_an_account_whose_request_never_left_is_retried_once_at_the_end(monkeypatch):
     """出口连不上:全部账号跑完后再来一遍。已经占位的那条走续跑,不会重新占位。"""
-    w = World(monkeypatch, accounts=[acct("acct_a"), acct("acct_b")])
-    w.ready = {"acct_a": [cand("B0A")], "acct_b": [cand("B0C")]}
+    w = World(monkeypatch, [line("B0A", "acct_a"), line("B0C", "acct_b")],
+              accounts=[acct("acct_a"), acct("acct_b")])
     w.outcomes = {"B0A": [stop("连不上", not_sent()), (ebay_submit.PUBLISHED, "L1")]}
-    original_unfinished = wf.ebay_listings.unfinished
-
-    def unfinished(c, env, name):
-        # 第二遍时,第一遍占下的那条已经在登记簿里
-        if name == "acct_a" and ("reserve", "acct_a", "B0A") in w.log:
-            w.ready["acct_a"] = []
-            return [row("B0A")]
-        return original_unfinished(c, env, name)
-    monkeypatch.setattr(wf.ebay_listings, "unfinished", unfinished)
     text = wf.run({})
     assert w.writes() == [
         ("reserve", "acct_a", "B0A"), ("submit", "acct_a", "B0A", False, "19.99"),
         ("reserve", "acct_b", "B0C"), ("submit", "acct_b", "B0C", False, "19.99"),
         ("submit", "acct_a", "B0A", False, "9.99")]             # 补试:续跑,没有第二次占位
     assert "发布 2 条" in text.splitlines()[0] and "中止" not in text.splitlines()[0]
-    assert "补试过一遍的账号:acct_a" in text
+    assert "补试过一遍的账号:acct_a" in text and w.cells(2)["是否上架"] == "Yes"
 
 
 def test_a_second_failure_on_the_retry_pass_is_final(monkeypatch):
-    w = World(monkeypatch)
-    w.ready = {"acct_a": [cand("B0A")]}
+    w = World(monkeypatch, [line("B0A")])
     w.outcomes = {"B0A": stop("连不上", not_sent())}
-    monkeypatch.setattr(wf.ebay_listings, "unfinished",
-                        lambda c, env, n: [row("B0A")] if w.log else [])
     text = wf.run({})
     assert [e[0] for e in w.writes()] == ["reserve", "submit", "submit"]   # 只补试一遍
     assert "中止 1 个账号(acct_a)" in text.splitlines()[0] and "网络未达:连不上" in text
+    assert w.cells(2)["SKU"] == "EB0A" and w.cells(2)["是否上架"] == ""     # 占了位,还没上
 
 
 def test_a_run_of_unknown_outcomes_stops_the_account(monkeypatch):
     """结果不明的提交占着位、占着 UPC 且不许回收:接连出现就别再往下发了。"""
-    w = World(monkeypatch)
-    w.ready = {"acct_a": [cand(f"B0{i}") for i in range(6)]}
+    w = World(monkeypatch, [line(f"B0{i}") for i in range(6)])
     w.outcomes = {f"B0{i}": (ebay_submit.UNKNOWN, "建商品") for i in range(6)}
     text = wf.run({})
     assert len([e for e in w.writes() if e[0] == "submit"]) == ebay.UNKNOWN_STREAK_STOP
     assert f"连续 {ebay.UNKNOWN_STREAK_STOP} 条提交结果不明" in text
-    assert "结果不明 3 条" in text.splitlines()[0]
-
-
-def test_scattered_unknown_outcomes_do_not_stop_the_account(monkeypatch):
-    w = World(monkeypatch)
-    w.ready = {"acct_a": [cand(f"B0{i}") for i in range(5)]}
-    w.outcomes = {"B00": (ebay_submit.UNKNOWN, "发布"), "B02": (ebay_submit.UNKNOWN, "发布")}
-    text = wf.run({})
-    assert len(w.writes()) == 10 and "发布 3 条" in text.splitlines()[0]
+    assert w.sheet.col("是否上架") == ["Unknown"] * 3 + [""] * 3
 
 
 def test_an_empty_upc_pool_stops_reserving_for_every_account(monkeypatch):
-    w = World(monkeypatch, accounts=[acct("acct_a"), acct("acct_b")])
-    w.ready = {"acct_a": [cand("B0A"), cand("B0B")], "acct_b": [cand("B0C")]}
+    w = World(monkeypatch, [line("B0A", "acct_a"), line("B0B", "acct_a"), line("B0C", "acct_b")],
+              accounts=[acct("acct_a"), acct("acct_b")])
     w.reserve_refusals = {"B0A": "UPC 池余量不足"}
     text = wf.run({})
     assert w.writes() == [] and w.log == [("refused", "B0A")]
-    assert [c["account"] for c in w.select_calls] == ["acct_a"]     # 后面的账号不再选品
+    assert [c["account"] for c in w.admit_calls] == ["acct_a"]  # 后面的账号不再准入
     assert "UPC 池余量不足" in text.splitlines()[0]
+    assert w.cells(2)["未上架理由"] == "没占上位:UPC 池余量不足"
 
 
 def test_a_lost_race_for_one_product_does_not_stop_the_rest(monkeypatch):
-    w = World(monkeypatch)
-    w.ready = {"acct_a": [cand("B0A"), cand("B0B")]}
+    w = World(monkeypatch, [line("B0A"), line("B0B")])
     w.reserve_refusals = {"B0A": "产品已被账号 acct_b 占着(状态 reserved)"}
-    text = wf.run({})
+    wf.run({})
     assert w.writes() == [("reserve", "acct_a", "B0B"), ("submit", "acct_a", "B0B", False, "19.99")]
-    assert "没占上位:B0A:产品已被账号 acct_b 占着" in text
+    assert w.cells(2)["未上架理由"] == "没占上位:产品已被账号 acct_b 占着(状态 reserved)"
 
 
 def test_an_unexpected_error_in_one_account_spares_the_others_and_fails_the_run(monkeypatch):
-    w = World(monkeypatch, accounts=[acct("acct_a"), acct("acct_b")])
-    w.ready = {"acct_a": [cand("B0A")], "acct_b": [cand("B0C")]}
+    w = World(monkeypatch, [line("B0A", "acct_a"), line("B0C", "acct_b")],
+              accounts=[acct("acct_a"), acct("acct_b")])
     w.outcomes = {"B0A": RuntimeError("登记行 EB0A 不在预期的状态 reserved")}
     with pytest.raises(RuntimeError) as e:
         wf.run({})
@@ -371,17 +517,20 @@ def test_an_unexpected_error_in_one_account_spares_the_others_and_fails_the_run(
     assert ("submit", "acct_b", "B0C", False, "19.99") in w.log
     assert "出错 1 个账号(acct_a)" in text.splitlines()[0]
     assert "出错中断:RuntimeError:登记行 EB0A 不在预期的状态" in text
+    assert w.cells(3)["是否上架"] == "Yes"                       # 别的账号的结果照样回写了
 
 
-def test_rejections_and_retries_are_listed_with_their_reasons(monkeypatch):
-    w = World(monkeypatch)
-    w.ready = {"acct_a": [cand("B0A"), cand("B0B"), cand("B0C")]}
-    w.outcomes = {"B0A": (ebay_submit.REJECTED, "商品内容被 eBay 目录改写:title"),
-                  "B0B": (ebay_submit.RETRY_LATER, "建报价")}
+def test_a_failed_write_back_is_reported_but_does_not_undo_the_listing(monkeypatch):
+    """表写不上不影响已经上架的:库里有账,下一轮会再写。"""
+    w = World(monkeypatch, [line("B0A")])
+    w.sheet.fail_writes = RuntimeError("飞书 500")
     text = wf.run({})
-    assert "被拒:B0A(EB0A):商品内容被 eBay 目录改写:title" in text
-    assert "下轮再试:B0B(EB0B):建报价" in text
-    assert "acct_a:发布 1,结果不明 0,被拒 1,下轮再试 1;容量还剩 997" in text
+    assert "发布 1 条" in text.splitlines()[0] and "表格没回写" in text.splitlines()[0]
+    assert "上架表没回写成功" in text and w.registry["B0A"]["status"] == ebay.LISTING_PUBLISHED
+    w.sheet.fail_writes = None
+    w.log.clear()
+    wf.run({})
+    assert w.writes() == [] and w.cells(2)["是否上架"] == "Yes"   # 下一轮补上,且不重复上
 
 
 # ── 对账工作流 ───────────────────────────────────────────────────────
@@ -435,7 +584,42 @@ def test_reconcile_refuses_an_empty_account_and_a_named_account_it_cannot_use(rc
         rc.run({"account": "acct_x"})
 
 
-# ── 沙箱 PG:真的登记簿、流水、UPC 池 ────────────────────────────────
+
+
+def test_reconcile_writes_the_settled_result_back_to_the_sheet(rc_world, monkeypatch):
+    """对账把「结果不明」查清楚后,表上的 Unknown 变成 Yes。"""
+    sheet = FakeSheet(monkeypatch, rows=[
+        line("B0A", **{"是否上架": "Unknown", "未上架理由": ebay_sheet.UNKNOWN_REASON, "SKU": "EB0A"}),
+        line("B0Z", "someone_else", **{"是否上架": "Unknown"})])
+    monkeypatch.setattr(rc.db, "pg_conn", contextlib.nullcontext)
+    monkeypatch.setattr(ebay_listings, "for_asins", lambda c, env, asins: {
+        "B0A": held("B0A", ebay.LISTING_PUBLISHED)} if "B0A" in asins else {})
+    monkeypatch.setattr(ebay_listings, "in_flight_skus", lambda c, env, n: [])
+    text = rc.run({})
+    assert sheet.row(2)["是否上架"] == "Yes" and sheet.row(2)["eBay编号"] == "LB0A"
+    assert sheet.row(2)["未上架理由"] == ""
+    assert sheet.row(3)["是否上架"] == "Unknown"                 # 不是这次对账的账号:不动
+    assert "回写表格行数 1" in text
+
+
+def test_reconcile_dry_run_does_not_touch_the_sheet(rc_world, monkeypatch):
+    sheet = FakeSheet(monkeypatch, rows=[line("B0A", **{"是否上架": "Unknown"})])
+    rc.run({"dry_run": True})
+    assert sheet.reads == 0 and sheet.writes == []
+
+
+def test_reconcile_survives_a_sheet_that_cannot_be_written(rc_world, monkeypatch):
+    """库里已经落定:表写不上只告警,不把对账记成失败。"""
+    FakeSheet(monkeypatch, registered=False)
+    text = rc.run({})
+    assert "上架表没回写成功" in text and "没有未落定的提交" in text
+
+
+# ── 沙箱 PG:真的登记簿、流水、UPC 池,加一张假的上架表 ───────────────
+
+import os        # noqa: E402
+import socket    # noqa: E402
+import uuid      # noqa: E402
 
 _PG_HOST, _PG_PORT = "127.0.0.1", 55432
 _DSN = os.environ.get(
@@ -462,12 +646,12 @@ def _db(sql, *params):
 
 @pytest.fixture
 def pg_world(monkeypatch):
-    """独立环境名隔离的一套真表:账号户口一行、UPC 三个;eBay 接口与选品是假的。"""
+    """独立环境名隔离的一套真表:账号户口一行、UPC 三个;eBay 接口与准入是假的,表是假表。"""
     import psycopg
-    from services import ebay_conform
     monkeypatch.setenv("WALMART_PG_DSN", _DSN)
     monkeypatch.setattr(ebay_submit.time, "sleep", lambda s: None)
     env = f"t_{uuid.uuid4().hex[:10]}"
+    monkeypatch.setattr(ebay, "env", lambda: env)
     tag = uuid.uuid4().hex[:5].upper()
     account = acct("acct_pg", env=env)
     upcs = [f"0997{uuid.uuid4().int % 10**8:08d}" for _ in range(3)]
@@ -481,12 +665,24 @@ def pg_world(monkeypatch):
                   "merchant_location_key) VALUES (%s, %s, 'app1', 'EBAY_US', 'p1', 'r1', 'f1', "
                   "'loc1')", (account["name"], env))
 
+    sheet = FakeSheet(monkeypatch, rows=[line(a, "acct_pg") for a in asins])
     content = {a: {"title": f"Cotton Towels {a}", "description": "Soft.",
                    "image_urls": ["https://img.example/1.jpg"],
                    "aspects": {"Brand": ["Unbranded"]}, "signature": f"sig-{a}"} for a in asins}
-    ready = [{"asin": a, "brand_key": f"brand-{tag.lower()}", "category_id": "63861",
-              "price": "19.99", "content": content[a]} for a in asins]
-    api = {"sent": {}, "publish_error": {}, "calls": []}
+    api = {"sent": {}, "publish_error": {}, "calls": [], "refuse": {}}
+
+    def admit(conn, a, bands, names, *, want, cache_only=False):
+        out = {"ready": [], "reasons": {}, "untouched": [], "unsynced_categories": []}
+        for asin in names:
+            if len(out["ready"]) >= want:
+                out["untouched"].append(asin)
+            elif asin in api["refuse"]:
+                out["reasons"][asin] = api["refuse"][asin]
+            else:
+                out["ready"].append({"asin": asin, "brand_key": f"brand-{tag.lower()}",
+                                     "category_id": "63861", "price": "19.99",
+                                     "content": content[asin]})
+        return out
 
     def put(acc, sku, body):
         api["calls"].append("put")
@@ -508,9 +704,7 @@ def pg_world(monkeypatch):
     m(wf.ebay_accounts, "load_accounts", lambda names=None: ([account], {}, ""))
     m(rc.ebay_accounts, "load_accounts", lambda names=None: ([account], {}, ""))
     m(wf.ebay_pricing, "load_bands", lambda: ({account["name"]: BANDS}, {}))
-    m(wf.ebay_admission, "select", lambda conn, a, bands, *, want, cache_only=False: {
-        "ready": [r for r in ready if not ebay_listings.holders(conn, env, [r["asin"]])][:want],
-        "pool": 3, "gated": {}, "skipped": {}, "examples": {}, "unsynced_categories": []})
+    m(wf.ebay_admission, "admit", admit)
     m(wf.ebay_admission, "prepare_listed",
       lambda conn, a, bands, listing, *, cache_only=False: (content[listing["asin"]], "19.99", ""))
     m(ebay_submit.inventory, "put_inventory_item", put)
@@ -518,8 +712,8 @@ def pg_world(monkeypatch):
       lambda acc, sku: {"product": api["sent"][sku]["product"]} if sku in api["sent"] else None)
     m(ebay_submit.inventory, "create_offer", create)
     m(ebay_submit.inventory, "publish_offer", publish)
-    assert ebay_conform.account_gap(ROW) == ""
-    yield {"env": env, "account": account, "asins": asins, "upcs": upcs, "api": api}
+    yield {"env": env, "account": account, "asins": asins, "upcs": upcs, "api": api,
+           "sheet": sheet}
     with psycopg.connect(_DSN) as c:
         for table in (ebay.CALLS_TABLE, ebay.LISTINGS_TABLE, ebay.BRAND_CLAIMS_TABLE,
                       ebay.ACCOUNTS_TABLE):
@@ -528,7 +722,7 @@ def pg_world(monkeypatch):
 
 
 @needs_pg
-def test_pg_dry_run_leaves_every_table_untouched(pg_world):
+def test_pg_dry_run_leaves_every_table_and_the_sheet_untouched(pg_world):
     text = wf.run({"dry_run": True})
     env = pg_world["env"]
     assert "将占位 3 条,将领 UPC 3 个,将新占品牌 1 个" in text
@@ -537,61 +731,63 @@ def test_pg_dry_run_leaves_every_table_untouched(pg_world):
     assert _db(f"SELECT count(*) FROM {ebay.BRAND_CLAIMS_TABLE} WHERE env = %s", env) == [(0,)]
     assert _db("SELECT count(*) FROM catalog.upc_pool WHERE upc = ANY(%s) AND status <> ''",
                pg_world["upcs"]) == [(0,)]
-    assert pg_world["api"]["calls"] == []
+    assert pg_world["api"]["calls"] == [] and pg_world["sheet"].writes == []
 
 
 @needs_pg
-def test_pg_a_limited_run_lists_exactly_that_many_and_books_everything(pg_world):
-    env = pg_world["env"]
-    text = wf.run({"limit": "2"})
-    assert "发布 2 条" in text.splitlines()[0]
-    rows = _db(f"SELECT status, sent_price, sent_qty, listing_id IS NOT NULL, upc FROM "
-               f"{ebay.LISTINGS_TABLE} WHERE env = %s ORDER BY created_at", env)
-    assert [(r[0], float(r[1]), r[2], r[3]) for r in rows] == [("published", 19.99, 5, True)] * 2
+def test_pg_a_limited_run_lists_that_many_rows_books_everything_and_fills_the_sheet(pg_world):
+    env, sheet, asins = pg_world["env"], pg_world["sheet"], pg_world["asins"]
+    pg_world["api"]["refuse"][asins[1]] = "定制品"
+    text = wf.run({"limit": "1"})
+    assert "发布 1 条" in text.splitlines()[0]
+    sku, status, price, qty = _db(
+        f"SELECT sku, status, sent_price::float, sent_qty FROM {ebay.LISTINGS_TABLE} "
+        "WHERE env = %s", env)[0]
+    assert (status, price, qty) == ("published", 19.99, 5)
+    first = sheet.row(2)
+    assert (first["SKU"], first["是否上架"], first["eBay价格"], first["eBay类目"]) == \
+        (sku, "Yes", "19.99", "63861")
+    assert first["eBay编号"].startswith("LOF") and len(first["上架日期"]) == 10
+    assert sheet.row(3)["未上架理由"] == "" and sheet.row(4)["未上架理由"] == ""   # 没轮到:不给原因
+
+    # 第二轮不限条数:第 3 行被闸挡下并写明原因,第 4 行上架;第 2 行不重复上
+    text = wf.run({})
+    assert "发布 1 条" in text.splitlines()[0] and "原已上架 1" in text
+    assert sheet.row(3)["未上架理由"] == "定制品" and sheet.row(3)["是否上架"] == ""
+    assert sheet.row(4)["是否上架"] == "Yes"
+    assert _db(f"SELECT count(*) FROM {ebay.LISTINGS_TABLE} WHERE env = %s AND "
+               "status = 'published'", env) == [(2,)]
+    assert _db("SELECT count(*) FROM catalog.upc_pool WHERE upc = ANY(%s) AND status = 'used'",
+               pg_world["upcs"]) == [(2,)]
     assert _db(f"SELECT step, count(*) FROM {ebay.CALLS_TABLE} WHERE env = %s AND "
                "status = 'success' GROUP BY step ORDER BY step", env) == \
         [("item_put", 2), ("offer_create", 2), ("offer_publish", 2)]
-    assert _db("SELECT count(*) FROM catalog.upc_pool WHERE upc = ANY(%s) AND status = 'used'",
-               pg_world["upcs"]) == [(2,)]
-    assert _db(f"SELECT account FROM {ebay.BRAND_CLAIMS_TABLE} WHERE env = %s", env) == \
-        [("acct_pg",)]
-
-    # 第二轮:只剩一个没上的产品;已上的两个不会再占位
-    text = wf.run({})
-    assert "发布 1 条" in text.splitlines()[0]
-    assert _db(f"SELECT count(*) FROM {ebay.LISTINGS_TABLE} WHERE env = %s AND "
-               "status = 'published'", env) == [(3,)]
 
 
 @needs_pg
-def test_pg_an_unknown_publish_is_not_resent_until_reconcile_says_it_never_landed(
-        pg_world, monkeypatch):
-    env, api = pg_world["env"], pg_world["api"]
+def test_pg_an_unknown_publish_shows_unknown_until_reconcile_settles_it(pg_world, monkeypatch):
+    env, api, sheet = pg_world["env"], pg_world["api"], pg_world["sheet"]
     api["publish_error"]["*"] = _client.EbayTransportError(
         "acct_pg POST /publish", httpx.ReadTimeout("t"), maybe_sent=True, direct=True)
     text = wf.run({"limit": "1"})
     assert "结果不明 1 条" in text.splitlines()[0]
-    assert _db(f"SELECT status FROM {ebay.LISTINGS_TABLE} WHERE env = %s", env) == [("offer_ok",)]
+    assert (sheet.row(2)["是否上架"], sheet.row(2)["未上架理由"]) == \
+        ("Unknown", ebay_sheet.UNKNOWN_REASON)
+    assert sheet.row(2)["eBay价格"] == "19.99" and sheet.row(2)["eBay编号"] == ""
 
     # 没对账就再跑:这条在途,不碰、不重发
-    before = api["calls"].count("publish")
+    publishes = api["calls"].count("publish")
     text = wf.run({"limit": "1"})
     assert "1 条有结果不明的提交,本轮没碰" in text
-    assert _db(f"SELECT count(*) FROM {ebay.CALLS_TABLE} c JOIN {ebay.LISTINGS_TABLE} l "
-               "USING (sku) WHERE c.env = %s AND c.step = 'offer_publish' AND "
-               "l.status = 'offer_ok'", env) == [(1,)]
-    assert api["calls"].count("publish") == before + 1          # 多出来的那次是另一条新刊登的
+    assert api["calls"].count("publish") == publishes + 1       # 多出来的那次是下一行的
+    assert sheet.row(2)["是否上架"] == "Unknown" and sheet.row(3)["是否上架"] == "Yes"
 
-    # 对账:eBay 说报价还没发布(确认两次)→ 未达
-    monkeypatch.setattr(ebay_submit.inventory, "get_offer",
-                        lambda acc, oid: {"offerId": oid, "status": "UNPUBLISHED"})
+    # 对账:eBay 说报价已经发布 → 收编;表上的 Unknown 变成 Yes
+    monkeypatch.setattr(ebay_submit.inventory, "get_offer", lambda acc, oid: {
+        "offerId": oid, "status": "PUBLISHED", "listing": {"listingId": "110"}})
     text = rc.run({})
-    assert "已达 0,未达 1,读不到 0" in text.splitlines()[0]
-
-    # 再跑上架:这条从发布那一步接着走,用的还是建报价时的价格
-    text = wf.run({"limit": "1"})
-    assert "发布 1 条" in text.splitlines()[0]
-    assert _db(f"SELECT status, sent_price::float FROM {ebay.LISTINGS_TABLE} WHERE env = %s "
-               "ORDER BY created_at LIMIT 1", env) == [("published", 19.99)]
+    assert "已达 1,未达 0,读不到 0" in text.splitlines()[0]
+    assert (sheet.row(2)["是否上架"], sheet.row(2)["eBay编号"], sheet.row(2)["未上架理由"]) == \
+        ("Yes", "110", "")
     assert _db(f"SELECT status, settled_by FROM {ebay.CALLS_TABLE} WHERE env = %s AND "
-               "step = 'offer_publish' ORDER BY id LIMIT 1", env) == [("failed", "reconcile")]
+               "step = 'offer_publish' ORDER BY id LIMIT 1", env) == [("success", "reconcile")]

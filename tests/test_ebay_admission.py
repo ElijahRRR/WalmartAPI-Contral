@@ -1,9 +1,10 @@
-"""services/ebay_admission + ebay_source:选品准入与货源读取(设计 §6.1、§3.2)。
+"""services/ebay_admission + ebay_source:点名上架的准入与货源读取(设计 §6.1、§3.2)。
 
-准入的每道闸用假的上游验(候选池、类目映射、占用、货源、属性都可控);货源读取那条
-SQL 在沙箱 PG 上对真表跑(列名写错、口径写错只有真库能发现)。
+上什么由「eBay 上架表」点名;这里验「点名的产品能不能上」的每道闸(上游都是可控的假
+数据)。货源读取那条 SQL 在沙箱 PG 上对真表跑(列名写错、口径写错只有真库能发现)。
 """
 
+import inspect
 import os
 import socket
 import uuid
@@ -12,7 +13,7 @@ from decimal import Decimal
 import pytest
 
 from registry import ebay
-from services import ebay_admission as adm, ebay_source
+from services import amz_source, ebay_admission as adm, ebay_source, product_pool
 
 ACCT = {"name": "acct_a", "app": "app1", "env": "sandbox", "marketplace": "EBAY_US"}
 BANDS = [(Decimal("0"), None, Decimal("2"))]
@@ -30,7 +31,7 @@ META = [aspect("Brand", required=True), aspect("Type", required=True, mode="SELE
 
 
 def obs(asin, **over):
-    base = dict(asin=asin, audit_status="pass", browse_node_id="n1", scraped_at="2026-12-10",
+    base = dict(asin=asin, audit_status="approved", browse_node_id="n1", scraped_at="2026-12-10",
                 fresh=True, outcome="ok", price=10.0, shipping=0.0, stock_count=20,
                 stock_state="in_stock", stock_status="In Stock", offer_condition="N/A")
     base.update(over)
@@ -47,29 +48,24 @@ def product(asin, **over):
 
 
 class World:
-    """可控的上游。缺省:三个候选全部能上。"""
+    """可控的上游。缺省:点名的三个产品全部能上。"""
 
     def __init__(self, monkeypatch, asins=("B0A", "B0B", "B0C")):
-        self.scored = [{"asin": a, "brand": "Acme", "manufacturer": None,
-                        "score": 100 - i} for i, a in enumerate(asins)]
-        self.gated = {"库存不足": 4}
+        self.asins = list(asins)
         self.obs = {a: obs(a) for a in asins}
         self.products = {a: product(a) for a in asins}
         self.verdicts = {"n1": (ebay.CATMAP_OK, "63861")}
-        self.held, self.owners, self.sigs = {}, {}, {}
+        self.owners, self.sigs = {}, {}
         self.meta = {"63861": META}
         self.llm = {"Brand": "Unbranded", "Type": "Towel"}
         self.llm_calls: list = []
         self.fetched: list = []
         m = monkeypatch.setattr
-        m(adm.product_pool, "load", lambda conn, win: {"pool": []})
-        m(adm.product_pool, "score_all", lambda data: (list(self.scored), dict(self.gated)))
         m(adm.ebay_source, "observations", lambda asins: {a: self.obs[a] for a in asins
                                                           if a in self.obs})
         m(adm.ebay_catmap, "category_verdicts",
           lambda env, mkt, nodes: {n: self.verdicts.get(n, (ebay.CATMAP_NONE, None))
                                    for n in nodes})
-        m(adm.ebay_listings, "holders", lambda conn, env, asins: dict(self.held))
         m(adm.ebay_listings, "brand_owners", lambda conn, env, keys: dict(self.owners))
         m(adm.ebay_listings, "signature_holders",
           lambda conn, env, name, sigs: {s: self.sigs[s] for s in sigs if s in self.sigs})
@@ -87,129 +83,166 @@ class World:
             raise self.llm
         return self.llm
 
-    def select(self, want=10, bands=BANDS, **kw):
-        return adm.select(None, ACCT, bands, want=want, **kw)
+    def admit(self, want=10, bands=BANDS, asins=None, **kw):
+        return adm.admit(None, ACCT, bands, self.asins if asins is None else asins, want=want, **kw)
 
 
 def only_reason(out):
-    assert len(out["skipped"]) == 1, dict(out["skipped"])
-    return next(iter(out["skipped"]))
+    assert len(out["reasons"]) == 1, out["reasons"]
+    return next(iter(out["reasons"].values()))
 
 
 # ── 都能上 ───────────────────────────────────────────────────────────
 
-def test_candidates_come_out_in_score_order_with_content_and_price(monkeypatch):
+def test_named_products_come_out_in_the_order_given_with_content_and_price(monkeypatch):
     w = World(monkeypatch)
-    out = w.select()
-    assert [r["asin"] for r in out["ready"]] == ["B0A", "B0B", "B0C"]
+    out = w.admit(asins=["B0C", "B0A", "B0B", "B0A", ""])       # 表上的先后;重复与空的不算
+    assert [r["asin"] for r in out["ready"]] == ["B0C", "B0A", "B0B"]
     first = out["ready"][0]
     assert first["price"] == "20.00" and first["category_id"] == "63861"
     assert first["brand_key"] == "acme"
     assert first["content"]["aspects"] == {"Brand": ["Unbranded"], "Type": ["Towel"]}
-    assert out["pool"] == 3 and out["gated"] == {"库存不足": 4} and not out["skipped"]
+    assert out["reasons"] == {} and out["untouched"] == []
 
 
-def test_it_stops_at_the_number_asked_for_and_does_not_pay_for_more(monkeypatch):
+def test_it_stops_at_the_number_asked_for_and_the_rest_are_left_untouched(monkeypatch):
+    """没轮到不是不能上:不给原因,也不为它花钱调 LLM。"""
     w = World(monkeypatch)
-    out = w.select(want=1)
+    out = w.admit(want=1)
     assert [r["asin"] for r in out["ready"]] == ["B0A"]
-    assert [c[0] for c in w.llm_calls] == ["B0A"]               # 没为用不上的候选调 LLM
+    assert out["untouched"] == ["B0B", "B0C"] and out["reasons"] == {}
+    assert [c[0] for c in w.llm_calls] == ["B0A"]
+
+
+def test_refused_rows_do_not_use_up_the_number_asked_for(monkeypatch):
+    w = World(monkeypatch)
+    w.products["B0A"]["is_custom"] = True
+    out = w.admit(want=1)
+    assert [r["asin"] for r in out["ready"]] == ["B0B"]
+    assert out["reasons"] == {"B0A": "定制品"} and out["untouched"] == ["B0C"]
 
 
 def test_asking_for_none_touches_nothing(monkeypatch):
     w = World(monkeypatch)
-    monkeypatch.setattr(adm.product_pool, "load", lambda *a: pytest.fail("不该读候选池"))
-    assert w.select(want=0)["ready"] == []
+    monkeypatch.setattr(adm.ebay_source, "observations", lambda a: pytest.fail("不该读货源"))
+    out = w.admit(want=0)
+    assert out["ready"] == [] and out["untouched"] == ["B0A", "B0B", "B0C"]
 
 
-def test_score_only_orders_and_never_eliminates(monkeypatch):
-    w = World(monkeypatch)
-    for row in w.scored:
-        row["score"] = 0                                        # eBay 上都没销量:分数再低也不淘汰
-    assert len(w.select()["ready"]) == 3
+def test_more_names_than_one_batch_are_all_judged(monkeypatch):
+    asins = [f"B{i:03d}" for i in range(120)]
+    w = World(monkeypatch, asins=asins)
+    out = w.admit(want=500)
+    assert len(out["ready"]) == 120 and out["untouched"] == []
 
 
 # ── 只查库的闸 ───────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("holder,reason", [
-    (("acct_a", "published"), "本账号已占位或已上架"),
-    (("acct_b", "reserved"), "已被别的 eBay 账号占着"),
-    (("acct_b", "rejected"), "被 eBay 拒过(不再自动上)"),
-    (("acct_a", "rejected"), "被 eBay 拒过(不再自动上)"),
-])
-def test_a_product_already_held_on_ebay_is_skipped_with_who_holds_it(monkeypatch, holder, reason):
+def test_a_name_that_is_not_in_the_product_library_is_refused(monkeypatch):
+    """清单只定范围,不免任何闸:表上点了名,库里没有照样不上。"""
     w = World(monkeypatch, asins=("B0A",))
-    w.held = {"B0A": holder}
-    out = w.select()
-    assert out["ready"] == [] and only_reason(out) == reason
-    assert out["examples"][reason] == ["B0A"] and w.fetched == []
+    w.products = {}
+    assert only_reason(w.admit()) == "产品库里没有这个产品的可用数据(没采集过或没有标题)"
+    assert w.llm_calls == []
+
+
+@pytest.mark.parametrize("status,shown", [("rejected", "rejected"), ("pending", "pending"),
+                                          (None, "还没审核")])
+def test_a_product_that_did_not_pass_audit_is_refused(monkeypatch, status, shown):
+    w = World(monkeypatch, asins=("B0A",))
+    w.obs["B0A"] = obs("B0A", audit_status=status)
+    assert only_reason(w.admit()) == f"审核没通过(审核状态:{shown})"
+
+
+def test_the_approved_literal_is_the_one_the_walmart_pool_uses():
+    """沃尔玛侧没有可引用的常量,各处 SQL 直接写字面量;那边改了写法这里会红。"""
+    assert f"audit_status = '{ebay.AUDIT_APPROVED}'" in inspect.getsource(product_pool)
 
 
 def test_a_product_without_an_amazon_node_is_named(monkeypatch):
     w = World(monkeypatch, asins=("B0A",))
     w.obs["B0A"] = obs("B0A", browse_node_id=None)
-    assert only_reason(w.select()) == "产品没有亚马逊类目节点"
+    assert only_reason(w.admit()) == "产品没有亚马逊类目节点"
 
 
 @pytest.mark.parametrize("verdict", [ebay.CATMAP_NONE, ebay.CATMAP_NOT_HIGH, ebay.CATMAP_NOT_LEAF])
-def test_each_category_mapping_problem_is_counted_under_its_own_name(monkeypatch, verdict):
+def test_each_category_mapping_problem_is_named_with_the_amazon_node(monkeypatch, verdict):
     w = World(monkeypatch, asins=("B0A",))
     w.verdicts = {"n1": (verdict, "63861")}
-    assert only_reason(w.select()) == "类目" + verdict
+    assert only_reason(w.admit()) == f"类目{verdict}(亚马逊节点 n1)"
 
 
 def test_a_failed_mapping_read_fails_the_run_instead_of_reading_as_no_mapping(monkeypatch):
-    """读不到 ≠ 没有映射:把读失败当成「没有映射」会让整池静默地一条不上。"""
+    """读不到 ≠ 没有映射:把读失败当成「没有映射」会让整张表静默地一条不上。"""
     w = World(monkeypatch)
 
     def boom(*a):
         raise RuntimeError("库里没有 sandbox EBAY_US 的 eBay 类目树")
     monkeypatch.setattr(adm.ebay_catmap, "category_verdicts", boom)
     with pytest.raises(RuntimeError, match="类目树"):
-        w.select()
+        w.admit()
 
 
-def test_a_brand_owned_by_another_ebay_account_is_skipped(monkeypatch):
+def test_a_brand_owned_by_another_ebay_account_is_refused_by_name(monkeypatch):
     w = World(monkeypatch, asins=("B0A",))
     w.owners = {"acme": "acct_b"}
-    assert only_reason(w.select()) == "品牌已归别的 eBay 账号"
+    assert only_reason(w.admit()) == "品牌「acme」已归 eBay 账号 acct_b"
 
 
 def test_a_brand_this_account_already_owns_is_fine_and_no_brand_is_not_exclusive(monkeypatch):
     w = World(monkeypatch, asins=("B0A", "B0B"))
     w.owners = {"acme": "acct_a"}
-    w.scored[1]["brand"] = "Generic"                            # 没标品牌:不参与品牌排他
-    out = w.select()
+    w.products["B0B"]["brand"] = "Generic"                      # 没标品牌:不参与品牌排他
+    out = w.admit()
     assert [(r["asin"], r["brand_key"]) for r in out["ready"]] == [("B0A", "acme"), ("B0B", None)]
 
 
 # ── 读货源数据的闸 ───────────────────────────────────────────────────
 
-def test_missing_product_data_is_named(monkeypatch):
-    w = World(monkeypatch, asins=("B0A",))
-    w.products = {}
-    assert only_reason(w.select()) == "产品中心没有可用的产品数据"
-
-
 @pytest.mark.parametrize("over", [{"fresh": False}, {"scraped_at": None, "fresh": False}])
-def test_a_stale_or_missing_observation_is_not_listed(monkeypatch, over):
+def test_stale_or_missing_amazon_data_is_not_listed(monkeypatch, over):
     w = World(monkeypatch, asins=("B0A",))
     w.obs["B0A"] = obs("B0A", **over)
-    assert only_reason(w.select()) == f"亚马逊观测超过 {ebay.OBSERVATION_MAX_AGE_HOURS} 小时或没有"
+    assert only_reason(w.admit()) == \
+        f"亚马逊数据超过 {ebay.OBSERVATION_MAX_AGE_HOURS} 小时没更新或没采过"
 
 
-def test_a_used_or_renewed_source_offer_is_not_listed_as_new(monkeypatch):
+@pytest.mark.parametrize("over,needle", [
+    ({"offer_condition": "Used - Good"}, "二手/翻新"),
+    ({"outcome": "not_found"}, "亚马逊已下架"),
+    ({"stock_state": "out_of_stock", "stock_count": 0}, "缺货"),
+    ({"stock_status": "Currently unavailable"}, "亚马逊货源现在不能卖:Currently unavailable"),
+    ({"stock_count": 3}, f"亚马逊库存不足 {amz_source.MIN_INVENTORY}"),
+    ({"stock_count": None, "stock_state": None}, "亚马逊库存未知"),
+])
+def test_a_source_that_cannot_be_sold_right_now_is_not_listed(monkeypatch, over, needle):
     w = World(monkeypatch, asins=("B0A", "B0B"))
-    w.obs["B0A"] = obs("B0A", offer_condition="Used - Good")
-    out = w.select()
+    w.obs["B0A"] = obs("B0A", **over)
+    out = w.admit()
     assert [r["asin"] for r in out["ready"]] == ["B0B"]
-    assert only_reason(out) == "货源是二手/翻新(上架一律按全新发)"
+    assert needle in only_reason(out)
+
+
+def test_in_stock_without_a_count_is_treated_as_in_stock(monkeypatch):
+    """有货但没采到具体数量:按沃尔玛侧同一个保守量算,不当成库存未知。"""
+    w = World(monkeypatch, asins=("B0A",))
+    w.obs["B0A"] = obs("B0A", stock_count=None, stock_state="in_stock")
+    assert len(w.admit()["ready"]) == 1
+    assert amz_source.IN_STOCK_QTY >= amz_source.MIN_INVENTORY
+
+
+def test_sellable_is_the_one_answer_for_listing_and_sync():
+    assert ebay_source.sellable(obs("B0A")) == (True, "")
+    ok, why = ebay_source.sellable(obs("B0A", stock_count=4))
+    assert ok is False and why == f"亚马逊库存不足 {amz_source.MIN_INVENTORY}"
+    assert ebay_source.sellable(obs("B0A", stock_count=amz_source.MIN_INVENTORY))[0] is True
+    assert ebay_source.sellable(obs("B0A", stock_count=0, stock_state="in_stock"))[0] is False
 
 
 def test_custom_products_are_skipped(monkeypatch):
     w = World(monkeypatch, asins=("B0A",))
     w.products["B0A"]["is_custom"] = True
-    assert only_reason(w.select()) == "定制品"
+    assert only_reason(w.admit()) == "定制品"
 
 
 @pytest.mark.parametrize("bands,over,reason", [
@@ -220,7 +253,7 @@ def test_custom_products_are_skipped(monkeypatch):
 def test_a_price_that_cannot_be_computed_is_never_defaulted(monkeypatch, bands, over, reason):
     w = World(monkeypatch, asins=("B0A",))
     w.products["B0A"].update(over)
-    out = w.select(bands=bands)
+    out = w.admit(bands=bands)
     assert out["ready"] == [] and only_reason(out) == reason
     assert w.llm_calls == []                                    # 价都算不出,不花钱找属性
 
@@ -228,15 +261,16 @@ def test_a_price_that_cannot_be_computed_is_never_defaulted(monkeypatch, bands, 
 def test_a_category_whose_aspects_are_not_synced_is_named_once(monkeypatch):
     w = World(monkeypatch)
     w.meta = {}
-    out = w.select()
+    out = w.admit()
     assert out["ready"] == [] and out["unsynced_categories"] == ["63861"]
-    assert out["skipped"]["类目属性没同步(先跑 ebay_taxonomy_sync -p categories=)"] == 3
+    assert set(out["reasons"].values()) == \
+        {"类目 63861 的属性没同步(先跑 ebay_taxonomy_sync -p categories=)"}
 
 
 def test_dry_run_uses_only_the_llm_cache_and_says_what_is_pending(monkeypatch):
     w = World(monkeypatch, asins=("B0A",))
     w.llm = None                                                # 缓存里没有
-    out = w.select(cache_only=True)
+    out = w.admit(cache_only=True)
     assert w.llm_calls == [("B0A", True)]
     assert only_reason(out) == adm.PENDING_LLM
 
@@ -251,7 +285,7 @@ def test_one_failed_llm_call_does_not_take_the_rest_down(monkeypatch):
             raise value
         return value
     monkeypatch.setattr(adm.ebay_conform, "ask_aspects", ask)
-    out = w.select()
+    out = w.admit()
     assert [r["asin"] for r in out["ready"]] == ["B0B"]
     assert only_reason(out) == "LLM 调用失败:TimeoutError"
 
@@ -259,13 +293,13 @@ def test_one_failed_llm_call_does_not_take_the_rest_down(monkeypatch):
 def test_a_missing_required_aspect_refuses_the_listing(monkeypatch):
     w = World(monkeypatch, asins=("B0A",))
     w.llm = {"Brand": "Unbranded", "Type": "Blanket"}           # 不在 eBay 给的取值里
-    assert only_reason(w.select()) == "缺必填属性:Type"
+    assert only_reason(w.admit()) == "缺必填属性:Type"
 
 
 def test_non_https_images_refuse_the_listing(monkeypatch):
     w = World(monkeypatch, asins=("B0A",))
     w.products["B0A"]["images"] = ["http://img.example/1.jpg"]
-    out = w.select()
+    out = w.admit()
     assert out["ready"] == [] and "图" in only_reason(out)
 
 
@@ -273,14 +307,25 @@ def test_identical_content_is_listed_once_per_account(monkeypatch):
     """同账号两条内容一样的刊登是 eBay 的重复刊登:本轮内、与已有的,都只留一条。"""
     w = World(monkeypatch, asins=("B0A", "B0B"))
     w.products["B0B"]["title"] = w.products["B0A"]["title"]
-    out = w.select()
+    out = w.admit()
     assert [r["asin"] for r in out["ready"]] == ["B0A"]
     assert only_reason(out) == "发出去的内容与本账号已有的刊登相同"
 
     w2 = World(monkeypatch, asins=("B0A",))
     sig = out["ready"][0]["content"]["signature"]
     w2.sigs = {sig: "EOLDSKU00001"}
-    assert w2.select()["ready"] == []
+    assert w2.admit()["ready"] == []
+
+
+def test_resuming_a_reserved_row_runs_the_same_gates_with_its_own_category(monkeypatch):
+    w = World(monkeypatch, asins=("B0A",))
+    listing = {"asin": "B0A", "category_id": 63861}
+    content, price, why = adm.prepare_listed(None, ACCT, BANDS, listing)
+    assert why == "" and price == "20.00" and content["title"].startswith("Cotton")
+    w.obs["B0A"] = obs("B0A", stock_count=0, stock_state="out_of_stock")
+    assert "缺货" in adm.prepare_listed(None, ACCT, BANDS, listing)[2]
+    assert adm.prepare_listed(None, ACCT, BANDS, {"asin": "B0A", "category_id": None})[2] == \
+        "登记行没有类目"
 
 
 # ── 货源读取(沙箱 PG)───────────────────────────────────────────────
@@ -322,7 +367,7 @@ def source_rows(monkeypatch):
     with psycopg.connect(_DSN) as c:
         for key in ("NEW", "OLD", "ZIP"):
             c.execute("INSERT INTO catalog.products (marketplace, asin, title, audit_status, "
-                      "browse_node_id) VALUES ('US', %s, 't', 'pass', ' 3741271 ')", (asins[key],))
+                      "browse_node_id) VALUES ('US', %s, 't', 'approved', ' 3741271 ')", (asins[key],))
         # NEW:两次观测,取新的那次;旧的那次价格不同,读错了会看出来
         snap(c, asins["NEW"], "30 hours", price=99)
         snap(c, asins["NEW"], "1 hour", price=12.5, shipping=None, stock_count=None,
@@ -343,7 +388,7 @@ def test_pg_observations_read_the_latest_valid_snapshot(source_rows):
     new, old, zipped, none = (got[source_rows[k]] for k in ("NEW", "OLD", "ZIP", "NONE"))
 
     assert (new.price, new.fresh, new.browse_node_id, new.audit_status) == \
-        (12.5, True, "3741271", "pass")
+        (12.5, True, "3741271", "approved")
     assert new.shipping is None and new.stock_count is None     # 没采到就是 None,不是 0
     assert (new.stock_status, new.offer_condition) == ("In Stock", "Used - Good")
 

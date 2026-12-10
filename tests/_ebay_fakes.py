@@ -96,3 +96,91 @@ class FakeTokenDb:
 
     def fetchone(self):
         return self._result
+
+
+# ── 假的飞书电子表格(eBay 上架表)──────────────────────────────────
+
+def _col_index(letters: str) -> int:
+    n = 0
+    for ch in letters:
+        n = n * 26 + (ord(ch) - 64)
+    return n
+
+
+class FakeSheet:
+    """内存里的一张电子表格:第 1 行表头,其余是数据。接住 eBay 上架表的读写通道。
+
+    `header` 是表头行的文字(可以换顺序、可以多出登记之外的列);`rows` 是数据行,
+    每行是 {表头文字: 值}。写入按 A1 范围落到格子里,`writes` 记下每次写的范围。
+    """
+
+    HEADER = ("店铺", "ASIN", "SKU", "eBay类目", "eBay价格", "是否上架", "eBay编号",
+              "上架日期", "未上架理由")
+
+    def __init__(self, monkeypatch, rows=(), header=None, registered=True):
+        import dataclasses
+        import re
+
+        from api import feishu
+        from services import ebay_sheet
+        self.header = list(header or self.HEADER)
+        self.grid = [list(self.header)]
+        for row in rows:
+            self.grid.append([str(row.get(h, "")) for h in self.header])
+        self.writes: list[str] = []
+        self.fail_writes: Exception | None = None
+        self.reads = 0
+        self._a1 = re.compile(r"^([A-Z]+)(\d+):([A-Z]+)(\d+)$")
+        sheet = dataclasses.replace(ebay.LISTING_SHEET, token="tok" if registered else "",
+                                    sheet_id="sid" if registered else "")
+        monkeypatch.setattr(ebay, "LISTING_SHEET", sheet)
+        monkeypatch.setattr(feishu, "sheet_row_count", lambda s: len(self.grid))
+        monkeypatch.setattr(feishu, "sheet_values_small", self._small)
+        monkeypatch.setattr(feishu, "sheet_values_rows", self._rows)
+        monkeypatch.setattr(feishu, "sheet_write_ranges", self._write)
+        ebay_sheet.reset_layout_cache()
+        self._reset = ebay_sheet.reset_layout_cache
+
+    def _cell(self, r: int, c: int):
+        row = self.grid[r - 1] if r - 1 < len(self.grid) else []
+        value = row[c - 1] if c - 1 < len(row) else ""
+        return value if value != "" else None       # 飞书对空格子回 None
+
+    def _small(self, sheet, a1):
+        c1, r1, c2, r2 = self._a1.match(a1).groups()
+        return [[self._cell(r, c) for c in range(_col_index(c1), _col_index(c2) + 1)]
+                for r in range(int(r1), int(r2) + 1)]
+
+    def _rows(self, sheet, first_col, last_col, row_from, row_to, **_kw):
+        self.reads += 1
+        return [(r, [self._cell(r, c) for c in range(_col_index(first_col),
+                                                     _col_index(last_col) + 1)])
+                for r in range(row_from, min(row_to, len(self.grid)) + 1)]
+
+    def _write(self, sheet, updates):
+        if self.fail_writes is not None:
+            raise self.fail_writes
+        rows = 0
+        for a1, matrix in updates:
+            self.writes.append(a1)
+            c1, r1, c2, r2 = self._a1.match(a1).groups()
+            assert len(matrix) == int(r2) - int(r1) + 1, (a1, matrix)
+            for dr, values in enumerate(matrix):
+                assert len(values) == _col_index(c2) - _col_index(c1) + 1, (a1, values)
+                r = int(r1) + dr
+                while len(self.grid) < r:
+                    self.grid.append([""] * len(self.header))
+                row = self.grid[r - 1]
+                row += [""] * (_col_index(c2) - len(row))
+                for dc, value in enumerate(values):
+                    row[_col_index(c1) - 1 + dc] = "" if value is None else str(value)
+                rows += 1
+        return rows
+
+    def row(self, rownum: int) -> dict:
+        """第 rownum 行,按表头文字取值(第 1 行是表头,数据从第 2 行起)。"""
+        cells = self.grid[rownum - 1] + [""] * len(self.header)
+        return {h: cells[i] for i, h in enumerate(self.header)}
+
+    def col(self, head: str) -> list[str]:
+        return [self.row(r)[head] for r in range(2, len(self.grid) + 1)]

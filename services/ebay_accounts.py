@@ -402,6 +402,23 @@ def set_privileges(account: dict, privileges: dict) -> None:
                                           json.dumps(privileges, ensure_ascii=False)))
 
 
+_SQL_ROW = f"""
+SELECT payment_policy_id, return_policy_id, fulfillment_policy_id, merchant_location_key
+FROM {ebay.ACCOUNTS_TABLE} WHERE account = %s AND env = %s
+"""
+
+
+def account_row(account: dict) -> dict | None:
+    """输入:账号 dict → 输出:它在库里的户口 {三份政策 id, 仓位键};还没建户口为 None。"""
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_SQL_ROW, (account["name"], account["env"]))
+        row = cur.fetchone()
+    if row is None:
+        return None
+    return dict(zip(("payment_policy_id", "return_policy_id", "fulfillment_policy_id",
+                     "merchant_location_key"), row))
+
+
 # ── 账号级失败的归类词 ───────────────────────────────────────────────
 
 # 代理明确拒绝认证的痕迹;判不准一律归「代理波动」(「无效」是叫人去改配置,

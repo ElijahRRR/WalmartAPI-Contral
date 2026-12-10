@@ -284,15 +284,34 @@ def call_begin(account: dict, sku: str, step: str, *, target: dict | None = None
         return cur.fetchone()[0]
 
 
-def call_started(call_ids: list[int]) -> None:
-    """输入:流水 id 列表 → 输出:无。**请求真正发出前**写 post_started_at 并立即提交。
+def call_started(call_ids: list[int]) -> int:
+    """输入:流水 id 列表 → 输出:记上了几行。**请求真正发出前**写 post_started_at 并立即提交。
 
     这一格为空 = 确定没发出(可以直接重发);有值而没落定 = 结果不明(不许重发)。
+    **返回的行数不等于给的行数就不许发**:那一行已经被别的进程落定成「没发出」了
+    (`close_unsent`),这时再发,账上写着没发出、eBay 上却真收到了。
     """
     with db.pg_conn() as conn, conn.cursor() as cur:
         cur.execute(f"UPDATE {ebay.CALLS_TABLE} SET post_started_at = now() "
                     "WHERE id = ANY(%s) AND status = %s AND post_started_at IS NULL",
                     (list(call_ids), ebay.CALL_PENDING))
+        return cur.rowcount
+
+
+def close_unsent(conn, env: str, account: str) -> list[tuple[str, str]]:
+    """输入:环境 + 账号 → 输出:[(SKU, 步骤)],这些流水被落定成了「没发出」。
+
+    流水里没有「请求发出」的时刻 = 进程在发出之前就中断了,**确定没发出**,不用问
+    eBay,库内就能收口。上架开头与对账共用这一份。落定后这条刊登不再算在途,
+    下一步按原方法重走。
+    """
+    with conn.cursor() as cur:
+        cur.execute(f"UPDATE {ebay.CALLS_TABLE} SET status = %s, finished_at = now(), "
+                    "settled_by = 'not_sent', close_basis = '进程在请求发出前中断' "
+                    "WHERE env = %s AND account = %s AND status = %s "
+                    "AND post_started_at IS NULL RETURNING sku, step",
+                    (ebay.CALL_FAILED, env, account, ebay.CALL_PENDING))
+        return [(sku, step) for sku, step in cur.fetchall()]
 
 
 def call_settle(conn, call_id: int, status: str, *, settled_by: str, close_basis: str,

@@ -186,11 +186,16 @@ eBay 的飞书表**不登记在 `registry/resources.py`**,而在 `registry/ebay.
 |---|---|---|---|
 | eBay 应用表 | 一行 = 一个开发者应用在一个环境下的密钥与出口 | `FEISHU_EBAY_APP_TOKEN` + `FEISHU_EBAY_APPS_TABLE_ID` | `ebay.APPS.fields`:应用 / 环境 / AppID / CertID / RuName / 代理类型 / IP地址或域名 / 端口 / IP登录账号 / IP登录密码 |
 | eBay 账号表 | 一行 = 一个卖家账号 | `FEISHU_EBAY_APP_TOKEN` + `FEISHU_EBAY_ACCOUNTS_TABLE_ID` | `ebay.ACCOUNTS.fields`:账号 / 应用 / 环境 / 启用 / 站点 / 刊登容量 |
+| eBay 定价表 | 一行 = 一个账号的一个落地价区间 | `FEISHU_EBAY_APP_TOKEN` + `FEISHU_EBAY_PRICING_TABLE_ID` | `ebay.PRICING.fields`:账号 / 落地价起 / 落地价止 / 倍率 |
 
-- 读取只经 `services/ebay_accounts.read_tables`(走 `api/feishu.list_records` 标准通道);
-  程序只读这两张表,不写。
+- 应用表与账号表的读取只经 `services/ebay_accounts.read_tables`,定价表只经
+  `services/ebay_pricing.load_bands`(都走 `api/feishu.list_records` 标准通道);
+  程序只读这三张表,不写。
+- 定价表:每个账号的区间必须**从 0 起、首尾相接、最后一行「落地价止」留空(不封顶)**;
+  「倍率」写 `2.5` 或 `250%` 都认。一个账号有任何一行读不懂或区间接不上,
+  这个账号整个不定价(不上新品),并在摘要里点名原因;不拿默认倍率顶上。
 - 「启用」是复选框,**缺省不启用**(从没勾过的复选框飞书整个字段不返回)。
 - 代理五个字段的名字与填法同「店铺凭证表」:三件套齐走代理、全空直连、半配拒跑。
 - eBay 账号名不得与沃尔玛店铺名相同(UPC 池按店名记归属)。
-- 定价表与结果表随上架链那一步再登记。
+- 结果表随后面的步骤再登记。
 

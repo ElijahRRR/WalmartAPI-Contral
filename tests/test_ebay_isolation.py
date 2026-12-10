@@ -148,6 +148,7 @@ _ALLOWED = {
     "services.brand_key": {"brand_key"},
     "services.upc_pool": {"claim", "mark_used", "release"},
     "services.stores": {"registered_names"},
+    "services.alloc_survey": {"sales_window"},
     "api._client": {"backoff"},
 }
 

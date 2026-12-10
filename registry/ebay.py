@@ -388,3 +388,16 @@ ASPECTS_LLM_TEMPERATURE = 0.0
 ASPECTS_LLM_MAX_TOKENS = 1500
 ASPECTS_PROMPT_MAX = 30              # 一次给 LLM 看的属性数上限(必填的优先)
 ASPECT_OPTIONS_PROMPT_MAX = 60       # 每个属性给 LLM 看的可选值上限
+
+# ── 选品与提交(设计 §6.1、§6.5)──────────────────────────────────────
+
+# 亚马逊最近一次观测超过这么久,就当「这次没读到」:上架不选它,同步不动它。
+# 这是本仓自己的运行参数,不是 eBay 的规定。
+OBSERVATION_MAX_AGE_HOURS = 48
+# 选品时按分数从高到低看多少个候选才停(相对要上的条数的倍数):后面几道闸会筛掉一部分。
+ADMISSION_OVERSAMPLE = 5
+# 对账时「eBay 那边没有」要隔这么多秒确认两次才算数。
+RECONCILE_CONFIRM_SECONDS = 5
+# 一个账号连续这么多条提交结果不明,本轮就停掉它:结果不明的提交占着位、占着 UPC 且
+# 不许回收,出口或 eBay 有问题时接着发只会越积越多。本仓自己的运行参数。
+UNKNOWN_STREAK_STOP = 3

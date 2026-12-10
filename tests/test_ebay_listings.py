@@ -297,3 +297,25 @@ def test_pg_rows_with_an_open_call_are_in_flight_and_not_resumed(env):
         assert [r["sku"] for r in el.unfinished(c, env, "acct_a")] == [quiet]
         assert el.in_flight_skus(c, env, "acct_a") == [busy]
         c.rollback()
+
+
+@needs_pg
+def test_pg_unsent_calls_are_closed_in_the_database_and_then_cannot_be_started(env):
+    """没有「请求发出」时刻的流水确定没发出:库内直接收口;收口之后那一行不许再标成已发出。"""
+    import psycopg
+    never_sent = el.call_begin(acct(env=env), "ESKU00000001", ebay.STEP_ITEM_PUT)
+    sent = el.call_begin(acct(env=env), "ESKU00000002", ebay.STEP_OFFER_PUBLISH)
+    other = el.call_begin(acct("acct_b", env=env), "ESKU00000003", ebay.STEP_ITEM_PUT)
+    assert el.call_started([sent]) == 1
+
+    with psycopg.connect(_DSN) as c:
+        assert el.close_unsent(c, env, "acct_a") == [("ESKU00000001", ebay.STEP_ITEM_PUT)]
+    with psycopg.connect(_DSN) as c:
+        rows = dict(c.execute(
+            f"SELECT id, status || '/' || coalesce(settled_by, '') FROM {ebay.CALLS_TABLE} "
+            "WHERE env = %s", (env,)).fetchall())
+        assert rows == {never_sent: "failed/not_sent", sent: "pending/", other: "pending/"}
+        assert el.close_unsent(c, env, "acct_a") == []
+
+    assert el.call_started([never_sent]) == 0       # 已落定:拿不到行,调用方不许发
+    assert el.call_started([sent]) == 0             # 已经标过的不重复标

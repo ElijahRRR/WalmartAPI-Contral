@@ -363,6 +363,20 @@ def item_body(content: dict, upc: str, quantity: int) -> dict:
     }
 
 
+def account_gap(account_row: dict | None) -> str:
+    """输入:账号户口(或 None)→ 输出:建报价还缺什么的一句话;不缺回空串。
+
+    建报价必须带三份政策与发货仓位(官方规范「发布前必填」)。上架工作流在占位之前
+    先用它拦一道:户口不齐就别占位,占了也发不出去。
+    """
+    missing = [label for label, key in (("付款政策", "payment_policy_id"),
+                                        ("退货政策", "return_policy_id"),
+                                        ("物流政策", "fulfillment_policy_id"),
+                                        ("发货仓位", "merchant_location_key"))
+               if not (account_row or {}).get(key)]
+    return ("账号户口缺 " + "、".join(missing) + "(先跑 ebay_bootstrap_account)") if missing else ""
+
+
 def offer_body(listing: dict, account_row: dict, price: str, quantity: int) -> dict:
     """输入:登记行 + 账号户口 + 价格 + 数量 → 输出:createOffer 的请求体(EbayOfferDetailsWithKeys)。
 
@@ -372,13 +386,9 @@ def offer_body(listing: dict, account_row: dict, price: str, quantity: int) -> d
     不是商品真实的码,不能让它套用。
     缺政策或仓位抛 Refused:**只拒绝上架,绝不顺手去建**。
     """
-    missing = [label for label, key in (("付款政策", "payment_policy_id"),
-                                        ("退货政策", "return_policy_id"),
-                                        ("物流政策", "fulfillment_policy_id"),
-                                        ("发货仓位", "merchant_location_key"))
-               if not (account_row or {}).get(key)]
-    if missing:
-        raise Refused("账号户口缺 " + "、".join(missing) + "(先跑 ebay_bootstrap_account)")
+    gap = account_gap(account_row)
+    if gap:
+        raise Refused(gap)
     if not listing.get("category_id"):
         raise Refused("登记行没有类目")
     marketplace = listing["marketplace_id"]

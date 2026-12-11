@@ -92,11 +92,17 @@ api/            外部接口适配:_client, items, prices, inventory, orders,
                 returns, feeds, reports, insights, feishu, scraper, yingdao
 services/       跨 workflow 复用积木(先查重再新增)
 workflows/      每文件一个 run(),对应一条业务工作流
-refdata/        只读参考资料(schema.sql、walmart_rate_limits.tsv 等);
+refdata/        只读参考资料(schema.sql、walmart_rate_limits.tsv、ebay_rate_limits.tsv 等);
                 specs/ 官方 feed 规范原件(守门测试读它校载荷,别照记忆改字段)
 skills/         生成物:调度技能包,skill_export 渲染,不要手改
 docs/           conventions.md(规范全文) plan.md(计划与决策日志)
                 production_cutover.md(生产定稿) api_blueprint.md(端点/配额定稿)
+                ebay_design.md(**eBay 扩展设计 v2:上架+同步价格库存,开工按它**;
+                  eBay 全部新建,沃尔玛侧代码只调用不修改)
+                ebay_api_blueprint.md(eBay 端点/配额/认证事实,写 eBay 调用前必读)
+                ebay_phase1_reference.md(eBay 字段/请求体/错误码参考)
+                ebay_plan.md、ebay_phase1_design.md(已被 ebay_design.md 取代,
+                  只留作调研记录与教训出处)
                 db_schema.md store_events.md(店铺事件账本:上线三步与排查)
                 feishu_tables.md feed_closure_audit.md
                 legacy_survey.md(旧仓摸底) category_mapping.md

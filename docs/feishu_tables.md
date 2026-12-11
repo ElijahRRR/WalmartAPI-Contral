@@ -175,3 +175,53 @@ app_token/table_id 走 `<DATA_ROOT>/.env` 登记(键名在 registry 声明,值�
    按 record_id 增量更新,用去重键字段对齐。
 3. 每张表建好后,把 app_token/table_id/字段清单登记进 registry 并更新本文档。
 4. 密钥类字段(ClientSecret、代理密码)只在店铺凭证表;该表访问权限收紧到最小人群。
+
+## eBay 扩展的配置表(2026-12-10;登记在 registry/ebay.py)
+
+eBay 的飞书表**不登记在 `registry/resources.py`**,而在 `registry/ebay.py`
+(eBay 的常量全部在那里,设计见 `docs/ebay_design.md` §九)。建表步骤与每列填法见
+`docs/ebay_runbook.md` 第二节。
+
+| 表 | 用途 | env 变量 | 字段常量 |
+|---|---|---|---|
+| eBay 应用表 | 一行 = 一个开发者应用在一个环境下的密钥与出口 | `FEISHU_EBAY_APP_TOKEN` + `FEISHU_EBAY_APPS_TABLE_ID` | `ebay.APPS.fields`:应用 / 环境 / AppID / CertID / RuName / 代理类型 / IP地址或域名 / 端口 / IP登录账号 / IP登录密码 |
+| eBay 账号表 | 一行 = 一个卖家账号 | `FEISHU_EBAY_APP_TOKEN` + `FEISHU_EBAY_ACCOUNTS_TABLE_ID` | `ebay.ACCOUNTS.fields`:账号 / 应用 / 环境 / 启用 / 站点 / 刊登容量 |
+| eBay 定价表 | 一行 = 一个账号的一个落地价区间 | `FEISHU_EBAY_APP_TOKEN` + `FEISHU_EBAY_PRICING_TABLE_ID` | `ebay.PRICING.fields`:账号 / 落地价起 / 落地价止 / 倍率 |
+
+- 应用表与账号表的读取只经 `services/ebay_accounts.read_tables`,定价表只经
+  `services/ebay_pricing.load_bands`(都走 `api/feishu.list_records` 标准通道);
+  程序只读这三张表,不写。
+- 定价表:每个账号的区间必须**从 0 起、首尾相接、最后一行「落地价止」留空(不封顶)**;
+  「倍率」写 `2.5` 或 `250%` 都认。一个账号有任何一行读不懂或区间接不上,
+  这个账号整个不定价(不上新品),并在摘要里点名原因;不拿默认倍率顶上。
+- 「启用」是复选框,**缺省不启用**(从没勾过的复选框飞书整个字段不返回)。
+- 代理五个字段的名字与填法同「店铺凭证表」:三件套齐走代理、全空直连、半配拒跑。
+- eBay 账号名不得与沃尔玛店铺名相同(UPC 池按店名记归属)。
+
+**eBay 上架表**(飞书**电子表格**,不是多维表格;登记在 `registry/ebay.LISTING_SHEET`,
+env 变量 `FEISHU_EBAY_SHEET_TOKEN` + `FEISHU_EBAY_LISTING_SHEET_ID`):上架的入口,
+一行 = 让某个 eBay 账号上某个 ASIN。做法与沃尔玛「上架表」同一套 —— 列按表头名定位
+(`services/sheet_layout`),所有者可以调列顺序、加自己的列;表头缺失或重复则整轮
+拒绝读写。读写只经 `services/ebay_sheet`。
+
+| 表头 | 谁写 | 含义 |
+|---|---|---|
+| 店铺 | 人 | eBay 账号表里的「账号」 |
+| ASIN | 人 | 要上的产品 |
+| SKU | 程序 | eBay 自己的码(占位时发的) |
+| eBay类目 | 程序 | 上到哪个 eBay 类目(编号) |
+| eBay价格 | 程序 | 建报价时发给 eBay 的价格 |
+| 是否上架 | 程序 | `Yes` = 已发布;`Unknown` = 有提交结果不明、等对账;空 = 还没上 |
+| eBay编号 | 程序 | 发布后的刊登编号 |
+| 上架日期 | 程序 | 发布日期(北京时间) |
+| 未上架理由 | 程序 | 这一行为什么没上(过不了哪道闸、被 eBay 拒绝的原话、等对账等) |
+
+- **表只定「上什么」,不是判据**:上没上、上到哪一步以库里的登记簿
+  (`catalog.ebay_listings`)为准。程序回写的列是登记簿的投影,每轮重算、只写有变化的
+  格子;被人改了或清了,下一轮会按库里的写回去。
+- 「是否上架」被人手工填了 `Yes` / `Unknown` 而库里没有记录的行:不上(尊重人工
+  标记),摘要点名。
+- 从表上删掉一行不会下架、也不会释放它占的容量与 UPC。
+- 没轮到的行(超出 `-p limit=` 或账号容量)不写理由;账号级的问题(授权失效等)
+  也不写到每一行,只在摘要里说。
+

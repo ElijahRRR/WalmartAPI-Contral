@@ -107,11 +107,15 @@ def run(params: dict) -> str:
         raise RuntimeError(f"{env} {mkt} 的类目树里没有叶子,先重跑 ebay_taxonomy_sync")
     leaf_ids = set(index.by_id)
 
+    barred: dict[str, str] = {}                 # 根类目不上 eBay 的节点:不出建议
     todo = ebay_catmap.pending_nodes(env, mkt, tree["tree_version"], limit=limit, nodes=nodes,
-                                     refresh=flag(params, "refresh"))
+                                     refresh=flag(params, "refresh"), excluded=barred)
     stats = {t["browse_node_id"]: t for t in todo}
+    if nodes:
+        barred.update(ebay_catmap.excluded_roots(nodes))    # 点名了但我们没货的也要查
     for n in nodes or ():                       # 点名了但我们没货的节点也照出建议
-        stats.setdefault(n, {"browse_node_id": n, "products": 0, "listable": 0})
+        if n not in barred:
+            stats.setdefault(n, {"browse_node_id": n, "products": 0, "listable": 0})
     info = ebay_catmap.describe_nodes(list(stats))
     unknown = [n for n in stats if n not in info]
     order = sorted((n for n in stats if n in info),
@@ -164,6 +168,8 @@ def run(params: dict) -> str:
             gist = f"⚠ {len(failed)} 个节点 LLM 失败(旧建议未动);" + gist
     if unknown:
         gist += f";⚠ {len(unknown)} 个点名节点不认识"
+    if barred:
+        gist += f";跳过 {len(barred)} 个根类目不上 eBay 的节点"
     lines = [line for _s, line in rows[:SHOW]]
     if len(rows) > SHOW:
         lines.append(f"…另有 {len(rows) - SHOW} 个,见建议表")
@@ -173,6 +179,9 @@ def run(params: dict) -> str:
                  ("模型", model or llm.model_for(ebay.CATMAP_LLM_PURPOSE)),
                  ("候选来源", "本地检索;" + api_note.lstrip("⚠ "))],
         sections=[("按可上架商品数排序", lines),
+                  ("根类目不上 eBay,没出建议", [f"{n}:{root}" for n, root in
+                                             sorted(barred.items())[:SHOW]]
+                   + ([f"…另有 {len(barred) - SHOW} 个"] if len(barred) > SHOW else [])),
                   ("失败", [f"{n}:{why}" for n, why in failed.items()]),
                   ("建议接口", [f"{n}:{why}" for n, why in api_failed.items()])],
         warns=[api_note if api_note.startswith("⚠") else "",

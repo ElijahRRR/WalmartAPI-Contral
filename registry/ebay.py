@@ -316,6 +316,17 @@ CATMAP_OK = "可用"
 CATMAP_NONE = "没有映射"
 CATMAP_NOT_HIGH = "映射不是高"
 CATMAP_NOT_LEAF = "目标类目已不是叶子"
+CATMAP_EXCLUDED = "所在的亚马逊根类目不上 eBay"
+
+# 不上 eBay 的亚马逊根类目(所有者 2026-12-11:前五个是类目映射调研时排除、所有者同意的;
+# 「Books、Software、Movies & TV、CDs & Vinyl 也排除」)。挂在这些根下的类目:不出映射
+# 建议、不许放行、上架时拦下。名字按亚马逊类目主档的根类目名写
+# (audit.amazon_taxonomy.root_name);tests/test_ebay_catmap.py 拿它与所有者给的亚马逊
+# 类目文件的抽样对表,写错一个字会变红(写错的后果是那个根静默地没被排除)。
+CATMAP_EXCLUDED_ROOTS = frozenset({
+    "Kindle Store", "Audible Books & Originals", "Apps & Games", "Gift Cards", "Amazon Renewed",
+    "Books", "Software", "Movies & TV", "CDs & Vinyl",
+})
 
 CATMAP_LOCAL_TOP_K = 15        # 本地检索取前几个
 CATMAP_PARENT_EXTRA = 3        # 另用父段单独查,补几个兜底候选
@@ -414,7 +425,9 @@ ASPECT_OPTIONS_PROMPT_MAX = 60       # 每个属性给 LLM 看的可选值上限
 # 亚马逊最近一次观测超过这么久,就当「这次没读到」:上架不选它,同步不动它。
 # 这是本仓自己的运行参数,不是 eBay 的规定。
 OBSERVATION_MAX_AGE_HOURS = 48
-# 选品时按分数从高到低看多少个候选才停(相对要上的条数的倍数):后面几道闸会筛掉一部分。
+# 一轮最多看上架表里多少行(相对本轮要上的条数的倍数)。过不了闸的行不占名额,所以要
+# 多看一些才凑得够;但也不能为了凑够 `-p limit=10` 把整张表都推去采集一遍。
+# 被看的这些行就是本轮推采集刷新的范围,窗口之外的行本轮不碰(没轮到)。
 ADMISSION_OVERSAMPLE = 5
 # 对账时「eBay 那边没有」要隔这么多秒确认两次才算数。
 RECONCILE_CONFIRM_SECONDS = 5
@@ -485,7 +498,18 @@ LISTING_SHEET = Spreadsheet(
 # 等对账(也算已提交,不重复提交);空 = 还没上。
 LISTED_YES = "Yes"
 LISTED_UNKNOWN = "Unknown"
-SHEET_TZ = ZoneInfo("Asia/Shanghai")       # 「上架日期」按北京时间的日期写
+CN_TZ = ZoneInfo("Asia/Shanghai")          # 北京时间:「上架日期」、采集批次名都按它写
+
+# ── 上架前推采集(所有者 2026-12-11:「需要推采集,像沃尔玛上架那样」)──────────
+#
+# 做法照沃尔玛上架链:本轮要看的产品里,凡是 12 小时内没采过的(判据与常量都用
+# 沃尔玛侧那一份 `amz_source.latest_seen` / `SNAPSHOT_FRESH_HOURS`),先推一个采集
+# 批次、插队、等它采完(默认等 20 分钟)、按批摄取,然后才过闸。
+# 批次名的前缀与沃尔玛的 `listing_gap_` 分开:采集台账是全项目共用的,各链按前缀
+# 圈自己的批次,前缀撞了会互相把对方的批次落定。
+SCRAPE_BATCH_PREFIX = "ebay_listing_gap_"
+SCRAPE_WAIT_MINUTES = 20           # 与沃尔玛上架 `gap_wait` 的缺省相同
+SCRAPE_TIMEOUT_HOURS = 24          # 台账里超过这么久没采完的批次标超时(与审核补采同一档)
 
 # 产品审核通过在库里的写法(catalog.products.audit_status)。沃尔玛侧没有可引用的常量
 # (各处 SQL 里直接写的字面量),这里登记一份,tests/test_ebay_admission.py 拿它与

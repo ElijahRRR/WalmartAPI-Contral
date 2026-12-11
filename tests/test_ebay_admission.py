@@ -165,7 +165,8 @@ def test_a_product_without_an_amazon_node_is_named(monkeypatch):
     assert only_reason(w.admit()) == "产品没有亚马逊类目节点"
 
 
-@pytest.mark.parametrize("verdict", [ebay.CATMAP_NONE, ebay.CATMAP_NOT_HIGH, ebay.CATMAP_NOT_LEAF])
+@pytest.mark.parametrize("verdict", [ebay.CATMAP_NONE, ebay.CATMAP_NOT_HIGH, ebay.CATMAP_NOT_LEAF,
+                                     ebay.CATMAP_EXCLUDED])
 def test_each_category_mapping_problem_is_named_with_the_amazon_node(monkeypatch, verdict):
     w = World(monkeypatch, asins=("B0A",))
     w.verdicts = {"n1": (verdict, "63861")}

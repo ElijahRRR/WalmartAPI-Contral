@@ -2,6 +2,8 @@
 # 产生:Claude(编码助手,子会话)于 2026-12-10 逐条人工判定;不是所有者放行,也不是 LLM 工作流的产物。
 # 方法:取所有者提供的亚马逊对账版类目文件 amazon_taxonomy_reconciled_20260814.json(sha256 前 16 位 856e1070d5d04b47)
 #       的 leaves 段,排除根类目 Kindle Store / Audible Books & Originals / Apps & Games / Gift Cards / Amazon Renewed,
+#       (所有者 2026-12-11 同意这五个,并追加排除 Books / Software / Movies & TV / CDs & Vinyl;本文件 200 行里没有落在这九个根下的。
+#        所有者同日定:不加「把本文件导入建议表」的入口,本文件只作参考。)
 #       按「产品样本数」从高到低取前 200 个;每个节点用 services/ebay_catmap.local_candidates(本地词面检索)取候选,
 #       由 Claude 当 LLM 从候选里选一个并给 高/中/低 与理由;候选里没有合理叶子的写「无合适候选」,不硬选。
 #       选中的 id 都过了与 ebay_catmap_suggest 相同的两道机器闸:在本节点候选集里、在官方结构文件里是叶子。

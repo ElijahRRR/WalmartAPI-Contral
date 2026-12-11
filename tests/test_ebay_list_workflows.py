@@ -84,7 +84,10 @@ class World:
         self.outcomes = {}                      # asin → 结果 / 异常 / 列表(逐次)
         self.log: list[tuple] = []
         self.admit_calls: list[dict] = []
+        self.refresh_calls: list[dict] = []
+        self.refresh_error = None
         m = monkeypatch.setattr
+        m(wf.ebay_refresh, "refresh", self._refresh)
         m(wf.ebay_accounts, "load_accounts", self._load_accounts)
         m(wf.ebay_accounts, "account_row", lambda a: self.account_rows.get(a["name"]))
         m(wf.ebay_pricing, "load_bands", lambda: (dict(self.bands), dict(self.band_problems)))
@@ -119,6 +122,15 @@ class World:
             if n not in known and n not in skipped:
                 skipped[n] = "账号表里没有这个账号(sandbox 环境)"
         return ready, skipped, self.note
+
+    def _refresh(self, asins, *, execute, wait_minutes):
+        """假的推采集:只记下范围。真的那份在 tests/test_ebay_refresh.py 里验。"""
+        self.log.append(("refresh", len(asins)))
+        self.refresh_calls.append({"asins": list(asins), "execute": execute,
+                                   "wait_minutes": wait_minutes})
+        if self.refresh_error is not None:
+            raise self.refresh_error
+        return [f"采集:本轮要看 {len(asins)} 个 ASIN"] if asins else []
 
     def _admit(self, conn, account, bands, asins, *, want, cache_only=False):
         self.admit_calls.append({"account": account["name"], "asins": list(asins), "want": want,
@@ -178,6 +190,8 @@ class World:
     ({"limit": ""}, "limit 是空的"),
     ({"limit": "0"}, "正整数"),
     ({"limit": "十"}, "正整数"),
+    ({"gap_wait": ""}, "gap_wait 是空的"),
+    ({"gap_wait": "-1"}, "gap_wait 要是不小于 0 的整数"),
 ])
 def test_bad_parameters_refuse_instead_of_degrading(monkeypatch, params, match):
     w = World(monkeypatch, [line("B0A")])
@@ -209,6 +223,71 @@ def test_rows_missing_the_store_or_the_asin_are_reported_not_guessed(monkeypatch
     text = wf.run({})
     assert "表上 2 行「店铺」「ASIN」没填全,没处理(行号 3、4)" in text
     assert w.writes() == [("reserve", "acct_a", "B0A"), ("submit", "acct_a", "B0A", False, "19.99")]
+
+
+# ── 推采集:范围与先后 ───────────────────────────────────────────────
+
+def test_scraping_is_pushed_first_for_exactly_the_rows_this_run_will_look_at(monkeypatch):
+    """像沃尔玛上架那样:先推采集、等、摄取,再过闸。范围 = 要重新备内容的续跑行 + 要看的新行。"""
+    w = World(monkeypatch, [line("B0DONE"), line("B0PUB"), line("B0ITEM"), line("B0FLY"),
+                            line("B0REJ"), line("B0A"), line("B0B")])
+    w.registry = {"B0DONE": held("B0DONE", ebay.LISTING_PUBLISHED),
+                  "B0PUB": held("B0PUB", ebay.LISTING_OFFER_OK, sent_price="19.99"),
+                  "B0ITEM": held("B0ITEM", ebay.LISTING_ITEM_OK),
+                  "B0FLY": held("B0FLY", ebay.LISTING_ITEM_OK),
+                  "B0REJ": held("B0REJ", ebay.LISTING_REJECTED)}
+    w.in_flight = {"EB0FLY"}
+    text = wf.run({})
+    assert w.refresh_calls == [{"asins": ["B0ITEM", "B0A", "B0B"], "execute": True,
+                                "wait_minutes": ebay.SCRAPE_WAIT_MINUTES}]
+    assert w.log[0] == ("refresh", 3)                           # 在任何占位、提交之前
+    assert "—— 采集 ——" in text and "采集:本轮要看 3 个 ASIN" in text
+
+
+def test_with_a_limit_only_a_window_of_rows_is_scraped_and_judged(monkeypatch):
+    """`-p limit=2` 不该把整张表推去采集:只看要上条数的若干倍,再往后的本轮不碰。"""
+    asins = [f"B{i:02d}" for i in range(15)]
+    w = World(monkeypatch, [line(a) for a in asins])
+    w.refusals = {"B00": "定制品"}
+    text = wf.run({"limit": "2"})
+    window = asins[: 2 * ebay.ADMISSION_OVERSAMPLE]
+    assert w.refresh_calls[0]["asins"] == window
+    assert w.admit_calls[0]["asins"] == window and w.admit_calls[0]["want"] == 2
+    assert [e[2] for e in w.writes() if e[0] == "reserve"] == ["B01", "B02"]   # 被挡的不占名额
+    assert w.cells(2)["未上架理由"] == "定制品"
+    assert w.cells(16)["未上架理由"] == "" and "没轮到 12" in text            # 窗口外不给原因
+
+
+def test_the_wait_can_be_changed_or_turned_off(monkeypatch):
+    w = World(monkeypatch, [line("B0A")])
+    wf.run({"gap_wait": "0"})
+    wf.run({"gap_wait": "45"})
+    assert [c["wait_minutes"] for c in w.refresh_calls] == [0, 45]
+
+
+def test_nothing_is_scraped_for_an_account_that_will_not_run_or_cannot_price(monkeypatch):
+    w = World(monkeypatch, [line("B0A", "acct_a"), line("B0B", "acct_b"), line("B0C", "acct_c")],
+              accounts=[acct("acct_a"), acct("acct_b"), acct("acct_c")])
+    w.account_rows["acct_a"] = {}                               # 户口不齐:一条都不会动
+    w.bands.pop("acct_b")                                       # 没有定价:不新上
+    wf.run({})
+    assert w.refresh_calls[0]["asins"] == ["B0C"]
+
+
+def test_dry_run_does_not_push_scraping_but_says_it_would(monkeypatch):
+    w = World(monkeypatch, [line("B0A")])
+    text = wf.run({"dry_run": True})
+    assert w.refresh_calls == [{"asins": ["B0A"], "execute": False,
+                                "wait_minutes": ebay.SCRAPE_WAIT_MINUTES}]
+    assert "不推采集" in text.splitlines()[0]
+
+
+def test_a_failed_scrape_push_is_reported_and_does_not_block_listing(monkeypatch):
+    w = World(monkeypatch, [line("B0A")])
+    w.refresh_error = RuntimeError("采集服务连不上")
+    text = wf.run({})
+    assert w.writes() == [("reserve", "acct_a", "B0A"), ("submit", "acct_a", "B0A", False, "19.99")]
+    assert "⚠ 采集:这一步出错了(RuntimeError:采集服务连不上),没刷到的行按现有数据过闸" in text
 
 
 # ── 空跑 ─────────────────────────────────────────────────────────────
@@ -493,7 +572,7 @@ def test_an_empty_upc_pool_stops_reserving_for_every_account(monkeypatch):
               accounts=[acct("acct_a"), acct("acct_b")])
     w.reserve_refusals = {"B0A": "UPC 池余量不足"}
     text = wf.run({})
-    assert w.writes() == [] and w.log == [("refused", "B0A")]
+    assert w.writes() == [] and w.log == [("refresh", 3), ("refused", "B0A")]
     assert [c["account"] for c in w.admit_calls] == ["acct_a"]  # 后面的账号不再准入
     assert "UPC 池余量不足" in text.splitlines()[0]
     assert w.cells(2)["未上架理由"] == "没占上位:UPC 池余量不足"
@@ -701,6 +780,7 @@ def pg_world(monkeypatch):
         return f"L{offer_id}", []
 
     m = monkeypatch.setattr
+    m(wf.ebay_refresh, "refresh", lambda asins, *, execute, wait_minutes: [])
     m(wf.ebay_accounts, "load_accounts", lambda names=None: ([account], {}, ""))
     m(rc.ebay_accounts, "load_accounts", lambda names=None: ([account], {}, ""))
     m(wf.ebay_pricing, "load_bands", lambda: ({account["name"]: BANDS}, {}))

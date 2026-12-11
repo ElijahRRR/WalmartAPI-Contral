@@ -147,6 +147,11 @@ _ALLOWED = {
     "services.brand_key": {"brand_key"},
     "services.upc_pool": {"claim", "mark_used", "release"},
     "services.stores": {"registered_names"},
+    # 上架前推采集(所有者 2026-12-11:像沃尔玛上架那样)。台账与摄取会写共享表,
+    # 但都是经沃尔玛侧自己的函数写;`scraper` 模块本身还要原样传给 pump_batches。
+    "api.scraper": {"submit_batch", "BatchExistsError"},
+    "services.scrape_batches": {"record", "prioritize", "wait_settled", "check_open"},
+    "services.product_ingest": {"pump_batches"},
     "api._client": {"backoff"},
 }
 

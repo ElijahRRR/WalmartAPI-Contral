@@ -110,7 +110,7 @@ def desired(row: dict, listing: dict | None, in_flight: bool, reason: str | None
     if status == ebay.LISTING_PUBLISHED:
         published = listing.get("published_at")
         out.update(listed=ebay.LISTED_YES, listing_id=str(listing.get("listing_id") or ""),
-                   list_date=published.astimezone(ebay.SHEET_TZ).strftime("%Y-%m-%d")
+                   list_date=published.astimezone(ebay.CN_TZ).strftime("%Y-%m-%d")
                    if published else "", not_listed_reason="")
     elif in_flight:
         out.update(listed=ebay.LISTED_UNKNOWN, not_listed_reason=UNKNOWN_REASON)

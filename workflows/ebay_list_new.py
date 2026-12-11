@@ -10,7 +10,12 @@
 产品;其余列(SKU、eBay类目、eBay价格、是否上架、eBay编号、上架日期、未上架理由)
 由程序回写。
 
-每个账号按表上的先后做:
+开头先**推采集**(所有者 2026-12-11:像沃尔玛上架那样):本轮要看的产品里,12 小时内
+没采过的先推一个采集批次、插队、等它采完(默认最多等 20 分钟,`-p gap_wait=` 可调)、
+按批摄取,然后才过闸。推不上、等不到都不阻塞上架,没刷到的行照常过「亚马逊数据在
+48 小时内」那道闸。
+
+然后每个账号按表上的先后做:
 
   1. **续跑**表上那些上一轮占了位、还没发布的行(从停下的那一步接着走)。有提交结果
      不明、还没对过账的行**本轮不碰**(表上写 Unknown),先跑 `ebay_reconcile`。
@@ -32,13 +37,16 @@
 参数:
   · `-p account=`:只跑这一个账号的行;空值报错,不退化成全部账号。
   · `-p limit=N`:每个账号本轮最多**提交** N 条(续跑的也算在内)。不给就把表上的做完,
-    直到账号的刊登容量为止。
+    直到账号的刊登容量为止。过不了闸的行不占名额,所以本轮会往下多看一些行(要上的
+    条数的 5 倍以内);再往后的行本轮不碰,也不为它们推采集。
+  · `-p gap_wait=分钟`:推采集后最多等多久,缺省 20;`0` = 只推不等。
 
 账号级的问题(授权失效、限流、eBay 额度超限、账号户口不齐、出口连不上)只停掉那一个
 账号,摘要首行点名;连不上的账号在全部账号跑完后再补试一遍。结果不明的提交**不重发**。
 
-`--dry-run`:不写库、不调 eBay、不写表、不新调 LLM(只查缓存)。报出每个账号将续跑
-几条、将占位几条、将新占哪些品牌、将领几个 UPC,以及各行过不了闸的原因。
+`--dry-run`:不写库、不调 eBay、不写表、不推采集、不新调 LLM(只查缓存)。报出真跑时
+将推采集刷新多少个,每个账号将续跑几条、将占位几条、将新占哪些品牌、将领几个 UPC,
+以及各行按现有数据过不了闸的原因。
 """
 
 import logging
@@ -47,7 +55,7 @@ from collections import Counter
 from api.ebay import _client
 from registry import db, ebay
 from services import (ebay_accounts, ebay_admission, ebay_conform, ebay_listings, ebay_pricing,
-                      ebay_sheet, ebay_submit, notify_fmt)
+                      ebay_refresh, ebay_sheet, ebay_submit, notify_fmt)
 
 DANGEROUS = True
 
@@ -79,6 +87,15 @@ def _limit(params: dict) -> int | None:
         return None
     if not raw.isdigit() or int(raw) <= 0:
         raise RuntimeError(f"limit 要是正整数,给的是 {raw!r}")
+    return int(raw)
+
+
+def _gap_wait(params: dict) -> int:
+    raw = _named(params, "gap_wait")
+    if raw is None:
+        return ebay.SCRAPE_WAIT_MINUTES
+    if not raw.isdigit():
+        raise RuntimeError(f"gap_wait 要是不小于 0 的整数(分钟),给的是 {raw!r}")
     return int(raw)
 
 
@@ -184,9 +201,46 @@ def _load_state(account: dict, rows: list[dict]) -> tuple[dict, set, list, int]:
     return listings, in_flight, unfinished, used
 
 
+def _window(fresh: list[dict], left: int, budget: int | None) -> tuple[int, list[dict]]:
+    """输入:还没上过的行 + 剩余容量 + 剩余条数 → 输出:(本轮最多新上几条, 本轮要看的行)。
+
+    过不了闸的行不占名额,所以看的行比要上的多(`ADMISSION_OVERSAMPLE` 倍以内)。
+    """
+    want = max(0, min(len(fresh), left if budget is None else min(left, budget)))
+    return want, fresh[: want * ebay.ADMISSION_OVERSAMPLE]
+
+
+def _scope(account: dict, rows: list[dict], bands: list | None,
+           limit: int | None) -> tuple[list[str], set[str], bool]:
+    """输入:账号 + 它在表上的行 → 输出:(本轮要用到货源数据的 ASIN, 其中新上的那部分,
+    这个账号真跑时会不会动)。
+
+    只读库。这就是本轮推采集刷新的范围,也是本轮新上会看的行 —— 两处用同一个范围,
+    才不会出现「没推采集的行被拿去过闸、又因为数据旧被写上原因」。
+    户口不齐的账号真跑时一条都不会动(第三个值为 False):范围照算(空跑要拿它给人看
+    各行过不过得了闸),但调用方不为它推采集。没有定价的账号不新上,只算续跑的。
+    """
+    runs = not ebay_conform.account_gap(ebay_accounts.account_row(account))
+    listings, in_flight, _unfinished, used = _load_state(account, rows)
+    resume, fresh = _sort_rows(account, rows, listings, in_flight, _new_result(), {})
+    resume = resume if limit is None else resume[:limit]
+    need = [listing["asin"] for _row, listing in resume
+            if listing["status"] != ebay.LISTING_OFFER_OK]     # 只剩发布的不需要货源数据
+    if bands is None:
+        return need, set(), runs
+    budget = None if limit is None else max(0, limit - len(resume))
+    _want, considered = _window(fresh, account["capacity"] - used, budget)
+    asins = [row["asin"] for row in considered]
+    return need + asins, set(asins), runs
+
+
 def _run_account(account: dict, rows: list[dict], bands: list | None, band_problem: str,
-                 limit: int | None, state: dict, r: dict, reasons: dict) -> None:
-    """跑一个账号(真跑)。结果累加进 `r`,各行的原因进 `reasons`;账号级中止抛 AccountStop。"""
+                 limit: int | None, state: dict, r: dict, reasons: dict,
+                 planned: set[str]) -> None:
+    """跑一个账号(真跑)。结果累加进 `r`,各行的原因进 `reasons`;账号级中止抛 AccountStop。
+
+    `planned` 是开头定下的「本轮新上会看的 ASIN」(`_scope`):新上只在这个范围里做。
+    """
     env, name = account["env"], account["name"]
     account_row = ebay_accounts.account_row(account)
     gap = ebay_conform.account_gap(account_row)
@@ -224,8 +278,6 @@ def _run_account(account: dict, rows: list[dict], bands: list | None, band_probl
     # ── 2. 新上:表上还没上过的行,逐条过闸 ──
     left = account["capacity"] - used
     r["capacity_left"] = left
-    budget = _budget_left(r, limit)
-    want = min(len(fresh), left if budget is None else min(left, budget))
     if not fresh:
         return
     if left <= 0:
@@ -241,8 +293,11 @@ def _run_account(account: dict, rows: list[dict], bands: list | None, band_probl
         r["not_reached"] += len(fresh)
         r["notes"].append(f"没新上:{_UPC_EMPTY}(本轮前面的账号已经领不到号)")
         return
+    in_scope = [row for row in fresh if row["asin"] in planned]
+    r["not_reached"] += len(fresh) - len(in_scope)      # 范围之外的行本轮不碰
+    want, fresh = _window(in_scope, left, _budget_left(r, limit))
+    r["not_reached"] += len(in_scope) - len(fresh)
     if want <= 0:
-        r["not_reached"] += len(fresh)
         return
     by_asin = {row["asin"]: row for row in fresh}
     # autocommit:准入里只有读和 LLM 缓存的幂等写。放在一个大事务里,中途出错会把
@@ -276,7 +331,7 @@ def _refused_rows(r: dict) -> list[str]:
 
 
 def _dry_account(account: dict, rows: list[dict], bands: list | None, band_problem: str,
-                 limit: int | None) -> list[str]:
+                 limit: int | None, planned: set[str]) -> list[str]:
     """空跑一个账号:只读库,不写、不调 eBay、不新调 LLM。输出给人看的行。"""
     env = account["env"]
     r, reasons = _new_result(), {}
@@ -297,10 +352,13 @@ def _dry_account(account: dict, rows: list[dict], bands: list | None, band_probl
         out.append("将续跑 " + str(len(resume)) + " 条(" + ";".join(
             f"{_STAGE_TEXT[s]} {n}" for s, n in stages.items()) + ")")
     budget = None if limit is None else max(0, limit - len(resume))
-    want = min(len(fresh), left if budget is None else min(left, budget))
     out.append(f"刊登容量 {account['capacity']},还剩 {left};表上还没上过的 {len(fresh)} 行")
+    in_scope = [row for row in fresh if row["asin"] in planned]
+    beyond = len(fresh) - len(in_scope)
+    want, fresh = _window(in_scope, left, budget)
+    beyond += len(in_scope) - len(fresh)
     ready = []
-    if fresh and bands is None:
+    if (fresh or beyond) and bands is None:
         out.append(f"⚠ 不新上:定价表 {band_problem or '里没有这个账号的行'}")
     elif fresh and want > 0:
         by_asin = {row["asin"]: row for row in fresh}
@@ -322,11 +380,12 @@ def _dry_account(account: dict, rows: list[dict], bands: list | None, band_probl
                 f"价 {c['price']}:{c['content']['title']}" for c in ready[:_SHOW]]
         if len(ready) > _SHOW:
             out.append(f"  …其余 {len(ready) - _SHOW} 条从略")
-        if adm["untouched"]:
-            out.append(f"  还有 {len(adm['untouched'])} 行没轮到(容量或 limit)")
+        beyond += len(adm["untouched"])
         if adm["unsynced_categories"]:
             out.append("⚠ 类目属性没同步:python cli.py ebay_taxonomy_sync -p categories="
                        + ",".join(adm["unsynced_categories"][:20]))
+    if beyond and bands is not None:
+        out.append(f"  还有 {beyond} 行本轮没轮到(容量或 limit)")
     out += _refused_rows(r)
     if r["marked"]:
         out.append(f"⚠ {len(r['marked'])} 行表上手工标了已上架、库里却没有记录,不会上:"
@@ -376,6 +435,7 @@ def run(params: dict) -> str:
     """输入:可选 account / limit → 输出:每个账号发布了几条、哪些结果不明或被拒、各行不上的原因。"""
     only = _named(params, "account")
     limit = _limit(params)
+    gap_wait = _gap_wait(params)
     dry = bool(params.get("dry_run"))
     env = ebay.env()
 
@@ -411,14 +471,35 @@ def run(params: dict) -> str:
     names = {a["name"] for a in accounts}
     warns += [f"⚠ 定价表 {n}:{why}" for n, why in sorted(band_problems.items()) if n in names]
 
+    # 本轮看哪些行,先定下来:推采集刷新的是它们,新上过闸的也只是它们。
+    planned: dict[str, set[str]] = {}
+    wanted: list[str] = []
+    for a in accounts:
+        try:
+            asins, new, runs = _scope(a, by_store.get(a["name"], []), bands.get(a["name"]), limit)
+        except Exception as e:                          # noqa: BLE001 这个账号稍后自己会报同一个错
+            logger.warning("eBay 账号 %s 定范围时出错:%s", a["name"], e)
+            asins, new, runs = [], set(), False
+        planned[a["name"]] = new
+        if runs:
+            wanted += asins
+    try:
+        refresh_lines = ebay_refresh.refresh(wanted, execute=not dry, wait_minutes=gap_wait)
+    except Exception as e:                              # noqa: BLE001 推采集不成不阻塞上架
+        logger.exception("eBay 上架推采集出错")
+        refresh_lines = [f"⚠ 采集:这一步出错了({type(e).__name__}:{e}"[:300]
+                         + "),没刷到的行按现有数据过闸"]
+
     if dry:
         sections = [(a["name"], _dry_account(a, by_store.get(a["name"], []), bands.get(a["name"]),
-                                             band_problems.get(a["name"], ""), limit))
+                                             band_problems.get(a["name"], ""), limit,
+                                             planned[a["name"]]))
                     for a in accounts]
         return notify_fmt.summary(
             notify_fmt.head(NAME, f"[空跑] {env}:{len(accounts)} 个账号,不写库、不调 eBay、"
-                                  "不写表、不新调 LLM"),
-            sections=sections + [("没跑的店铺", skipped_rows)], warns=warns)
+                                  "不写表、不推采集、不新调 LLM"),
+            sections=[("采集", refresh_lines)] + sections + [("没跑的店铺", skipped_rows)],
+            warns=warns)
 
     state = {"upc_empty": False}
     results = {a["name"]: _new_result() for a in accounts}
@@ -433,7 +514,7 @@ def run(params: dict) -> str:
                  refused_examples={})
         try:
             _run_account(account, rows, bands.get(name), band_problems.get(name, ""), limit,
-                         state, r, reasons)
+                         state, r, reasons, planned[name])
         except ebay_submit.AccountStop as stop:
             r["stop"], r["stop_retryable"] = _stop_text(stop)
             logger.warning("eBay 账号 %s 本轮中止:%s", name, r["stop"])
@@ -487,7 +568,8 @@ def run(params: dict) -> str:
         notes=[("结果不明", total["unknown"]), ("被拒", total["rejected"]),
                ("下轮再试", total["retry"]), ("不上(原因已写进表)", refused),
                ("回写表格行数", written or 0)],
-        sections=[("逐账号", [_account_rows(n, r)[0] for n, r in results.items()])]
+        sections=[("采集", refresh_lines),
+                  ("逐账号", [_account_rows(n, r)[0] for n, r in results.items()])]
         + [(n, _account_rows(n, r)[1:]) for n, r in results.items()]
         + [("没跑的店铺", skipped_rows)],
         warns=warns,

@@ -292,7 +292,8 @@ def sug(monkeypatch, official):
                   "553220": {"browse_node_id": "553220", "name": "Handsaws",
                              "paths": ["Tools & Home Improvement > Power & Hand Tools > Hand Tools"
                                        " > Saws > Handsaws"], "titles": []}},
-         "pending_args": [], "apps": [ctx("", app="app1", env=ebay.PRODUCTION)]}
+         "pending_args": [], "apps": [ctx("", app="app1", env=ebay.PRODUCTION)],
+         "barred": {}}
     monkeypatch.setenv("EBAY_ENV", "sandbox")
     monkeypatch.setattr(ebay_taxonomy, "current_tree",
                         lambda env, m: {"tree_id": "0", "tree_version": "120"})
@@ -300,9 +301,14 @@ def sug(monkeypatch, official):
 
     def pending(env, m, ver, **kw):
         f["pending_args"].append(kw)
-        return [t for t in f["todo"] if kw["nodes"] is None or t["browse_node_id"] in kw["nodes"]]
+        todo = [t for t in f["todo"] if kw["nodes"] is None or t["browse_node_id"] in kw["nodes"]]
+        kw["excluded"].update({t["browse_node_id"]: f["barred"][t["browse_node_id"]]
+                               for t in todo if t["browse_node_id"] in f["barred"]})
+        return [t for t in todo if t["browse_node_id"] not in f["barred"]]
 
     monkeypatch.setattr(cm, "pending_nodes", pending)
+    monkeypatch.setattr(cm, "excluded_roots",
+                        lambda ids: {i: f["barred"][i] for i in ids if i in f["barred"]})
     monkeypatch.setattr(cm, "describe_nodes", lambda ids: {i: f["info"][i] for i in ids if i in f["info"]})
 
     @contextlib.contextmanager
@@ -340,7 +346,7 @@ def test_suggest_calls_the_llm_once_per_node_and_saves_each(sug):
     assert [s[0] for s in sug["saved"]] == ["553220", "3736081"]     # 可上架数多的在前
     assert sug["conn"].commits == 2
     assert sug["pending_args"] == [{"limit": ebay.CATMAP_SUGGEST_LIMIT, "nodes": None,
-                                    "refresh": False}]
+                                    "refresh": False, "excluded": {}}]
     first = out.splitlines()[0]
     assert "2 个节点 → 选出 2" in first
     body = out.split("按可上架商品数排序")[1]
@@ -423,6 +429,16 @@ def test_suggest_rejects_empty_or_mixed_scope_parameters(sug, params, needle):
 def test_named_nodes_we_do_not_know_are_called_out(sug):
     out = suggest_wf.run({"nodes": "553220,999"})
     assert sug["llm"] == ["553220"] and "1 个点名节点不认识" in out.splitlines()[0]
+
+
+def test_nodes_under_an_excluded_amazon_root_get_no_suggestion_and_no_llm_call(sug):
+    """所有者 2026-12-11:Books 等九个根类目不上 eBay —— 不为它们花钱出建议,摘要里点名。"""
+    sug["barred"] = {"553220": "Books", "9999": "Kindle Store"}
+    text = suggest_wf.run({"nodes": "3736081,553220,9999"})
+    assert sug["llm"] == ["3736081"] and [s[0] for s in sug["saved"]] == ["3736081"]
+    assert "跳过 2 个根类目不上 eBay 的节点" in text.splitlines()[0]
+    assert "553220:Books" in text and "9999:Kindle Store" in text
+    assert "不认识" not in text                                 # 被排除的不再报成「不认识」
 
 
 def test_suggest_needs_a_tree_first(sug, monkeypatch):
@@ -725,6 +741,15 @@ def test_the_amazon_sample_covers_every_root_and_names_its_source():
     assert {nid for nid, _p, _ok in _eval_rows()} <= ids
 
 
+def test_every_excluded_root_is_spelled_as_the_amazon_taxonomy_spells_it():
+    """名单写错一个字,那个根就静默地没被排除:拿所有者给的亚马逊类目文件的抽样对表。"""
+    with open(os.path.join(_FIXTURES, "amazon_leaves_sample.json"), encoding="utf-8") as f:
+        roots = {r["L1 根类目"] for r in json.load(f)["leaves"]}
+    assert ebay.CATMAP_EXCLUDED_ROOTS <= roots, ebay.CATMAP_EXCLUDED_ROOTS - roots
+    assert len(ebay.CATMAP_EXCLUDED_ROOTS) == 9
+    assert {"Books", "Software", "Movies & TV", "CDs & Vinyl"} <= ebay.CATMAP_EXCLUDED_ROOTS
+
+
 def test_retrieval_hit_rate_on_the_hand_judged_sample(index):
     """2026-12-10 人工判定的 114 个分层抽样节点:候选里有合理 eBay 叶子的个数。
 
@@ -782,8 +807,84 @@ def test_the_first_batch_is_a_suggestion_file_with_valid_leaves(official):
     assert len(rows) == 200
     for r in rows:
         assert len(r) == 8, r[:2]
+        assert r[1].split(" > ")[0] not in ebay.CATMAP_EXCLUDED_ROOTS, r[:2]   # 不含被排除的根
         if r[5] == "无合适候选":
             assert r[3] == "" and r[4] == ""
         else:
             assert r[5] in ("高", "中", "低") and r[6]
             assert by_id[r[3]]["is_leaf"] and by_id[r[3]]["path"] == r[4]
+
+
+# ── 不上 eBay 的亚马逊根类目(所有者 2026-12-11)────────────────────────
+
+@pytest.fixture
+def roots(pg):
+    """在 pg 夹具上再放几个节点:各挂在不同的根下。用完随 pg 的清理一起删(同一个前缀)。"""
+    import psycopg
+    nid = pg["nid"]
+    with psycopg.connect(_DSN) as conn:
+        for key, name, root in (("B1", "Mystery Novels", "Books"), ("K1", "Kindle eBooks", "Kindle Store"),
+                                ("MIX", "Calendars", "Books"), ("H1", "Vases", "Home & Kitchen")):
+            conn.execute("INSERT INTO audit.amazon_taxonomy (node_id, name, path, root_name) "
+                         "VALUES (%s, %s, %s, %s)", (nid(key), name, f"{root} > {name}", root))
+        # MIX 这个节点还挂在一个没被排除的根下(亚马逊类目是 DAG)
+        conn.execute("INSERT INTO audit.amazon_node_paths (node_id, parent_node_id, full_path, "
+                     "root_name) VALUES (%s, '', %s, %s)",
+                     (nid("MIX"), "Office Products > Calendars", "Office Products"))
+        for i, (key, crumb) in enumerate((("B1", "Books > Mystery"), ("B1", "Books > Mystery"),
+                                          ("B1", "Books > Mystery"), ("B1", "Books > Mystery"),
+                                          ("BC", " cds & vinyl > Pop"), ("H1", "Home & Kitchen > Vases"),
+                                          ("MIX", "Office Products > Calendars"))):
+            conn.execute("INSERT INTO catalog.products (marketplace, asin, title, browse_node_id, "
+                         "audit_status, amazon_category) VALUES ('US', %s, 't', %s, 'approved', %s)",
+                         (f"Z{pg['tag']}R{i}", nid(key), crumb))
+    yield pg
+    with psycopg.connect(_DSN) as conn:
+        conn.execute("DELETE FROM audit.amazon_node_paths WHERE node_id LIKE %s", (f"{pg['tag']}%",))
+
+
+@needs_pg
+def test_pg_a_node_is_excluded_only_when_every_root_it_hangs_under_is_excluded(roots):
+    nid = roots["nid"]
+    got = cm.excluded_roots([nid("B1"), nid("K1"), nid("MIX"), nid("H1"), nid("BC"), nid("1"),
+                             "ghost", "", None])
+    assert got == {nid("B1"): "Books", nid("K1"): "Kindle Store",
+                   nid("BC"): "CDs & Vinyl"}                    # 主档里没有的:看产品面包屑的第一段
+    assert nid("MIX") not in got                                # 还挂在 Office Products 下:不一刀切
+    assert cm.excluded_roots([]) == {}
+
+
+@needs_pg
+def test_pg_excluded_nodes_are_skipped_without_using_up_the_limit(roots):
+    """Books 节点产品最多、排在最前;不跳过的话 limit=1 永远只看到它,而它永远不会有映射。"""
+    nid = roots["nid"]
+    ours = [nid(k) for k in ("B1", "BC", "H1", "MIX", "1", "2")]
+    skipped: dict = {}
+    got = cm.pending_nodes(roots["env"], "EBAY_US", "120", limit=1000, nodes=ours, excluded=skipped)
+    assert [g["browse_node_id"] for g in got][0] != nid("B1")
+    assert {g["browse_node_id"] for g in got} == {nid("H1"), nid("MIX"), nid("1"), nid("2")}
+    assert skipped == {nid("B1"): "Books", nid("BC"): "CDs & Vinyl"}
+    top = cm.pending_nodes(roots["env"], "EBAY_US", "120", limit=1, nodes=ours)
+    assert [g["browse_node_id"] for g in top] == [nid("1")]     # 产品数最多的、没被排除的那个
+
+
+@needs_pg
+def test_pg_an_excluded_node_cannot_be_promoted_or_listed_even_with_an_old_mapping(roots):
+    import psycopg
+    nid, env = roots["nid"], roots["env"]
+    plan, refused, _ver = cm.plan_promotion(env, "EBAY_US", [nid("B1"), nid("H1")], "高", None)
+    assert refused == {nid("B1"): "亚马逊根类目「Books」不上 eBay(所有者 2026-12-11)",
+                       nid("H1"): "还没有建议,也没用 category= 指定"}
+    assert plan == []
+    # 名单生效之前留下的已放行映射:照样不可用
+    with psycopg.connect(_DSN) as conn:
+        for key in ("B1", "H1"):
+            conn.execute(f"INSERT INTO {ebay.CATEGORY_MAP_TABLE} (env, marketplace_id, "
+                         "browse_node_id, category_id, confidence, status, source, tree_version) "
+                         "VALUES (%s, 'EBAY_US', %s, 'F', '高', %s, %s, '120')",
+                         (env, nid(key), ebay.MAP_APPROVED, ebay.MAP_SRC_MANUAL))
+    verdicts = cm.category_verdicts(env, "EBAY_US", [nid("B1"), nid("H1"), nid("K1")])
+    assert verdicts[nid("B1")] == (ebay.CATMAP_EXCLUDED, None)
+    assert verdicts[nid("K1")] == (ebay.CATMAP_EXCLUDED, None)
+    assert verdicts[nid("H1")] == (ebay.CATMAP_OK, "F")
+    assert cm.category_for(env, "EBAY_US", [nid("B1"), nid("H1")]) == {nid("H1"): "F"}

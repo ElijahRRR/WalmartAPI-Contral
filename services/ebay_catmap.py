@@ -388,7 +388,7 @@ WHERE p.marketplace = 'US' AND btrim(coalesce(p.browse_node_id, '')) <> ''
   AND {{scope}}
 GROUP BY p.browse_node_id
 ORDER BY products DESC, p.browse_node_id
-LIMIT %(limit)s
+LIMIT %(limit)s OFFSET %(offset)s
 """
 # 缺省范围:没有已放行映射;且(不带 refresh 时)当前树版本下还没出过建议。
 _SCOPE_DEFAULT = f"""NOT EXISTS (SELECT 1 FROM {ebay.CATEGORY_MAP_TABLE} m
@@ -427,6 +427,61 @@ WHERE env = %s AND marketplace_id = %s AND is_leaf
 """
 
 
+# ── 不上 eBay 的亚马逊根类目 ─────────────────────────────────────────
+
+# 一个节点的根类目名:类目主档与多路径表里登记的都算(亚马逊类目是 DAG,一个节点可以
+# 挂在多个根下)。
+_SQL_ROOTS = """
+SELECT node_id, root_name FROM audit.amazon_taxonomy
+WHERE node_id = ANY(%(ids)s) AND btrim(coalesce(root_name, '')) <> ''
+UNION
+SELECT node_id, root_name FROM audit.amazon_node_paths
+WHERE node_id = ANY(%(ids)s) AND btrim(coalesce(root_name, '')) <> ''
+"""
+
+
+def _root_key(name) -> str:
+    return " ".join(str(name or "").split()).casefold()
+
+
+_EXCLUDED_KEYS = {_root_key(r): r for r in ebay.CATMAP_EXCLUDED_ROOTS}
+
+
+def excluded_roots(node_ids) -> dict[str, str]:
+    """输入:亚马逊节点 id → 输出:{节点: 把它排除掉的根类目名}(只含被排除的节点)。
+
+    所有者 2026-12-11 定的不上 eBay 的根类目(`registry.ebay.CATMAP_EXCLUDED_ROOTS`)。
+    **「这个节点不上 eBay」的唯一判据**:出建议、放行、上架三处都问它。
+
+    一个节点可以挂在多个根下(DAG):**它的每一个根都在名单里才算排除**。同一个节点
+    还挂在别的根下,说明这类商品不只属于被排除的那个大类,不一刀切;它能不能上仍要过
+    人工放行那一关。
+    根取类目主档与多路径表里登记的;两处都没有的节点退到产品自带面包屑的第一段;
+    连面包屑都没有 = 不知道它的根,不排除(同样过不了「有没有映射」那一关)。
+    """
+    ids = list(dict.fromkeys(str(n).strip() for n in node_ids if str(n or "").strip()))
+    if not ids:
+        return {}
+    roots: dict[str, set[str]] = {}
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_SQL_ROOTS, {"ids": ids})
+        for nid, root in cur.fetchall():
+            roots.setdefault(nid, set()).add(root)
+        missing = [n for n in ids if n not in roots]
+        if missing:
+            cur.execute(_SQL_BREADCRUMB, (missing,))
+            for nid, crumb in cur.fetchall():
+                first = crumb.split(">")[0].strip()
+                if first:
+                    roots.setdefault(nid, set()).add(first)
+    out = {}
+    for nid, names in roots.items():
+        keys = {_root_key(n) for n in names}
+        if keys and keys <= set(_EXCLUDED_KEYS):
+            out[nid] = "、".join(sorted(_EXCLUDED_KEYS[k] for k in keys))
+    return out
+
+
 def load_leaves(env: str, marketplace: str) -> list[dict]:
     """输入:环境 + 站点 → 输出:当前树的全部叶子 [{category_id, name, path, is_leaf}]。"""
     with db.pg_conn() as conn, conn.cursor() as cur:
@@ -435,22 +490,39 @@ def load_leaves(env: str, marketplace: str) -> list[dict]:
 
 
 def pending_nodes(env: str, marketplace: str, tree_version: str, *, limit: int,
-                  nodes: list[str] | None = None, refresh: bool = False) -> list[dict]:
+                  nodes: list[str] | None = None, refresh: bool = False,
+                  excluded: dict | None = None) -> list[dict]:
     """输入:环境/站点/树版本 + 范围 → 输出:要出建议的亚马逊节点 [{browse_node_id, products, listable}]。
 
     缺省 = 我们有货、还没有已放行映射、当前树版本下还没出过建议的节点,按产品数
     从多到少取 limit 个;`refresh` 去掉「出过建议」那一条;`nodes` 点名时只看这些
     节点(有没有已放行映射都出,清单不免闸 —— 出建议本身不改任何映射)。
+
+    **根类目不上 eBay 的节点不出**(`excluded_roots`):缺省范围里它们被跳过且**不占
+    limit** —— 它们永远不会有映射,占了名额就会每一轮都排在最前面。被跳过的节点
+    填进 `excluded`({节点: 根类目名})供摘要点名;点名的节点也一样跳过。
     """
     if nodes is not None:
         scope = _SCOPE_NAMED
     else:
         scope = _SCOPE_DEFAULT + ("" if refresh else "\n  AND " + _SCOPE_FRESH)
-    args = {"env": env, "mkt": marketplace, "ver": tree_version, "limit": limit,
-            "nodes": nodes or []}
-    with db.pg_conn() as conn, conn.cursor() as cur:
-        cur.execute(_SQL_NODES.format(scope=scope), args)
-        return [{"browse_node_id": n, "products": p, "listable": l} for n, p, l in cur.fetchall()]
+    args = {"env": env, "mkt": marketplace, "ver": tree_version, "nodes": nodes or []}
+    page = max(limit, 200)
+    out: list[dict] = []
+    offset = 0
+    while len(out) < limit:
+        with db.pg_conn() as conn, conn.cursor() as cur:
+            cur.execute(_SQL_NODES.format(scope=scope), {**args, "limit": page, "offset": offset})
+            rows = cur.fetchall()
+        skip = excluded_roots([n for n, _p, _l in rows])
+        if excluded is not None:
+            excluded.update(skip)
+        out += [{"browse_node_id": n, "products": p, "listable": l}
+                for n, p, l in rows if n not in skip]
+        if len(rows) < page:
+            break
+        offset += page
+    return out[:limit]
 
 
 def describe_nodes(node_ids: list[str], titles: int = ebay.CATMAP_SAMPLE_TITLES) -> dict[str, dict]:
@@ -555,9 +627,11 @@ SELECT tree_version FROM {ebay.CATEGORY_TREES_TABLE} WHERE env = %s AND marketpl
 def category_verdicts(env: str, marketplace: str, browse_node_ids) -> dict[str, tuple[str, str | None]]:
     """输入:环境 + 站点 + 亚马逊节点 id → 输出:{节点: (结论, 类目 id 或 None)},每个节点都有一行。
 
-    结论只有四种(registry.ebay.CATMAP_*):可用 / 没有映射 / 映射不是高 /
-    目标类目已不是叶子(含已不在当前树里)。库读不到时异常**原样上抛**:读不到
-    不等于没有映射。库里没有这个站点的类目树也抛 —— 那是没同步,不是全部失效。
+    结论只有五种(registry.ebay.CATMAP_*):可用 / 没有映射 / 映射不是高 /
+    目标类目已不是叶子(含已不在当前树里)/ 所在的亚马逊根类目不上 eBay。最后一种
+    压过其余四种:根类目被排除的节点,哪怕库里留着一条已放行的映射也不可用。
+    库读不到时异常**原样上抛**:读不到不等于没有映射。库里没有这个站点的类目树也抛 ——
+    那是没同步,不是全部失效。
     """
     ids = list(dict.fromkeys(str(n).strip() for n in browse_node_ids if str(n or "").strip()))
     out = {n: (ebay.CATMAP_NONE, None) for n in ids}
@@ -576,6 +650,8 @@ def category_verdicts(env: str, marketplace: str, browse_node_ids) -> dict[str, 
             out[nid] = (ebay.CATMAP_NOT_HIGH, cid)
         else:
             out[nid] = (ebay.CATMAP_OK, cid)
+    for nid in excluded_roots(ids):
+        out[nid] = (ebay.CATMAP_EXCLUDED, None)
     return out
 
 
@@ -634,8 +710,8 @@ def plan_promotion(env: str, marketplace: str, nodes: list[str], confidence: str
     """输入:环境/站点 + 点名的节点 + 目标置信度(+ 人工指定的类目)→ 输出:(计划, 拒绝 {节点: 原因}, 树版本)。
 
     只读,不写。每个节点:类目取人工指定的,否则取它最近一次「选出来了」的建议;
-    闸:节点认识、有类目可放、类目在当前树里且是叶子。已是同一类目同一置信度的
-    已放行行 → 计划里标 unchanged,真跑不动它。
+    闸:根类目没被排除(`excluded_roots`)、节点认识、有类目可放、类目在当前树里且是
+    叶子。已是同一类目同一置信度的已放行行 → 计划里标 unchanged,真跑不动它。
     """
     if confidence not in ebay.CONFIDENCES:
         raise ValueError(f"置信度只能是 {'/'.join(ebay.CONFIDENCES)},给的是 {confidence!r}")
@@ -657,9 +733,13 @@ def plan_promotion(env: str, marketplace: str, nodes: list[str], confidence: str
         cur.execute(_SQL_APPROVED, (env, marketplace, nodes))
         current = {r[1]: {"id": r[0], "category_id": r[2], "confidence": r[3]} for r in cur.fetchall()}
     plan, refused = [], {}
+    barred = excluded_roots(nodes)
     for n in nodes:
         s, cid = sugg.get(n), want[n]
-        if n not in known and s is None:
+        if n in barred:
+            # 清单只定范围,不免任何闸:点了名也不放行。要改就改 registry 里的名单。
+            refused[n] = f"亚马逊根类目「{barred[n]}」不上 eBay(所有者 2026-12-11)"
+        elif n not in known and s is None:
             refused[n] = "不认识的亚马逊节点(类目主档、产品、建议里都没有)"
         elif not cid:
             why = "还没有建议" if s is None else f"建议没选出类目(状态 {s['status']})"

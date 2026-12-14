@@ -792,27 +792,34 @@ def test_a_named_root_is_not_demoted(index):
     assert any(c["path"].startswith("Coins & Paper Money") for c in cands[:5])
 
 
-def test_the_first_batch_is_a_suggestion_file_with_valid_leaves(official):
-    """docs/ebay_catmap_first_batch.tsv:只是建议;每个 eBay id 在官方结构里是叶子,路径一致。"""
-    path = os.path.join(os.path.dirname(__file__), "..", "docs", "ebay_catmap_first_batch.tsv")
+def test_the_full_offline_mapping_is_a_suggestion_file_with_valid_leaves(official):
+    """docs/ebay_catmap_full.tsv:只是建议;每个 eBay id 在官方结构里是叶子,路径一致;一个亚马逊叶子一行。"""
+    path = os.path.join(os.path.dirname(__file__), "..", "docs", "ebay_catmap_full.tsv")
     with open(path, encoding="utf-8") as f:
         text = f.read()
     head = [l for l in text.splitlines() if l.startswith("#")]
     assert any("建议,不是已放行" in l for l in head)
     assert any("US_New_Structure_Jun2026.csv" in l for l in head)
+    assert any("本文件不写进任何表" in l for l in head)
     header, *rows = [l.split("\t") for l in text.splitlines() if l and not l.startswith("#")]
-    assert header == ["browse_node_id", "亚马逊完整路径", "产品样本数", "eBay类目id", "eBay类目完整路径",
-                      "置信度", "理由", "候选前5"]
+    assert header == ["browse_node_id", "亚马逊完整路径", "亚马逊页面全称", "亚马逊全称中文", "产品样本数",
+                      "eBay类目id", "eBay类目完整路径", "eBay类目中文", "置信度", "提示", "理由"]
     by_id = {n["category_id"]: n for n in official}
-    assert len(rows) == 200
+    assert len(rows) == 15776                                   # 排除九个根类目后的全部亚马逊叶子
+    assert len({r[0] for r in rows}) == len(rows)               # 一个叶子只出现一次
+    seen = set()
     for r in rows:
-        assert len(r) == 8, r[:2]
+        assert len(r) == 11, r[:2]
         assert r[1].split(" > ")[0] not in ebay.CATMAP_EXCLUDED_ROOTS, r[:2]   # 不含被排除的根
-        if r[5] == "无合适候选":
-            assert r[3] == "" and r[4] == ""
+        assert r[2] and r[3] and r[4].isdigit(), r[:2]          # 全称、中文、样本数都在
+        if r[8] == "无合适候选":
+            assert r[5] == "" and r[6] == "" and r[7] == "" and r[10], r[:2]
         else:
-            assert r[5] in ("高", "中", "低") and r[6]
-            assert by_id[r[3]]["is_leaf"] and by_id[r[3]]["path"] == r[4]
+            assert r[8] in ("高", "中", "低") and r[10], r[:2]
+            assert by_id[r[5]]["is_leaf"] and by_id[r[5]]["path"] == r[6], r[:2]
+            assert r[7], r[:2]
+        seen.add(r[8])
+    assert seen == {"高", "中", "低", "无合适候选"}
 
 
 # ── 不上 eBay 的亚马逊根类目(所有者 2026-12-11)────────────────────────

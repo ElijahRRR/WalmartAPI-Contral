@@ -17,6 +17,7 @@
 | `orders` | 订单域:订单、审核结果、结算、售后 | order_audit / returns_sync / settlement 相关工作流 |
 | `ops` | 运行域:运行记录、防重状态、游标 | cli.py 与各工作流 |
 | `audit` | 审核域:规则字典、审核结论明细(2026-08-13 批次 A 迁自 walmart-audit-system) | audit_import(一次性)/ risk_sync(镜像)/ product_audit(批次 B 起) |
+| `ebay_auth` | eBay 令牌(2026-12-10)。单独一个 schema 是为了躲开只读角色的授权,见文末「eBay 扩展」 | ebay_authorize / api/ebay(令牌刷新) |
 
 设计原则:
 - 同一业务域的表放同一 schema,跨域 JOIN 随便写,不再有跨库之苦。
@@ -1423,3 +1424,109 @@ orders.order_lines 汇总一致时更新，比较旧两列防并发覆盖，其�
 
 `ops.dedupe(scope='order_audit:screenshot')` 的 gone 标记可在采集端同批次同
 ASIN 恢复 done 且图片成功上传后升级为 file_token；已存在 file_token 不覆盖。
+
+## eBay 扩展(2026-12-10;设计 docs/ebay_design.md §五)
+
+**隔离原则**:eBay 的表全部新建、名字都带 `ebay_`;eBay 代码自己的写入 SQL 只碰
+这些表,沃尔玛侧的表一张不写(唯一例外是从 UPC 池领号,且只经
+`services/upc_pool` 的 `claim` / `mark_used` / `release`)。反过来,沃尔玛侧
+代码不读写这些表。建表语句在 `refdata/schema.sql` 的「eBay 扩展」段,该段不动
+任何已有对象;表名清单的唯一出处是 `registry/ebay.py` 的 `TABLES`
+(守门:`tests/test_ebay_schema.py`、`tests/test_ebay_isolation.py`)。
+
+所有带数据的表都有 `env` 列(`sandbox` / `production`):沙箱的行不占生产的位置。
+
+| 表 | 一行是什么 | 要点 |
+|---|---|---|
+| `ebay_auth.ebay_tokens` | 一个应用在一个环境下的一枚令牌 | 主键 (app, account, env, token_kind);应用令牌的 account 是空串。**含机密**:所在 schema 不在 `db_init` 给只读角色的授权列表里,只读角色读不到。刷新时的 UPDATE 不许带 `refresh_token` 列(刷新响应里没有它) |
+| `ops.ebay_api_usage` | 一个应用某天对某个接口族的调用次数 | 主键 (app, env, bucket, day);`day` 是 eBay 的配额日(`registry.ebay.quota_day`),不是库所在时区的日期 |
+| `catalog.ebay_accounts` | 一个卖家账号在 eBay 侧的户口 | 主键 (account, env)。只存从 eBay 拿回来或程序建出来的东西(三份政策 id、仓位键、权限与额度原样、探活结论);启用、所属应用、容量这些配置在飞书账号表 |
+| `catalog.ebay_listings` | 一条刊登 | **登记簿**,见下 |
+| `catalog.ebay_brand_claims` | 一个品牌归哪个账号 | (env, brand_key) 在 `status='active'` 上唯一;释放只改状态不删行 |
+| `ops.ebay_calls` | 一次对 eBay 的写调用 | **流水**,见下 |
+
+### catalog.ebay_listings(刊登登记簿)
+
+一张表承担三件事,避免三处各记一份对不上:
+
+- **SKU 身份**:`sku` 是 eBay 自己的码(`E` + 11 位随机,不含 ASIN;与沃尔玛的
+  12 位码是两套,首位就分得开),主键。发码唯一
+  出口 `services/ebay_listings.mint`,抽码与登记同一事务。
+- **产品占用**:`(env, asin)` 在 `status <> 'released'` 上唯一 —— 一个产品在 eBay
+  全平台同时只有一行,换账号也撞。**被 eBay 拒绝(`rejected`)的行照样占着**:
+  同一个产品不会被换个账号自动再试,要重上由人工释放。
+- **进度与已发送值**:`status`、`offer_id`、`listing_id`,以及最近一次**确认送达**
+  的 `sent_price` / `sent_qty` 与那次确认的时刻 `sent_at`。`ebay_sync` 拿它算差异,
+  eBay 确认收下之后才写、只写那次发了的那一项(`ebay_listings.confirm_sent`);
+  上架表的「eBay价格」「eBay数量」「最近同步时间」三列是它们的投影。
+
+`status` 只有确认过的阶段:`reserved → item_ok → offer_ok → published`,外加
+`rejected`(终态)与 `released`(只有人工命令能写)。**「结果不明」不是这里的
+状态**,它记在 `ops.ebay_calls`。行永不 DELETE。
+
+账号已用容量 = 该账号 `reserved / item_ok / offer_ok / published` 的行数
+(`registry.ebay.LISTING_CAPACITY_STATUSES`)。
+
+### ops.ebay_calls(写操作流水)
+
+每次写调用**之前**先落一行(`status='pending'`),请求真正发出前写
+`post_started_at`,拿到响应后落定:
+
+| 状态 | 含义 | 能否重发 |
+|---|---|---|
+| `pending` 且 `post_started_at` 为空 | 确定没发出 | 可以直接重发 |
+| `pending` 且 `post_started_at` 有值 | 发出去了没拿到响应,**结果不明** | 不许重发,等对账 |
+| `success` / `failed` | eBay 给了结论(`failed` 留错误码与原文) | — |
+| `no_verdict` | 对账也读不到 | 不许重发,等人看 |
+| `unconfirmed` | **只用于改价改库存(`step='price_qty'`)**:发出去了,没拿到这一条的明确结果 | 不需要对账(那个接口设的是绝对值);下一轮 `ebay_sync` 照目标值再发 |
+
+「还在途吗」只有一个判据:该 SKU 有 `pending` / `no_verdict` 的流水行
+(`registry.ebay.CALL_OPEN_STATUSES`)。首次落定即定稿,落定的 UPDATE 带旧状态条件。
+`unconfirmed` 是落定了的,不算在途。
+
+`settled_by` 记这行是怎么落定的:`response`(当场拿到 eBay 的答复)/ `not_sent`
+(请求确定没发出)/ `reconcile`(对账反查)/ `manual`(人工)/ `no_response`
+(发出后没拿到这一条的结果,只配 `unconfirmed`)。
+
+**改价改库存的流水**(`step='price_qty'`,`ebay_sync` 写):一次请求带多条,同批的行
+同一个 `batch_id`、在一个事务里落 pending。`target` 记这次要送达的值,**只写这次发了的
+项**(`price` 和/或 `qty`,另有 `offer_id`)。同步靠这张表回答两个问题
+(`ebay_listings.syncable`):① 某条刊登的价格 / 数量最近一次发出去有没有得到确认 ——
+最近一条带这一项、发出过(`post_started_at` 有值且不是 `not_sent`)的行不是 `success`,
+这一项下一轮就不比差异、照目标值再发;② 最近 24 小时发出过几次(官方有每日修订上限)。
+
+### 类目树与类目属性(audit schema)
+
+数据来自 eBay,可重拉;沙箱与生产的树可能不同,所以三张表也带 `env`。
+写入方只有 `services/ebay_taxonomy`(`ebay_taxonomy_sync` 工作流)。
+
+| 表 | 一行是什么 | 要点 |
+|---|---|---|
+| `audit.ebay_category_trees` | 一个站点当前在用的树 | 主键 (env, marketplace_id);存树 id、版本、节点数、叶子数。同步时先比版本,变了才重拉 |
+| `audit.ebay_categories` | 一个类目节点 | 主键 (env, marketplace_id, category_id)。只存当前版本:换版时该站点的行在同一事务里整体替换。`is_leaf` 是硬闸(eBay 只许把 listing 挂在叶子上);`path` 形如「A > B > C」给人和 LLM 看 |
+| `audit.ebay_category_aspects` | 一个类目的属性要求 | 主键 (env, marketplace_id, category_id)。`aspects` 是 eBay 响应里那个数组**原样**(约束与取值不折算);`tree_version` 与当前树版本不同即视为过期,读方拿不到(`ebay_taxonomy.aspects_of` 回 None) |
+
+**残缺的树拒绝写入**:响应自报的树 id 对不上、不属于该站点、没有叶子、或节点数不到
+旧树的一半,同步都报错并保留旧树(带 `-p force=1` 才越过最后一条)。
+
+### 类目映射(audit schema,2026-12-10)
+
+亚马逊类目(`browse_node_id`)→ eBay 叶子类目(设计 §一 D7、§八)。写入方只有
+`services/ebay_catmap`;对亚马逊侧的 `catalog.products`、`audit.amazon_taxonomy`、
+`audit.amazon_node_paths` 只读。两张表都带 `env`,行不物理删除。
+
+| 表 | 一行是什么 | 要点 |
+|---|---|---|
+| `audit.ebay_category_map_suggestions` | 一个亚马逊节点**最近一次**的 LLM 建议 | 主键 (env, marketplace_id, browse_node_id),重出建议覆盖本行。写入方 `ebay_catmap_suggest`。`status`:`picked`(选出且过了机器闸)/ `no_pick`(LLM 说没有合适的)/ `gated`(选了但被机器闸拦下:不在候选集、不是当前树叶子、置信度不认识;`category_id` 为空,原因在 `gate_note`)/ `no_candidate`(没检索到候选,没调 LLM)。LLM 调用失败**不写行**(不覆盖旧建议)。`candidates` 是当时给 LLM 看的候选及来源(`local` / `api` / `local+api`),留作证据。`tree_version` 是出建议时的本地树版本,缺省范围按它跳过「当前版本已出过建议」的节点 |
+| `audit.ebay_category_map` | 一条放行记录 | 写入函数只有 `services/ebay_catmap.promote`,入口两个:`ebay_catmap_promote`(人工逐条点名)与 `ebay_catmap_promote_file`(把所有者认可的全量映射文件整份装入)。(env, marketplace_id, browse_node_id) 在 `status='approved'` 上唯一;重新放行时旧行置 `retired`、新行 `approved`,同一事务。写入事务里会再核一遍类目树版本、目标类目仍是叶子且路径没变、已放行行没被别的运行改过,任何一样变了整批回滚。`source` = `suggestion`(按建议)/ `manual`(人工指定了与建议不同的类目)/ `owner_file`(所有者认可的映射文件)。`owner_file` 的行一律 `confidence='高'`(所有者 2026-12-15:「中和低也算数」),文件里原来标的档留在 `suggested_confidence`,文件里的类目在 `suggested_category_id`,`notes` 记文件名、认可日期与内容哈希前 16 位;`approved_run` / `approved_by` 取自那次运行的 `ops.runs` 行 |
+
+**读方只有一个判据**(`services/ebay_catmap.category_for` / `category_verdicts`):
+`status='approved'` **且** `confidence='高'` **且**目标类目在 `audit.ebay_categories`
+(当前树)里仍是叶子,**且**节点所在的亚马逊根类目没被排除。结论五种:可用 / 没有映射 /
+映射不是高 / 目标类目已不是叶子(含换版后已不在树里)/ 所在的亚马逊根类目不上 eBay
+(压过前四种,哪怕库里留着一条已放行的映射)。库读不到、库里没有该站点的类目树,一律抛错 —— 读不到不是
+「没有映射」。
+
+eBay 官方的美站类目结构原件另存在 `refdata/ebay_categories/`(出处见同目录
+`SOURCES.tsv`),**只给测试与离线查看用,代码不把它灌进 `audit.ebay_categories`**
+(开发用的沙箱库里手工灌过一棵版本标 `DRYRUN` 的,只为没有密钥时空跑;真环境里不该有)。

@@ -1,0 +1,3002 @@
+{
+ "meta": {
+  "source_file": "amazon_taxonomy_reconciled_20260814.json",
+  "source_sha256_16": "856e1070d5d04b47",
+  "source_leaves": 26956,
+  "method": "leaves 段按「L1 根类目」分层:每个根先放入检索评测用的 4 个随机叶子(random.Random(20261210),按 browse_node_id 排序后抽,排除 Kindle Store / Audible Books & Originals / Apps & Games / Gift Cards / Amazon Renewed 五个根),再用同一随机源补到每根 9 个;只保留列 browse_node_id、完整路径、类目名、L1 根类目、深度、父节点ID、产品样本数、是否叶子。",
+  "made_by": "Claude(编码助手)2026-12-10",
+  "rows": 299
+ },
+ "leaves": [
+  {
+   "browse_node_id": "17900247011",
+   "完整路径": "Amazon Devices & Accessories > Amazon Devices > Device Bundles > Home Security from Amazon Bundles",
+   "类目名": "Home Security from Amazon Bundles",
+   "L1 根类目": "Amazon Devices & Accessories",
+   "深度": "4",
+   "父节点ID": "16926003011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "21579965011",
+   "完整路径": "Amazon Devices & Accessories > Amazon Devices > Echo Smart Speakers & Displays > Smart Displays",
+   "类目名": "Smart Displays",
+   "L1 根类目": "Amazon Devices & Accessories",
+   "深度": "4",
+   "父节点ID": "9818047011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "21579970011",
+   "完整路径": "Amazon Devices & Accessories > Amazon Devices > Smart Home Security & Lighting > Motion Detectors",
+   "类目名": "Motion Detectors",
+   "L1 根类目": "Amazon Devices & Accessories",
+   "深度": "4",
+   "父节点ID": "17386948011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "23747356011",
+   "完整路径": "Amazon Devices & Accessories > Amazon Devices > Car Dash Cameras",
+   "类目名": "Car Dash Cameras",
+   "L1 根类目": "Amazon Devices & Accessories",
+   "深度": "3",
+   "父节点ID": "2102313011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5499877011",
+   "完整路径": "Amazon Devices & Accessories > Amazon Device Accessories > Styluses",
+   "类目名": "Styluses",
+   "L1 根类目": "Amazon Devices & Accessories",
+   "深度": "3",
+   "父节点ID": "370783011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "21579974011",
+   "完整路径": "Amazon Devices & Accessories > Amazon Devices > Smart Home Security & Lighting > Sensors",
+   "类目名": "Sensors",
+   "L1 根类目": "Amazon Devices & Accessories",
+   "深度": "4",
+   "父节点ID": "17386948011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17942903011",
+   "完整路径": "Amazon Devices & Accessories > Amazon Device Accessories > Adapters & Connectors",
+   "类目名": "Adapters & Connectors",
+   "L1 根类目": "Amazon Devices & Accessories",
+   "深度": "3",
+   "父节点ID": "370783011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "21579967011",
+   "完整路径": "Amazon Devices & Accessories > Amazon Devices > Fire TV > Streaming Devices",
+   "类目名": "Streaming Devices",
+   "L1 根类目": "Amazon Devices & Accessories",
+   "深度": "4",
+   "父节点ID": "8521791011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17142717011",
+   "完整路径": "Amazon Devices & Accessories > Amazon Devices > Device Bundles > Fire TV Bundles",
+   "类目名": "Fire TV Bundles",
+   "L1 根类目": "Amazon Devices & Accessories",
+   "深度": "4",
+   "父节点ID": "16926003011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17871146011",
+   "完整路径": "Amazon Renewed > Renewed Video Game Consoles & Accessories",
+   "类目名": "Renewed Video Game Consoles & Accessories",
+   "L1 根类目": "Amazon Renewed",
+   "深度": "2",
+   "父节点ID": "L1_amazon-renewed",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17939807011",
+   "完整路径": "Amazon Renewed > Renewed Sports & Outdoors",
+   "类目名": "Renewed Sports & Outdoors",
+   "L1 根类目": "Amazon Renewed",
+   "深度": "2",
+   "父节点ID": "L1_amazon-renewed",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "24430048011",
+   "完整路径": "Amazon Renewed > Renewed Automotive",
+   "类目名": "Renewed Automotive",
+   "L1 根类目": "Amazon Renewed",
+   "深度": "2",
+   "父节点ID": "L1_amazon-renewed",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18730483011",
+   "完整路径": "Amazon Renewed > Renewed Smartwatches",
+   "类目名": "Renewed Smartwatches",
+   "L1 根类目": "Amazon Renewed",
+   "深度": "2",
+   "父节点ID": "L1_amazon-renewed",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17871139011",
+   "完整路径": "Amazon Renewed > Renewed Tablets",
+   "类目名": "Renewed Tablets",
+   "L1 根类目": "Amazon Renewed",
+   "深度": "2",
+   "父节点ID": "L1_amazon-renewed",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17871147011",
+   "完整路径": "Amazon Renewed > Renewed Headphones",
+   "类目名": "Renewed Headphones",
+   "L1 根类目": "Amazon Renewed",
+   "深度": "2",
+   "父节点ID": "L1_amazon-renewed",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17871151011",
+   "完整路径": "Amazon Renewed > Renewed Tools & Home Improvement",
+   "类目名": "Renewed Tools & Home Improvement",
+   "L1 根类目": "Amazon Renewed",
+   "深度": "2",
+   "父节点ID": "L1_amazon-renewed",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17871142011",
+   "完整路径": "Amazon Renewed > Renewed Smartphones",
+   "类目名": "Renewed Smartphones",
+   "L1 根类目": "Amazon Renewed",
+   "深度": "2",
+   "父节点ID": "L1_amazon-renewed",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17871154011",
+   "完整路径": "Amazon Renewed > Renewed Portable Bluetooth Speakers",
+   "类目名": "Renewed Portable Bluetooth Speakers",
+   "L1 根类目": "Amazon Renewed",
+   "深度": "2",
+   "父节点ID": "L1_amazon-renewed",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9408777011",
+   "完整路径": "Apps & Games > Music & Audio > Music Players",
+   "类目名": "Music Players",
+   "L1 根类目": "Apps & Games",
+   "深度": "3",
+   "父节点ID": "9408771011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9408874011",
+   "完整路径": "Apps & Games > Photo & Video",
+   "类目名": "Photo & Video",
+   "L1 根类目": "Apps & Games",
+   "深度": "2",
+   "父节点ID": "L1_mobile-apps",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9408917011",
+   "完整路径": "Apps & Games > Utilities > Battery Savers",
+   "类目名": "Battery Savers",
+   "L1 根类目": "Apps & Games",
+   "深度": "3",
+   "父节点ID": "9408914011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9408456011",
+   "完整路径": "Apps & Games > Business > Graphic Design",
+   "类目名": "Graphic Design",
+   "L1 根类目": "Apps & Games",
+   "深度": "3",
+   "父节点ID": "10298305011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9408798011",
+   "完整路径": "Apps & Games > Travel > Travel Guides",
+   "类目名": "Travel Guides",
+   "L1 根类目": "Apps & Games",
+   "深度": "3",
+   "父节点ID": "9408785011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9408892011",
+   "完整路径": "Apps & Games > Sports > Sports Information",
+   "类目名": "Sports Information",
+   "L1 根类目": "Apps & Games",
+   "深度": "3",
+   "父节点ID": "9408876011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9408943011",
+   "完整路径": "Apps & Games > Utilities > Wi-Fi Analyzers",
+   "类目名": "Wi-Fi Analyzers",
+   "L1 根类目": "Apps & Games",
+   "深度": "3",
+   "父节点ID": "9408914011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9408459011",
+   "完整路径": "Apps & Games > Business > Organizers & Assistants",
+   "类目名": "Organizers & Assistants",
+   "L1 根类目": "Apps & Games",
+   "深度": "3",
+   "父节点ID": "10298305011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9408555011",
+   "完整路径": "Apps & Games > Games > Sports Games > Fishing",
+   "类目名": "Fishing",
+   "L1 根类目": "Apps & Games",
+   "深度": "4",
+   "父节点ID": "9408543011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "12897361",
+   "完整路径": "Arts, Crafts & Sewing > Organization & Storage > Storage Cabinets",
+   "类目名": "Storage Cabinets",
+   "L1 根类目": "Arts, Crafts & Sewing",
+   "深度": "3",
+   "父节点ID": "2237594011",
+   "产品样本数": "1",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "12898651",
+   "完整路径": "Arts, Crafts & Sewing > Printmaking > Screen Printing > Accessories",
+   "类目名": "Accessories",
+   "L1 根类目": "Arts, Crafts & Sewing",
+   "深度": "4",
+   "父节点ID": "12898641",
+   "产品样本数": "30",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "262691011",
+   "完整路径": "Arts, Crafts & Sewing > Sewing > Trim & Embellishments > Bias Tape",
+   "类目名": "Bias Tape",
+   "L1 根类目": "Arts, Crafts & Sewing",
+   "深度": "4",
+   "父节点ID": "12899361",
+   "产品样本数": "1",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "8090804011",
+   "完整路径": "Arts, Crafts & Sewing > Beading & Jewelry Making > Jewelry Making Tools & Accessories > Jewelry Sizers & Mandrels",
+   "类目名": "Jewelry Sizers & Mandrels",
+   "L1 根类目": "Arts, Crafts & Sewing",
+   "深度": "4",
+   "父节点ID": "12896181",
+   "产品样本数": "7",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "262695011",
+   "完整路径": "Arts, Crafts & Sewing > Sewing > Sewing Notions & Supplies > Stabilizers",
+   "类目名": "Stabilizers",
+   "L1 根类目": "Arts, Crafts & Sewing",
+   "深度": "4",
+   "父节点ID": "262690011",
+   "产品样本数": "7",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "12896811",
+   "完整路径": "Arts, Crafts & Sewing > Scrapbooking > Drawing & Lettering Aids > Artists' Manikins",
+   "类目名": "Artists' Manikins",
+   "L1 根类目": "Arts, Crafts & Sewing",
+   "深度": "4",
+   "父节点ID": "12896671",
+   "产品样本数": "8",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "23502242011",
+   "完整路径": "Arts, Crafts & Sewing > Sewing > Sewing Notions & Supplies > Elastic > Pre-Cut Adjustable Elastics",
+   "类目名": "Pre-Cut Adjustable Elastics",
+   "L1 根类目": "Arts, Crafts & Sewing",
+   "深度": "5",
+   "父节点ID": "262692011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "262612011",
+   "完整路径": "Arts, Crafts & Sewing > Knitting & Crochet > Crochet Hooks",
+   "类目名": "Crochet Hooks",
+   "L1 根类目": "Arts, Crafts & Sewing",
+   "深度": "3",
+   "父节点ID": "12897221",
+   "产品样本数": "10",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "262703011",
+   "完整路径": "Arts, Crafts & Sewing > Sewing > Sewing Machine Parts & Accessories > Presser Feet",
+   "类目名": "Presser Feet",
+   "L1 根类目": "Arts, Crafts & Sewing",
+   "深度": "4",
+   "父节点ID": "262697011",
+   "产品样本数": "39",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18581057011",
+   "完整路径": "Audible Books & Originals > Teen & Young Adult > Science Fiction & Fantasy > Fantasy > Magical Realism",
+   "类目名": "Magical Realism",
+   "L1 根类目": "Audible Books & Originals",
+   "深度": "5",
+   "父节点ID": "18581049011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18571917011",
+   "完整路径": "Audible Books & Originals > Arts & Entertainment > Art > History & Criticism",
+   "类目名": "History & Criticism",
+   "L1 根类目": "Audible Books & Originals",
+   "深度": "4",
+   "父节点ID": "18571913011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18573760011",
+   "完整路径": "Audible Books & Originals > Literature & Fiction > Literature & Fiction > Genre Fiction > Family Life",
+   "类目名": "Family Life",
+   "L1 根类目": "Audible Books & Originals",
+   "深度": "5",
+   "父节点ID": "18573757011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18574740011",
+   "完整路径": "Audible Books & Originals > Politics & Social Sciences > Social Sciences > Emigration & Immigration",
+   "类目名": "Emigration & Immigration",
+   "L1 根类目": "Audible Books & Originals",
+   "深度": "4",
+   "父节点ID": "18574731011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18573758011",
+   "完整路径": "Audible Books & Originals > Literature & Fiction > Literature & Fiction > Genre Fiction > Action & Adventure",
+   "类目名": "Action & Adventure",
+   "L1 根类目": "Audible Books & Originals",
+   "深度": "5",
+   "父节点ID": "18573757011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18573539011",
+   "完整路径": "Audible Books & Originals > History > Americas > South America",
+   "类目名": "South America",
+   "L1 根类目": "Audible Books & Originals",
+   "深度": "4",
+   "父节点ID": "18573526011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18574474011",
+   "完整路径": "Audible Books & Originals > Literature & Fiction > Genre Fiction > Political",
+   "类目名": "Political",
+   "L1 根类目": "Audible Books & Originals",
+   "深度": "4",
+   "父节点ID": "18574456011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18573391011",
+   "完整路径": "Audible Books & Originals > Health & Wellness > Alternative & Complementary Medicine > Aromatherapy & Essential Oils",
+   "类目名": "Aromatherapy & Essential Oils",
+   "L1 根类目": "Audible Books & Originals",
+   "深度": "4",
+   "父节点ID": "18573389011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18574457011",
+   "完整路径": "Audible Books & Originals > Literature & Fiction > Genre Fiction > Absurdist",
+   "类目名": "Absurdist",
+   "L1 根类目": "Audible Books & Originals",
+   "深度": "4",
+   "父节点ID": "18574456011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "15715661",
+   "完整路径": "Automotive > Performance Parts & Accessories > Gaskets > Oil",
+   "类目名": "Oil",
+   "L1 根类目": "Automotive",
+   "深度": "4",
+   "父节点ID": "15715291",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "15728361",
+   "完整路径": "Automotive > Replacement Parts > Gaskets > Carburetor Baffle Plate",
+   "类目名": "Carburetor Baffle Plate",
+   "L1 根类目": "Automotive",
+   "深度": "4",
+   "父节点ID": "15728301",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "15729651",
+   "完整路径": "Automotive > Interior Accessories > Gauges > Electrical > Flashers",
+   "类目名": "Flashers",
+   "L1 根类目": "Automotive",
+   "深度": "5",
+   "父节点ID": "15729601",
+   "产品样本数": "7",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "15736631",
+   "完整路径": "Automotive > Exterior Accessories > Running Boards & Steps > Step Rails",
+   "类目名": "Step Rails",
+   "L1 根类目": "Automotive",
+   "深度": "4",
+   "父节点ID": "15736611",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "15730461",
+   "完整路径": "Automotive > Replacement Parts > Motors > Power Window Kit",
+   "类目名": "Power Window Kit",
+   "L1 根类目": "Automotive",
+   "深度": "4",
+   "父节点ID": "15730381",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "15735521",
+   "完整路径": "Automotive > Interior Accessories > Consoles & Organizers > Overhead Consoles",
+   "类目名": "Overhead Consoles",
+   "L1 根类目": "Automotive",
+   "深度": "4",
+   "父节点ID": "15735451",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "15708811",
+   "完整路径": "Automotive > Tools & Equipment > Oil System Tools > Funnels",
+   "类目名": "Funnels",
+   "L1 根类目": "Automotive",
+   "深度": "4",
+   "父节点ID": "15708801",
+   "产品样本数": "2",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "15732031",
+   "完整路径": "Automotive > Replacement Parts > Shocks, Struts & Suspension > Control Arms & Parts > Bushing Kits",
+   "类目名": "Bushing Kits",
+   "L1 根类目": "Automotive",
+   "深度": "5",
+   "父节点ID": "15731991",
+   "产品样本数": "6",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "15733771",
+   "完整路径": "Automotive > Replacement Parts > Switches & Relays > Switches > Air Conditioning > Ambient Temperature",
+   "类目名": "Ambient Temperature",
+   "L1 根类目": "Automotive",
+   "深度": "6",
+   "父节点ID": "15733751",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "23508740011",
+   "完整路径": "Baby > Baby Care > Hair Care > Hair Accessories > Ties",
+   "类目名": "Ties",
+   "L1 根类目": "Baby",
+   "深度": "5",
+   "父节点ID": "3098007011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "302854011",
+   "完整路径": "Baby > Activity & Entertainment > Playard Bedding > Mattress Protection > Bassinet & Cradle Mattress Protection",
+   "类目名": "Bassinet & Cradle Mattress Protection",
+   "L1 根类目": "Baby",
+   "深度": "5",
+   "父节点ID": "24035095011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "6104947011",
+   "完整路径": "Baby > Diapering > Cloth Diapers & Accessories > Laundry Detergent",
+   "类目名": "Laundry Detergent",
+   "L1 根类目": "Baby",
+   "深度": "4",
+   "父节点ID": "116263682011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "8446250011",
+   "完整路径": "Baby > Travel Gear > Strollers & Accessories > Accessories > Seat Liners",
+   "类目名": "Seat Liners",
+   "L1 根类目": "Baby",
+   "深度": "5",
+   "父节点ID": "166843011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "322262011",
+   "完整路径": "Baby > Baby Care > Bathing > Soaps & Cleansers > No-Rinse Cleansers",
+   "类目名": "No-Rinse Cleansers",
+   "L1 根类目": "Baby",
+   "深度": "5",
+   "父节点ID": "1253810011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17306169011",
+   "完整路径": "Baby > Safety > Mosquito Protection > Rail Covers",
+   "类目名": "Rail Covers",
+   "L1 根类目": "Baby",
+   "深度": "4",
+   "父节点ID": "2237482011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "8448573011",
+   "完整路径": "Baby > Travel Gear > Strollers & Accessories > Replacement Parts > Inner Tubes & Tires",
+   "类目名": "Inner Tubes & Tires",
+   "L1 根类目": "Baby",
+   "深度": "5",
+   "父节点ID": "8446336011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "166882011",
+   "完整路径": "Baby > Gifts > Albums, Frames & Journals > Picture Frames > Pillows",
+   "类目名": "Pillows",
+   "L1 根类目": "Baby",
+   "深度": "5",
+   "父节点ID": "166881011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "166823011",
+   "完整路径": "Baby > Activity & Entertainment > Playard Bedding > Mattresses > Portable Crib Mattresses",
+   "类目名": "Portable Crib Mattresses",
+   "L1 根类目": "Baby",
+   "深度": "5",
+   "父节点ID": "166817011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "11058141",
+   "完整路径": "Beauty & Personal Care > Hair Care > Styling Tools & Appliances > Hair Dryers & Accessories > Hair Dryers",
+   "类目名": "Hair Dryers",
+   "L1 根类目": "Beauty & Personal Care",
+   "深度": "5",
+   "父节点ID": "16508037011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3779221",
+   "完整路径": "Beauty & Personal Care > Shave & Hair Removal > Women's > Waxing > Powders",
+   "类目名": "Powders",
+   "L1 根类目": "Beauty & Personal Care",
+   "深度": "5",
+   "父节点ID": "3779191",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3784181",
+   "完整路径": "Beauty & Personal Care > Hair Care > Hair Coloring Products > Coloring & Highlighting Tools > Caps, Foils & Wraps",
+   "类目名": "Caps, Foils & Wraps",
+   "L1 根类目": "Beauty & Personal Care",
+   "深度": "5",
+   "父节点ID": "3784151",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "7655033011",
+   "完整路径": "Beauty & Personal Care > Shave & Hair Removal > Men's > Shaving Accessories > Razor & Brush Stands",
+   "类目名": "Razor & Brush Stands",
+   "L1 根类目": "Beauty & Personal Care",
+   "深度": "5",
+   "父节点ID": "13271115011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "21481429011",
+   "完整路径": "Beauty & Personal Care > Tools & Accessories > Skin Care Tools > Face Belts",
+   "类目名": "Face Belts",
+   "L1 根类目": "Beauty & Personal Care",
+   "深度": "4",
+   "父节点ID": "13861652011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "120225719011",
+   "完整路径": "Beauty & Personal Care > Gift Sets",
+   "类目名": "Gift Sets",
+   "L1 根类目": "Beauty & Personal Care",
+   "深度": "2",
+   "父节点ID": "L1_beauty",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13861691011",
+   "完整路径": "Beauty & Personal Care > Foot, Hand & Nail Care > Tools & Accessories > Tools > Curing Lamps",
+   "类目名": "Curing Lamps",
+   "L1 根类目": "Beauty & Personal Care",
+   "深度": "5",
+   "父节点ID": "23598836011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "11057071",
+   "完整路径": "Beauty & Personal Care > Fragrance > Women's > Eau de Parfum",
+   "类目名": "Eau de Parfum",
+   "L1 根类目": "Beauty & Personal Care",
+   "深度": "4",
+   "父节点ID": "11056931",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "11158657011",
+   "完整路径": "Beauty & Personal Care > Tools & Accessories > Bags & Cases > Toiletry Kits",
+   "类目名": "Toiletry Kits",
+   "L1 根类目": "Beauty & Personal Care",
+   "深度": "4",
+   "父节点ID": "11062751",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13922568011",
+   "完整路径": "Books > Arts & Photography > Other Media > Glass",
+   "类目名": "Glass",
+   "L1 根类目": "Books",
+   "深度": "4",
+   "父节点ID": "520982",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "465684",
+   "完整路径": "Books > Health, Fitness & Dieting > Diseases & Physical Ailments > Respiratory",
+   "类目名": "Respiratory",
+   "L1 根类目": "Books",
+   "深度": "4",
+   "父节点ID": "4656",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "7009083011",
+   "完整路径": "Books > Children's Books > Education & Reference > Science Studies",
+   "类目名": "Science Studies",
+   "L1 根类目": "Books",
+   "深度": "4",
+   "父节点ID": "3176",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "8622833011",
+   "完整路径": "Books > Arts & Photography > Photography & Video > Lifestyle & Events > Lifestyle",
+   "类目名": "Lifestyle",
+   "L1 根类目": "Books",
+   "深度": "5",
+   "父节点ID": "3564970011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "12777",
+   "完整路径": "Books > Religion & Spirituality > Other Religions, Practices & Sacred Texts > Unitarian Universalism",
+   "类目名": "Unitarian Universalism",
+   "L1 根类目": "Books",
+   "深度": "4",
+   "父节点ID": "12761",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "4497",
+   "完整路径": "Books > Literature & Fiction > Genre Fiction > TV, Movie, Video Game Adaptations",
+   "类目名": "TV, Movie, Video Game Adaptations",
+   "L1 根类目": "Books",
+   "深度": "4",
+   "父节点ID": "10134",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "10159370011",
+   "完整路径": "Books > Literature & Fiction > History & Criticism > Regional & Cultural > European > German",
+   "类目名": "German",
+   "L1 根类目": "Books",
+   "深度": "6",
+   "父节点ID": "271602011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3416",
+   "完整路径": "Books > Children's Books > Sports & Outdoors > Martial Arts",
+   "类目名": "Martial Arts",
+   "L1 根类目": "Books",
+   "深度": "4",
+   "父节点ID": "3400",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5099",
+   "完整路径": "Books > Crafts, Hobbies & Home > Antiques & Collectibles > Political",
+   "类目名": "Political",
+   "L1 根类目": "Books",
+   "深度": "4",
+   "父节点ID": "5066",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "16307631",
+   "完整路径": "CDs & Vinyl > International Music > South & Central America > Costa Rica",
+   "类目名": "Costa Rica",
+   "L1 根类目": "CDs & Vinyl",
+   "深度": "4",
+   "父节点ID": "63761",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "63719",
+   "完整路径": "CDs & Vinyl > Folk > Traditional Folk",
+   "类目名": "Traditional Folk",
+   "L1 根类目": "CDs & Vinyl",
+   "深度": "3",
+   "父节点ID": "32",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "63758",
+   "完整路径": "CDs & Vinyl > International Music > Caribbean & Cuba > Trinidad",
+   "类目名": "Trinidad",
+   "L1 根类目": "CDs & Vinyl",
+   "深度": "4",
+   "父节点ID": "63748",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "63856",
+   "完整路径": "CDs & Vinyl > Latin Music > Tejano",
+   "类目名": "Tejano",
+   "L1 根类目": "CDs & Vinyl",
+   "深度": "3",
+   "父节点ID": "289122",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "598634",
+   "完整路径": "CDs & Vinyl > Country > Today's Country",
+   "类目名": "Today's Country",
+   "L1 根类目": "CDs & Vinyl",
+   "深度": "3",
+   "父节点ID": "16",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5945958011",
+   "完整路径": "CDs & Vinyl > Pop > Korean Pop",
+   "类目名": "Korean Pop",
+   "L1 根类目": "CDs & Vinyl",
+   "深度": "3",
+   "父节点ID": "37",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "602110",
+   "完整路径": "CDs & Vinyl > Alternative Rock > British Alternative > British Punk",
+   "类目名": "British Punk",
+   "L1 根类目": "CDs & Vinyl",
+   "深度": "4",
+   "父节点ID": "602074",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "349885011",
+   "完整路径": "CDs & Vinyl > Alternative Rock > Math Rock",
+   "类目名": "Math Rock",
+   "L1 根类目": "CDs & Vinyl",
+   "深度": "3",
+   "父节点ID": "30",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "301419011",
+   "完整路径": "CDs & Vinyl > Latin Music > Charanga",
+   "类目名": "Charanga",
+   "L1 根类目": "CDs & Vinyl",
+   "深度": "3",
+   "父节点ID": "289122",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "172421",
+   "完整路径": "Camera & Photo > Camcorders",
+   "类目名": "Camcorders",
+   "L1 根类目": "Camera & Photo",
+   "深度": "2",
+   "父节点ID": "L1_photo",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "172435",
+   "完整路径": "Camera & Photo > Accessories",
+   "类目名": "Accessories",
+   "L1 根类目": "Camera & Photo",
+   "深度": "2",
+   "父节点ID": "L1_photo",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3017941",
+   "完整路径": "Camera & Photo > DSLR Cameras",
+   "类目名": "DSLR Cameras",
+   "L1 根类目": "Camera & Photo",
+   "深度": "2",
+   "父节点ID": "L1_photo",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "525460",
+   "完整路径": "Camera & Photo > Digital Picture Frames",
+   "类目名": "Digital Picture Frames",
+   "L1 根类目": "Camera & Photo",
+   "深度": "2",
+   "父节点ID": "L1_photo",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "172437",
+   "完整路径": "Camera & Photo > Bags & Cases",
+   "类目名": "Bags & Cases",
+   "L1 根类目": "Camera & Photo",
+   "深度": "2",
+   "父节点ID": "L1_photo",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "330405011",
+   "完整路径": "Camera & Photo > Point & Shoot Digital Cameras",
+   "类目名": "Point & Shoot Digital Cameras",
+   "L1 根类目": "Camera & Photo",
+   "深度": "2",
+   "父节点ID": "L1_photo",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "499248",
+   "完整路径": "Camera & Photo > Lenses",
+   "类目名": "Lenses",
+   "L1 根类目": "Camera & Photo",
+   "深度": "2",
+   "父节点ID": "L1_photo",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "898400",
+   "完整路径": "Camera & Photo > Surveillance Cameras",
+   "类目名": "Surveillance Cameras",
+   "L1 根类目": "Camera & Photo",
+   "深度": "2",
+   "父节点ID": "L1_photo",
+   "产品样本数": "1",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "499320",
+   "完整路径": "Camera & Photo > Binoculars & Scopes",
+   "类目名": "Binoculars & Scopes",
+   "L1 根类目": "Camera & Photo",
+   "深度": "2",
+   "父节点ID": "L1_photo",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "11139605011",
+   "完整路径": "Cell Phones & Accessories > Accessories > Automobile Accessories > Pads & Mats",
+   "类目名": "Pads & Mats",
+   "L1 根类目": "Cell Phones & Accessories",
+   "深度": "4",
+   "父节点ID": "2407759011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "21550399011",
+   "完整路径": "Cell Phones & Accessories > Accessories > Maintenance, Upkeep & Repairs > Lens Protectors",
+   "类目名": "Lens Protectors",
+   "L1 根类目": "Cell Phones & Accessories",
+   "深度": "4",
+   "父节点ID": "21209105011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "23690037011",
+   "完整路径": "Cell Phones & Accessories > Accessories > Mounts > Handlebar Mounts",
+   "类目名": "Handlebar Mounts",
+   "L1 根类目": "Cell Phones & Accessories",
+   "深度": "4",
+   "父节点ID": "23690035011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2407782011",
+   "完整路径": "Cell Phones & Accessories > Accessories > Signal Boosters",
+   "类目名": "Signal Boosters",
+   "L1 根类目": "Cell Phones & Accessories",
+   "深度": "3",
+   "父节点ID": "2407755011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "21209115011",
+   "完整路径": "Cell Phones & Accessories > Accessories > Gaming Accessories > Triggers",
+   "类目名": "Triggers",
+   "L1 根类目": "Cell Phones & Accessories",
+   "深度": "4",
+   "父节点ID": "21209102011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "15124502011",
+   "完整路径": "Cell Phones & Accessories > Accessories > Photo & Video Accessories > Lens Attachments",
+   "类目名": "Lens Attachments",
+   "L1 根类目": "Cell Phones & Accessories",
+   "深度": "4",
+   "父节点ID": "21209100011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "7072561011",
+   "完整路径": "Cell Phones & Accessories > Cell Phones",
+   "类目名": "Cell Phones",
+   "L1 根类目": "Cell Phones & Accessories",
+   "深度": "2",
+   "父节点ID": "L1_wireless",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17875443011",
+   "完整路径": "Cell Phones & Accessories > Cases, Holsters & Clips > Dry Bags",
+   "类目名": "Dry Bags",
+   "L1 根类目": "Cell Phones & Accessories",
+   "深度": "3",
+   "父节点ID": "2407760011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "21268231011",
+   "完整路径": "Cell Phones & Accessories > Accessories > UV Phone Sterilizer Boxes",
+   "类目名": "UV Phone Sterilizer Boxes",
+   "L1 根类目": "Cell Phones & Accessories",
+   "深度": "3",
+   "父节点ID": "2407755011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2349039011",
+   "完整路径": "Clothing, Shoes & Jewelry > Women > Shops > Maternity > Dresses > Casual",
+   "类目名": "Casual",
+   "L1 根类目": "Clothing, Shoes & Jewelry",
+   "深度": "6",
+   "父节点ID": "1285229011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2371143011",
+   "完整路径": "Clothing, Shoes & Jewelry > Sport Specific Clothing > Tennis > Women > Shorts",
+   "类目名": "Shorts",
+   "L1 根类目": "Clothing, Shoes & Jewelry",
+   "深度": "5",
+   "父节点ID": "2419368011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2371148011",
+   "完整路径": "Clothing, Shoes & Jewelry > Sport Specific Clothing > Volleyball > Women > Jerseys",
+   "类目名": "Jerseys",
+   "L1 根类目": "Clothing, Shoes & Jewelry",
+   "深度": "5",
+   "父节点ID": "2419369011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2528696011",
+   "完整路径": "Clothing, Shoes & Jewelry > Women > Clothing > Pants > Wear to Work",
+   "类目名": "Wear to Work",
+   "L1 根类目": "Clothing, Shoes & Jewelry",
+   "深度": "5",
+   "父节点ID": "1048184",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "1046624",
+   "完整路径": "Clothing, Shoes & Jewelry > Women > Clothing > Swimsuits & Cover Ups > One-Pieces",
+   "类目名": "One-Pieces",
+   "L1 根类目": "Clothing, Shoes & Jewelry",
+   "深度": "5",
+   "父节点ID": "1046622",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2422510011",
+   "完整路径": "Clothing, Shoes & Jewelry > Sport Specific Clothing > Tennis > Boys > Active Tracksuits",
+   "类目名": "Active Tracksuits",
+   "L1 根类目": "Clothing, Shoes & Jewelry",
+   "深度": "5",
+   "父节点ID": "2419390011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "10509646011",
+   "完整路径": "Clothing, Shoes & Jewelry > Women > Shoes > Sandals > Platforms & Wedges",
+   "类目名": "Platforms & Wedges",
+   "L1 根类目": "Clothing, Shoes & Jewelry",
+   "深度": "5",
+   "父节点ID": "679425011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2475804011",
+   "完整路径": "Clothing, Shoes & Jewelry > Baby > Baby Girls > Accessories > Leg Warmers",
+   "类目名": "Leg Warmers",
+   "L1 根类目": "Clothing, Shoes & Jewelry",
+   "深度": "5",
+   "父节点ID": "2478435011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "120224482011",
+   "完整路径": "Clothing, Shoes & Jewelry > Baby > Baby Girls > Accessories > Socks > Knee-High Socks",
+   "类目名": "Knee-High Socks",
+   "L1 根类目": "Clothing, Shoes & Jewelry",
+   "深度": "6",
+   "父节点ID": "1258892011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9003133011",
+   "完整路径": "Collectible Coins > Individual Coins",
+   "类目名": "Individual Coins",
+   "L1 根类目": "Collectible Coins",
+   "深度": "2",
+   "父节点ID": "L1_coins",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9003136011",
+   "完整路径": "Collectible Coins > Coin Sets",
+   "类目名": "Coin Sets",
+   "L1 根类目": "Collectible Coins",
+   "深度": "2",
+   "父节点ID": "L1_coins",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "172635",
+   "完整路径": "Computers & Accessories > Printers",
+   "类目名": "Printers",
+   "L1 根类目": "Computers & Accessories",
+   "深度": "2",
+   "父节点ID": "L1_pc",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "20941687011",
+   "完整路径": "Computers & Accessories > Routers > Network Attached Storage > Enclosures",
+   "类目名": "Enclosures",
+   "L1 根类目": "Computers & Accessories",
+   "深度": "4",
+   "父节点ID": "13436301",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "215456153011",
+   "完整路径": "Computers & Accessories > External Components > External Hard Drives > Crypto Hardware Wallets",
+   "类目名": "Crypto Hardware Wallets",
+   "L1 根类目": "Computers & Accessories",
+   "深度": "4",
+   "父节点ID": "595048",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3015438011",
+   "完整路径": "Computers & Accessories > Routers > Network Antennas",
+   "类目名": "Network Antennas",
+   "L1 根类目": "Computers & Accessories",
+   "深度": "3",
+   "父节点ID": "300189",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "6795226011",
+   "完整路径": "Computers & Accessories > External Components > External Hard Drives > Floppy & Tape Drives",
+   "类目名": "Floppy & Tape Drives",
+   "L1 根类目": "Computers & Accessories",
+   "深度": "4",
+   "父节点ID": "595048",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "6795227011",
+   "完整路径": "Computers & Accessories > External Components > External Hard Drives > Tape Libraries",
+   "类目名": "Tape Libraries",
+   "L1 根类目": "Computers & Accessories",
+   "深度": "4",
+   "父节点ID": "595048",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13983751",
+   "完整路径": "Computers & Accessories > Routers > Device Servers",
+   "类目名": "Device Servers",
+   "L1 根类目": "Computers & Accessories",
+   "深度": "3",
+   "父节点ID": "300189",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17935294011",
+   "完整路径": "Computers & Accessories > Routers > Whole Home & Mesh Wi-Fi Systems",
+   "类目名": "Whole Home & Mesh Wi-Fi Systems",
+   "L1 根类目": "Computers & Accessories",
+   "深度": "3",
+   "父节点ID": "300189",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5005583011",
+   "完整路径": "Computers & Accessories > Routers > Mobile Broadband Devices",
+   "类目名": "Mobile Broadband Devices",
+   "L1 根类目": "Computers & Accessories",
+   "深度": "3",
+   "父节点ID": "300189",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "10980641",
+   "完整路径": "Electronics > Marine Electronics > Marine Stereos",
+   "类目名": "Marine Stereos",
+   "L1 根类目": "Electronics",
+   "深度": "3",
+   "父节点ID": "319574011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "21232639011",
+   "完整路径": "Electronics > Camera & Photo > Underwater Photography > Underwater Lighting > Continuous Lights",
+   "类目名": "Continuous Lights",
+   "L1 根类目": "Electronics",
+   "深度": "5",
+   "父节点ID": "3350211",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "23739101011",
+   "完整路径": "Electronics > Wearable Technology > Arm & Wristband Accessories > Cables",
+   "类目名": "Cables",
+   "L1 根类目": "Electronics",
+   "深度": "4",
+   "父节点ID": "10048712011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3411001",
+   "完整路径": "Electronics > GPS & Navigation > Sports & Handheld GPS > Golf Course GPS Units",
+   "类目名": "Golf Course GPS Units",
+   "L1 根类目": "Electronics",
+   "深度": "4",
+   "父节点ID": "219536011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "11042391",
+   "完整路径": "Electronics > Home Audio & Theater > Home Audio Accessories > Home Audio Crossovers & Parts > Crossover Parts",
+   "类目名": "Crossover Parts",
+   "L1 根类目": "Electronics",
+   "深度": "5",
+   "父节点ID": "11042521",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "7161095011",
+   "完整路径": "Electronics > Security & Surveillance > Accessories > IR Illuminators",
+   "类目名": "IR Illuminators",
+   "L1 根类目": "Electronics",
+   "深度": "4",
+   "父节点ID": "11041121",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3009001",
+   "完整路径": "Electronics > Car Electronics > Car Video > In-Dash DVD & Video Receivers",
+   "类目名": "In-Dash DVD & Video Receivers",
+   "L1 根类目": "Electronics",
+   "深度": "4",
+   "父节点ID": "10980521",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "1065910",
+   "完整路径": "Electronics > Home Audio & Theater > Compact Radios & Stereos > Shower Radios",
+   "类目名": "Shower Radios",
+   "L1 根类目": "Electronics",
+   "深度": "4",
+   "父节点ID": "9977441011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "14241441",
+   "完整路径": "Electronics > Camera & Photo > Simulated Cameras",
+   "类目名": "Simulated Cameras",
+   "L1 根类目": "Electronics",
+   "深度": "3",
+   "父节点ID": "502394",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5263600011",
+   "完整路径": "Entertainment Collectibles > Books",
+   "类目名": "Books",
+   "L1 根类目": "Entertainment Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_entertainment-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5263607011",
+   "完整路径": "Entertainment Collectibles > Flyers",
+   "类目名": "Flyers",
+   "L1 根类目": "Entertainment Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_entertainment-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5263609011",
+   "完整路径": "Entertainment Collectibles > Magazines",
+   "类目名": "Magazines",
+   "L1 根类目": "Entertainment Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_entertainment-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5525078011",
+   "完整路径": "Entertainment Collectibles > Framed Record Award Sets",
+   "类目名": "Framed Record Award Sets",
+   "L1 根类目": "Entertainment Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_entertainment-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5263604011",
+   "完整路径": "Entertainment Collectibles > Contracts",
+   "类目名": "Contracts",
+   "L1 根类目": "Entertainment Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_entertainment-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5263612011",
+   "完整路径": "Entertainment Collectibles > Plates",
+   "类目名": "Plates",
+   "L1 根类目": "Entertainment Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_entertainment-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5263603011",
+   "完整路径": "Entertainment Collectibles > Movies & Music > CDs & Inserts > Compact Discs",
+   "类目名": "Compact Discs",
+   "L1 根类目": "Entertainment Collectibles",
+   "深度": "4",
+   "父节点ID": "5482924011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "7463351011",
+   "完整路径": "Entertainment Collectibles > Comic Art",
+   "类目名": "Comic Art",
+   "L1 根类目": "Entertainment Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_entertainment-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5263602011",
+   "完整路径": "Entertainment Collectibles > Movies & Music > CDs & Inserts > Compact Disc Inserts",
+   "类目名": "Compact Disc Inserts",
+   "L1 根类目": "Entertainment Collectibles",
+   "深度": "4",
+   "父节点ID": "5482924011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "120225707011",
+   "完整路径": "Gift Cards > Thank You & Appreciation",
+   "类目名": "Thank You & Appreciation",
+   "L1 根类目": "Gift Cards",
+   "深度": "2",
+   "父节点ID": "L1_gift-cards",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "120225711011",
+   "完整路径": "Gift Cards > For Her",
+   "类目名": "For Her",
+   "L1 根类目": "Gift Cards",
+   "深度": "2",
+   "父节点ID": "L1_gift-cards",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "120225712011",
+   "完整路径": "Gift Cards > Teens",
+   "类目名": "Teens",
+   "L1 根类目": "Gift Cards",
+   "深度": "2",
+   "父节点ID": "L1_gift-cards",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "120225710011",
+   "完整路径": "Gift Cards > Baby & Expecting",
+   "类目名": "Baby & Expecting",
+   "L1 根类目": "Gift Cards",
+   "深度": "2",
+   "父节点ID": "L1_gift-cards",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "120225713011",
+   "完整路径": "Gift Cards > Father's Day",
+   "类目名": "Father's Day",
+   "L1 根类目": "Gift Cards",
+   "深度": "2",
+   "父节点ID": "L1_gift-cards",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "120225706011",
+   "完整路径": "Gift Cards > Kids",
+   "类目名": "Kids",
+   "L1 根类目": "Gift Cards",
+   "深度": "2",
+   "父节点ID": "L1_gift-cards",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "120225703011",
+   "完整路径": "Gift Cards > Christmas",
+   "类目名": "Christmas",
+   "L1 根类目": "Gift Cards",
+   "深度": "2",
+   "父节点ID": "L1_gift-cards",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "120225714011",
+   "完整路径": "Gift Cards > Birthday",
+   "类目名": "Birthday",
+   "L1 根类目": "Gift Cards",
+   "深度": "2",
+   "父节点ID": "L1_gift-cards",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2864196011",
+   "完整路径": "Gift Cards > Departments > Gift Cards",
+   "类目名": "Gift Cards",
+   "L1 根类目": "Gift Cards",
+   "深度": "3",
+   "父节点ID": "2864120011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "16319431",
+   "完整路径": "Grocery & Gourmet Food > Produce > Fresh Vegetables > Corn",
+   "类目名": "Corn",
+   "L1 根类目": "Grocery & Gourmet Food",
+   "深度": "4",
+   "父节点ID": "16319281",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "213377998011",
+   "完整路径": "Grocery & Gourmet Food > Frozen > Appetizers & Snacks > Bread Pizza",
+   "类目名": "Bread Pizza",
+   "L1 根类目": "Grocery & Gourmet Food",
+   "深度": "4",
+   "父节点ID": "6459123011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "21412378011",
+   "完整路径": "Grocery & Gourmet Food > Snacks & Sweets > Snack Foods > Meat Snacks > Jerky",
+   "类目名": "Jerky",
+   "L1 根类目": "Grocery & Gourmet Food",
+   "深度": "5",
+   "父节点ID": "21412375011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "347103011",
+   "完整路径": "Grocery & Gourmet Food > Pantry Staples > Cooking & Baking > Cooking Oils, Vinegars & Sprays > Oils > Truffle",
+   "类目名": "Truffle",
+   "L1 根类目": "Grocery & Gourmet Food",
+   "深度": "6",
+   "父节点ID": "16320331",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "6502937011",
+   "完整路径": "Grocery & Gourmet Food > Pantry Staples > Pasta & Noodles > Pasta > Pappardelle",
+   "类目名": "Pappardelle",
+   "L1 根类目": "Grocery & Gourmet Food",
+   "深度": "5",
+   "父节点ID": "16322171",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18327550011",
+   "完整路径": "Grocery & Gourmet Food > Pantry Staples > Herbs, Spices & Seasonings > Mixed Spices & Seasonings > Miso",
+   "类目名": "Miso",
+   "L1 根类目": "Grocery & Gourmet Food",
+   "深度": "5",
+   "父节点ID": "724716011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "6459133011",
+   "完整路径": "Grocery & Gourmet Food > Frozen > Bread & Dough > Bread",
+   "类目名": "Bread",
+   "L1 根类目": "Grocery & Gourmet Food",
+   "深度": "4",
+   "父节点ID": "6459132011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "11437481011",
+   "完整路径": "Grocery & Gourmet Food > Snacks & Sweets > Snack Foods > Nuts & Seeds",
+   "类目名": "Nuts & Seeds",
+   "L1 根类目": "Grocery & Gourmet Food",
+   "深度": "4",
+   "父节点ID": "16322721",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "6459253011",
+   "完整路径": "Grocery & Gourmet Food > Frozen > Vegetables > Brussels Sprouts",
+   "类目名": "Brussels Sprouts",
+   "L1 根类目": "Grocery & Gourmet Food",
+   "深度": "4",
+   "父节点ID": "6459248011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "121179460011",
+   "完整路径": "Handmade Products > Handmade Jewelry",
+   "类目名": "Handmade Jewelry",
+   "L1 根类目": "Handmade Products",
+   "深度": "2",
+   "父节点ID": "L1_handmade",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "121190508011",
+   "完整路径": "Handmade Products > Handmade Home Décor",
+   "类目名": "Handmade Home Décor",
+   "L1 根类目": "Handmade Products",
+   "深度": "2",
+   "父节点ID": "L1_handmade",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "121190509011",
+   "完整路径": "Handmade Products > Handmade Kitchen & Dining",
+   "类目名": "Handmade Kitchen & Dining",
+   "L1 根类目": "Handmade Products",
+   "深度": "2",
+   "父节点ID": "L1_handmade",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "121190737011",
+   "完整路径": "Handmade Products > Handmade Baby",
+   "类目名": "Handmade Baby",
+   "L1 根类目": "Handmade Products",
+   "深度": "2",
+   "父节点ID": "L1_handmade",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "121190632011",
+   "完整路径": "Handmade Products > Handmade Beauty & Personal Care",
+   "类目名": "Handmade Beauty & Personal Care",
+   "L1 根类目": "Handmade Products",
+   "深度": "2",
+   "父节点ID": "L1_handmade",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "121190727011",
+   "完整路径": "Handmade Products > Handmade Stationery & Party Supplies",
+   "类目名": "Handmade Stationery & Party Supplies",
+   "L1 根类目": "Handmade Products",
+   "深度": "2",
+   "父节点ID": "L1_handmade",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "121190752011",
+   "完整路径": "Handmade Products > Handmade Pet Supplies",
+   "类目名": "Handmade Pet Supplies",
+   "L1 根类目": "Handmade Products",
+   "深度": "2",
+   "父节点ID": "L1_handmade",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "121190630011",
+   "完整路径": "Handmade Products > Handmade Toys & Games",
+   "类目名": "Handmade Toys & Games",
+   "L1 根类目": "Handmade Products",
+   "深度": "2",
+   "父节点ID": "L1_handmade",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "121190502011",
+   "完整路径": "Handmade Products > Handmade Clothing & Accessories",
+   "类目名": "Handmade Clothing & Accessories",
+   "L1 根类目": "Handmade Products",
+   "深度": "2",
+   "父节点ID": "L1_handmade",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3773121",
+   "完整路径": "Health & Household > Vitamins, Minerals & Supplements > Digestive Supplements > Charcoal",
+   "类目名": "Charcoal",
+   "L1 根类目": "Health & Household",
+   "深度": "4",
+   "父节点ID": "6942464011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3774141",
+   "完整路径": "Health & Household > Vitamins, Minerals & Supplements > Antioxidants > Resveratrol",
+   "类目名": "Resveratrol",
+   "L1 根类目": "Health & Household",
+   "深度": "4",
+   "父节点ID": "3774521",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3774721",
+   "完整路径": "Health & Household > Vitamins, Minerals & Supplements > Vitamins > Vitamin B > B6 (Pyridoxal Phosphate)",
+   "类目名": "B6 (Pyridoxal Phosphate)",
+   "L1 根类目": "Health & Household",
+   "深度": "5",
+   "父节点ID": "3774671",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3774941",
+   "完整路径": "Health & Household > Diet & Sports Nutrition > Weight Loss > Appetite Control & Suppressants",
+   "类目名": "Appetite Control & Suppressants",
+   "L1 根类目": "Health & Household",
+   "深度": "4",
+   "父节点ID": "3774931",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "10342619011",
+   "完整路径": "Health & Household > House Supplies > Tobacco-Related Products > Hookahs & Accessories > Hookahs",
+   "类目名": "Hookahs",
+   "L1 根类目": "Health & Household",
+   "深度": "5",
+   "父节点ID": "10342607011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3764011",
+   "完整路径": "Health & Household > Health Care > Women's Health > Menstrual Pain Relief > Non-Aspirin > Acetaminophen",
+   "类目名": "Acetaminophen",
+   "L1 根类目": "Health & Household",
+   "深度": "6",
+   "父节点ID": "3764001",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "8626609011",
+   "完整路径": "Health & Household > Medical Supplies & Equipment > Mobility & Daily Living Aids > Visual Impairment Aids > Braille Aids",
+   "类目名": "Braille Aids",
+   "L1 根类目": "Health & Household",
+   "深度": "5",
+   "父节点ID": "3776241",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3777681",
+   "完整路径": "Health & Household > Sexual Wellness > Sexual Enhancers",
+   "类目名": "Sexual Enhancers",
+   "L1 根类目": "Health & Household",
+   "深度": "3",
+   "父节点ID": "3777371",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "23900369011",
+   "完整路径": "Health & Household > Wellness & Relaxation > Sobriety Coins & Chips",
+   "类目名": "Sobriety Coins & Chips",
+   "L1 根类目": "Health & Household",
+   "深度": "3",
+   "父节点ID": "10079996011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "107166613011",
+   "完整路径": "Home & Kitchen > Furniture > Living Room Furniture > Bean Bags, Covers & Refills > Bean Bag Refills",
+   "类目名": "Bean Bag Refills",
+   "L1 根类目": "Home & Kitchen",
+   "深度": "5",
+   "父节点ID": "107166611011",
+   "产品样本数": "1",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "14163731",
+   "完整路径": "Home & Kitchen > Kitchen & Dining > Coffee, Tea & Espresso > Espresso Machine & Coffeemaker Combos",
+   "类目名": "Espresso Machine & Coffeemaker Combos",
+   "L1 根类目": "Home & Kitchen",
+   "深度": "4",
+   "父节点ID": "915194",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "16183927011",
+   "完整路径": "Home & Kitchen > Seasonal Décor > Wreath Hangers > Decorative Accessories > Decorative Telephones",
+   "类目名": "Decorative Telephones",
+   "L1 根类目": "Home & Kitchen",
+   "深度": "5",
+   "父节点ID": "3295676011",
+   "产品样本数": "7",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "16350721",
+   "完整路径": "Home & Kitchen > Storage & Organization > Bathroom Storage & Organization > Towel Racks",
+   "类目名": "Towel Racks",
+   "L1 根类目": "Home & Kitchen",
+   "深度": "4",
+   "父节点ID": "2422451011",
+   "产品样本数": "95",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "16175657011",
+   "完整路径": "Home & Kitchen > Seasonal Décor > Ornaments > Figurine Ornaments",
+   "类目名": "Figurine Ornaments",
+   "L1 根类目": "Home & Kitchen",
+   "深度": "4",
+   "父节点ID": "12659354011",
+   "产品样本数": "2",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13861693011",
+   "完整路径": "Home & Kitchen > Bath > Bathroom Accessories > Cosmetic Display Cases",
+   "类目名": "Cosmetic Display Cases",
+   "L1 根类目": "Home & Kitchen",
+   "深度": "4",
+   "父节点ID": "1063238",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "16175640011",
+   "完整路径": "Home & Kitchen > Storage & Organization > Decorative Wreath Storage",
+   "类目名": "Decorative Wreath Storage",
+   "L1 根类目": "Home & Kitchen",
+   "深度": "3",
+   "父节点ID": "3610841",
+   "产品样本数": "8",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3733421",
+   "完整路径": "Home & Kitchen > Kids' Home Store > Kids' Furniture > Step Stools",
+   "类目名": "Step Stools",
+   "L1 根类目": "Home & Kitchen",
+   "深度": "4",
+   "父节点ID": "1063314",
+   "产品样本数": "26",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "121446612011",
+   "完整路径": "Home & Kitchen > Storage & Organization > Laundry Storage & Organization > Clothes Drying Racks > Hanging Dry Racks",
+   "类目名": "Hanging Dry Racks",
+   "L1 根类目": "Home & Kitchen",
+   "深度": "5",
+   "父节点ID": "695488011",
+   "产品样本数": "13",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "16411541",
+   "完整路径": "Industrial & Scientific > Power Transmission Products > Brakes & Clutches > Clutches > Hydraulic",
+   "类目名": "Hydraulic",
+   "L1 根类目": "Industrial & Scientific",
+   "深度": "5",
+   "父节点ID": "19568031011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17290509011",
+   "完整路径": "Industrial & Scientific > Fasteners > Nails > Wood Joiner Nails",
+   "类目名": "Wood Joiner Nails",
+   "L1 根类目": "Industrial & Scientific",
+   "深度": "4",
+   "父节点ID": "511338",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "307025011",
+   "完整路径": "Industrial & Scientific > Fasteners > Screws > Self-Tapping Screws",
+   "类目名": "Self-Tapping Screws",
+   "L1 根类目": "Industrial & Scientific",
+   "深度": "4",
+   "父节点ID": "17290023011",
+   "产品样本数": "22",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "8297469011",
+   "完整路径": "Industrial & Scientific > Professional Medical Supplies > Instruments & Surgical Tools > Retractors & Spreaders",
+   "类目名": "Retractors & Spreaders",
+   "L1 根类目": "Industrial & Scientific",
+   "深度": "4",
+   "父节点ID": "8297377011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "16411901",
+   "完整路径": "Industrial & Scientific > Power Transmission Products > Couplings, Collars & Universal Joiners > Rigid Couplings > Set Screw",
+   "类目名": "Set Screw",
+   "L1 根类目": "Industrial & Scientific",
+   "深度": "5",
+   "父节点ID": "16411881",
+   "产品样本数": "3",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "11322202011",
+   "完整路径": "Industrial & Scientific > Professional Dental Supplies > Cosmetics & Restoratives > Curing Light Accessories",
+   "类目名": "Curing Light Accessories",
+   "L1 根类目": "Industrial & Scientific",
+   "深度": "4",
+   "父节点ID": "8297386011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "4616739011",
+   "完整路径": "Industrial & Scientific > Industrial Hardware > Chains > Chain Links > Slip Hooks",
+   "类目名": "Slip Hooks",
+   "L1 根类目": "Industrial & Scientific",
+   "深度": "5",
+   "父节点ID": "4616737011",
+   "产品样本数": "4",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "401571011",
+   "完整路径": "Industrial & Scientific > Occupational Health & Safety Products > Hazardous Material Handling > Spill Response Kits",
+   "类目名": "Spill Response Kits",
+   "L1 根类目": "Industrial & Scientific",
+   "深度": "4",
+   "父节点ID": "393321011",
+   "产品样本数": "11",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "16409761",
+   "完整路径": "Industrial & Scientific > Fasteners > Bolts > Wheel Bolts",
+   "类目名": "Wheel Bolts",
+   "L1 根类目": "Industrial & Scientific",
+   "深度": "4",
+   "父节点ID": "17290024011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "16977271011",
+   "完整路径": "Kindle Store > Amazon Best Sellers > Computers & Technology > Programming > Languages & Tools > JavaScript",
+   "类目名": "JavaScript",
+   "L1 根类目": "Kindle Store",
+   "深度": "6",
+   "父节点ID": "16977257011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "8407504011",
+   "完整路径": "Kindle Store > Amazon Best Sellers > Foreign Languages > Italian > Fantasy, Horror & Science Fiction",
+   "类目名": "Fantasy, Horror & Science Fiction",
+   "L1 根类目": "Kindle Store",
+   "深度": "5",
+   "父节点ID": "7735164011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "8407634011",
+   "完整路径": "Kindle Store > Amazon Best Sellers > Foreign Languages > Chinese (Simplified) > Medicine",
+   "类目名": "Medicine",
+   "L1 根类目": "Kindle Store",
+   "深度": "5",
+   "父节点ID": "7735167011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "158334011",
+   "完整路径": "Kindle Store > Amazon Best Sellers > Religion & Spirituality > Christian Books & Bibles > Christian Living > Women's Christian Living",
+   "类目名": "Women's Christian Living",
+   "L1 根类目": "Kindle Store",
+   "深度": "6",
+   "父节点ID": "158327011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "18623111011",
+   "完整路径": "Kindle Store > Amazon Best Sellers > Business & Money > Industries > Healthcare",
+   "类目名": "Healthcare",
+   "L1 根类目": "Kindle Store",
+   "深度": "5",
+   "父节点ID": "154879011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "159764011",
+   "完整路径": "Kindle Store > Amazon Best Sellers > Science & Math > Mathematics > Trigonometry",
+   "类目名": "Trigonometry",
+   "L1 根类目": "Kindle Store",
+   "深度": "5",
+   "父节点ID": "158705011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "16232461011",
+   "完整路径": "Kindle Store > Amazon Best Sellers > History > Europe > Western > United Kingdom > Tudor & Elizabethan Era (1485-1603)",
+   "类目名": "Tudor & Elizabethan Era (1485-1603)",
+   "L1 根类目": "Kindle Store",
+   "深度": "7",
+   "父节点ID": "16232458011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "157652011",
+   "完整路径": "Kindle Store > Amazon Best Sellers > Arts & Photography > Architecture > International > United States",
+   "类目名": "United States",
+   "L1 根类目": "Kindle Store",
+   "深度": "6",
+   "父节点ID": "157645011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "154717011",
+   "完整路径": "Kindle Store > Amazon Best Sellers > Arts & Photography > Photography > Cinematography",
+   "类目名": "Cinematography",
+   "L1 根类目": "Kindle Store",
+   "深度": "5",
+   "父节点ID": "154715011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13218031",
+   "完整路径": "Kitchen & Dining > Bar Tools & Drinkware > Liqueur & Spirits Glasses > Cordial Glasses",
+   "类目名": "Cordial Glasses",
+   "L1 根类目": "Kitchen & Dining",
+   "深度": "4",
+   "父节点ID": "17867735011",
+   "产品样本数": "1",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13218331",
+   "完整路径": "Kitchen & Dining > Bar Tools & Drinkware > Liqueur & Spirits Glasses > Old Fashioned Glasses",
+   "类目名": "Old Fashioned Glasses",
+   "L1 根类目": "Kitchen & Dining",
+   "深度": "4",
+   "父节点ID": "17867735011",
+   "产品样本数": "131",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2566781011",
+   "完整路径": "Kitchen & Dining > Bar Tools & Drinkware > Bar Tools > Muddlers",
+   "类目名": "Muddlers",
+   "L1 根类目": "Kitchen & Dining",
+   "深度": "4",
+   "父节点ID": "17867731011",
+   "产品样本数": "8",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "678496011",
+   "完整路径": "Kitchen & Dining > Bar Tools & Drinkware > Bar Tools > Ice Buckets & Tongs > Ice Buckets",
+   "类目名": "Ice Buckets",
+   "L1 根类目": "Kitchen & Dining",
+   "深度": "5",
+   "父节点ID": "289735",
+   "产品样本数": "124",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13826011",
+   "完整路径": "Kitchen & Dining > Bar Tools & Drinkware > Bar Tools > Cocktail Shakers > Corkscrews & Openers > Wing Corkscrews",
+   "类目名": "Wing Corkscrews",
+   "L1 根类目": "Kitchen & Dining",
+   "深度": "6",
+   "父节点ID": "289734",
+   "产品样本数": "2",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13218421",
+   "完整路径": "Kitchen & Dining > Bar Tools & Drinkware > Liqueur & Spirits Glasses > Snifters",
+   "类目名": "Snifters",
+   "L1 根类目": "Kitchen & Dining",
+   "深度": "4",
+   "父节点ID": "17867735011",
+   "产品样本数": "7",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2566784011",
+   "完整路径": "Kitchen & Dining > Bar Tools & Drinkware > Bar Tools > Swizzle Sticks",
+   "类目名": "Swizzle Sticks",
+   "L1 根类目": "Kitchen & Dining",
+   "深度": "4",
+   "父节点ID": "17867731011",
+   "产品样本数": "6",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3136597011",
+   "完整路径": "Kitchen & Dining > Glassware & Drinkware > Sake Sets",
+   "类目名": "Sake Sets",
+   "L1 根类目": "Kitchen & Dining",
+   "深度": "3",
+   "父节点ID": "13217501",
+   "产品样本数": "17",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13218181",
+   "完整路径": "Kitchen & Dining > Bar Tools & Drinkware > Cocktail Drinkware > Irish Coffee Glasses",
+   "类目名": "Irish Coffee Glasses",
+   "L1 根类目": "Kitchen & Dining",
+   "深度": "4",
+   "父节点ID": "17867732011",
+   "产品样本数": "6",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2959099011",
+   "完整路径": "Movies & TV > DVD > Action & Adventure",
+   "类目名": "Action & Adventure",
+   "L1 根类目": "Movies & TV",
+   "深度": "3",
+   "父节点ID": "2958934011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2959101011",
+   "完整路径": "Movies & TV > DVD > Comedy",
+   "类目名": "Comedy",
+   "L1 根类目": "Movies & TV",
+   "深度": "3",
+   "父节点ID": "2958934011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2959126011",
+   "完整路径": "Movies & TV > Blu-ray > Action & Adventure",
+   "类目名": "Action & Adventure",
+   "L1 根类目": "Movies & TV",
+   "深度": "3",
+   "父节点ID": "2958935011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2959128011",
+   "完整路径": "Movies & TV > Blu-ray > Comedy",
+   "类目名": "Comedy",
+   "L1 根类目": "Movies & TV",
+   "深度": "3",
+   "父节点ID": "2958935011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2959115011",
+   "完整路径": "Movies & TV > DVD > Special Interests",
+   "类目名": "Special Interests",
+   "L1 根类目": "Movies & TV",
+   "深度": "3",
+   "父节点ID": "2958934011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2959127011",
+   "完整路径": "Movies & TV > Blu-ray > Anime",
+   "类目名": "Anime",
+   "L1 根类目": "Movies & TV",
+   "深度": "3",
+   "父节点ID": "2958935011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "14979538011",
+   "完整路径": "Movies & TV > DVD > Educational",
+   "类目名": "Educational",
+   "L1 根类目": "Movies & TV",
+   "深度": "3",
+   "父节点ID": "2958934011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2959144011",
+   "完整路径": "Movies & TV > Blu-ray > Fantasy",
+   "类目名": "Fantasy",
+   "L1 根类目": "Movies & TV",
+   "深度": "3",
+   "父节点ID": "2958935011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2959122011",
+   "完整路径": "Movies & TV > DVD > TV Talk Shows",
+   "类目名": "TV Talk Shows",
+   "L1 根类目": "Movies & TV",
+   "深度": "3",
+   "父节点ID": "2958934011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "1069760",
+   "完整路径": "Office Products > Office Supplies > Paper > Notebooks & Writing Pads > Memo & Scratch Pads",
+   "类目名": "Memo & Scratch Pads",
+   "L1 根类目": "Office Products",
+   "深度": "5",
+   "父节点ID": "1069756",
+   "产品样本数": "77",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "15400151",
+   "完整路径": "Office Products > Office Electronics > Printers & Accessories > Printer Parts & Accessories > Printer Trays & Drawers > Printer Trays",
+   "类目名": "Printer Trays",
+   "L1 根类目": "Office Products",
+   "深度": "6",
+   "父节点ID": "3011395011",
+   "产品样本数": "1",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "490832011",
+   "完整路径": "Office Products > Office Supplies > Forms, Recordkeeping & Money Handling > Award & Certificate Supplies > Plaques",
+   "类目名": "Plaques",
+   "L1 根类目": "Office Products",
+   "深度": "5",
+   "父节点ID": "1085690",
+   "产品样本数": "5",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "490867011",
+   "完整路径": "Office Products > Office Furniture & Accessories > Cabinets, Racks & Shelves > Racks & Displays",
+   "类目名": "Racks & Displays",
+   "L1 根类目": "Office Products",
+   "深度": "4",
+   "父节点ID": "1069108",
+   "产品样本数": "156",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "490718011",
+   "完整路径": "Office Products > Office Supplies > Labels, Indexes & Stamps > Tape Flags",
+   "类目名": "Tape Flags",
+   "L1 根类目": "Office Products",
+   "深度": "4",
+   "父节点ID": "490540011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "23483496011",
+   "完整路径": "Office Products > Envelopes, Mailers & Shipping Supplies > Postage Stamps",
+   "类目名": "Postage Stamps",
+   "L1 根类目": "Office Products",
+   "深度": "3",
+   "父节点ID": "1068972",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "490741011",
+   "完整路径": "Office Products > Office Supplies > Paper > Cards & Card Stock > Index Cards",
+   "类目名": "Index Cards",
+   "L1 根类目": "Office Products",
+   "深度": "5",
+   "父节点ID": "1069666",
+   "产品样本数": "28",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "705349011",
+   "完整路径": "Office Products > Office Supplies > Labels, Indexes & Stamps > Identification Badges & Supplies > Badge Inserts",
+   "类目名": "Badge Inserts",
+   "L1 根类目": "Office Products",
+   "深度": "5",
+   "父节点ID": "490684011",
+   "产品样本数": "2",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "490681011",
+   "完整路径": "Office Products > Education & Crafts > Writing & Correction Supplies > Technical Drawing Supplies > Triangular Scales",
+   "类目名": "Triangular Scales",
+   "L1 根类目": "Office Products",
+   "深度": "5",
+   "父节点ID": "490678011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "1272921011",
+   "完整路径": "Patio, Lawn & Garden > Pools, Hot Tubs & Supplies > Parts & Accessories > Slides, Ladders & Diving Boards > Inflatable Water Slides",
+   "类目名": "Inflatable Water Slides",
+   "L1 根类目": "Patio, Lawn & Garden",
+   "深度": "5",
+   "父节点ID": "1272951011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13881891",
+   "完整路径": "Patio, Lawn & Garden > Patio Furniture & Accessories > Hammocks, Stands & Accessories > Hammock Stands",
+   "类目名": "Hammock Stands",
+   "L1 根类目": "Patio, Lawn & Garden",
+   "深度": "4",
+   "父节点ID": "553836",
+   "产品样本数": "33",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17716202011",
+   "完整路径": "Patio, Lawn & Garden > Pools, Hot Tubs & Supplies > Swimming Pools > Side Wall Swimming Pools",
+   "类目名": "Side Wall Swimming Pools",
+   "L1 根类目": "Patio, Lawn & Garden",
+   "深度": "4",
+   "父节点ID": "166442011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "4543152011",
+   "完整路径": "Patio, Lawn & Garden > Mowers & Outdoor Power Tools > Lawn Mowers & Tractors > Walk-Behind Lawn Mowers",
+   "类目名": "Walk-Behind Lawn Mowers",
+   "L1 根类目": "Patio, Lawn & Garden",
+   "深度": "4",
+   "父节点ID": "128066011",
+   "产品样本数": "60",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3753981",
+   "完整路径": "Patio, Lawn & Garden > Farm & Ranch > Agricultural & Construction Machinery > Augers & Posthole Diggers",
+   "类目名": "Augers & Posthole Diggers",
+   "L1 根类目": "Patio, Lawn & Garden",
+   "深度": "4",
+   "父节点ID": "5743799011",
+   "产品样本数": "40",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13400351",
+   "完整路径": "Patio, Lawn & Garden > Mowers & Outdoor Power Tools > Replacement Parts & Accessories > Pressure Washer Parts & Accessories > Couplers",
+   "类目名": "Couplers",
+   "L1 根类目": "Patio, Lawn & Garden",
+   "深度": "5",
+   "父节点ID": "3023451",
+   "产品样本数": "10",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "553798",
+   "完整路径": "Patio, Lawn & Garden > Gardening > Pots, Planters & Container Accessories > Planters",
+   "类目名": "Planters",
+   "L1 根类目": "Patio, Lawn & Garden",
+   "深度": "4",
+   "父节点ID": "3480694011",
+   "产品样本数": "520",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "14031781",
+   "完整路径": "Patio, Lawn & Garden > Gardening > Pots, Planters & Container Accessories > Planter Urns",
+   "类目名": "Planter Urns",
+   "L1 根类目": "Patio, Lawn & Garden",
+   "深度": "4",
+   "父节点ID": "3480694011",
+   "产品样本数": "10",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "7787972011",
+   "完整路径": "Patio, Lawn & Garden > Grills & Outdoor Cooking > Outdoor Cooking Replacement Parts > Grill Igniters",
+   "类目名": "Grill Igniters",
+   "L1 根类目": "Patio, Lawn & Garden",
+   "深度": "4",
+   "父节点ID": "3742161",
+   "产品样本数": "54",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "23128582011",
+   "完整路径": "Pet Supplies > Fish & Aquatic Pets > Aquarium Accessories > Aquarium Heaters & Chillers > Aquarium Heaters",
+   "类目名": "Aquarium Heaters",
+   "L1 根类目": "Pet Supplies",
+   "深度": "5",
+   "父节点ID": "19171761011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2975230011",
+   "完整路径": "Pet Supplies > Birds > Birdcage Accessories > Perches",
+   "类目名": "Perches",
+   "L1 根类目": "Pet Supplies",
+   "深度": "4",
+   "父节点ID": "23763992011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3024202011",
+   "完整路径": "Pet Supplies > Dogs > Grooming > Dematting Tools > Combs",
+   "类目名": "Combs",
+   "L1 根类目": "Pet Supplies",
+   "深度": "5",
+   "父节点ID": "2975367011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "8399176011",
+   "完整路径": "Pet Supplies > Horses > Health Supplies > Vitamins & Supplements > Vitamins & Minerals",
+   "类目名": "Vitamins & Minerals",
+   "L1 根类目": "Pet Supplies",
+   "深度": "5",
+   "父节点ID": "3407531",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2975286011",
+   "完整路径": "Pet Supplies > Cats > Flea & Tick Control > Tick Remover Tools",
+   "类目名": "Tick Remover Tools",
+   "L1 根类目": "Pet Supplies",
+   "深度": "4",
+   "父节点ID": "2975280011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3024217011",
+   "完整路径": "Pet Supplies > Dogs > Health Supplies > Supplements & Vitamins > Antioxidants",
+   "类目名": "Antioxidants",
+   "L1 根类目": "Pet Supplies",
+   "深度": "5",
+   "父节点ID": "2975397011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "17602461011",
+   "完整路径": "Pet Supplies > Cats > Litter & Housebreaking > Litter Waste Receptacles",
+   "类目名": "Litter Waste Receptacles",
+   "L1 根类目": "Pet Supplies",
+   "深度": "4",
+   "父节点ID": "2975296011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "20946271011",
+   "完整路径": "Pet Supplies > Dogs > Training & Behavior Aids > Dog Treat Pouches",
+   "类目名": "Dog Treat Pouches",
+   "L1 根类目": "Pet Supplies",
+   "深度": "4",
+   "父节点ID": "2975420011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3024155011",
+   "完整路径": "Pet Supplies > Cats > Health Supplies > Eye Care",
+   "类目名": "Eye Care",
+   "L1 根类目": "Pet Supplies",
+   "深度": "4",
+   "父节点ID": "2975276011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "229546",
+   "完整路径": "Software > Business & Office > Training",
+   "类目名": "Training",
+   "L1 根类目": "Software",
+   "深度": "3",
+   "父节点ID": "229535",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "229550",
+   "完整路径": "Software > Children's Software > Early Learning",
+   "类目名": "Early Learning",
+   "L1 根类目": "Software",
+   "深度": "3",
+   "父节点ID": "229548",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "229552",
+   "完整路径": "Software > Children's Software > Games",
+   "类目名": "Games",
+   "L1 根类目": "Software",
+   "深度": "3",
+   "父节点ID": "229548",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "290545",
+   "完整路径": "Software > Programming & Web Development > Database > SQL",
+   "类目名": "SQL",
+   "L1 根类目": "Software",
+   "深度": "4",
+   "父节点ID": "229668",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "229558",
+   "完整路径": "Software > Children's Software > Math",
+   "类目名": "Math",
+   "L1 根类目": "Software",
+   "深度": "3",
+   "父节点ID": "229548",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "229567",
+   "完整路径": "Software > Education & Reference > Languages",
+   "类目名": "Languages",
+   "L1 根类目": "Software",
+   "深度": "3",
+   "父节点ID": "229563",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "229624",
+   "完整路径": "Software > Lifestyle & Hobbies",
+   "类目名": "Lifestyle & Hobbies",
+   "L1 根类目": "Software",
+   "深度": "2",
+   "父节点ID": "L1_software",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "289976",
+   "完整路径": "Software > Networking & Servers > Local Area Networks",
+   "类目名": "Local Area Networks",
+   "L1 根类目": "Software",
+   "深度": "3",
+   "父节点ID": "229637",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "565086",
+   "完整路径": "Software > Video > Animation & Anime > Home & Garden Design > Home Publishing > Fonts",
+   "类目名": "Fonts",
+   "L1 根类目": "Software",
+   "深度": "6",
+   "父节点ID": "229619",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3409691",
+   "完整路径": "Sports & Outdoors > Hunting & Fishing > Fishing > Lures, Baits & Attractants > Teasers",
+   "类目名": "Teasers",
+   "L1 根类目": "Sports & Outdoors",
+   "深度": "5",
+   "父节点ID": "24051787011",
+   "产品样本数": "3",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3413661",
+   "完整路径": "Sports & Outdoors > Hunting & Fishing > Hunting > Eyewear & Hearing Protection > Safety Glasses",
+   "类目名": "Safety Glasses",
+   "L1 根类目": "Sports & Outdoors",
+   "深度": "5",
+   "父节点ID": "3304074011",
+   "产品样本数": "7",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3422281",
+   "完整路径": "Sports & Outdoors > Exercise & Fitness > Yoga > Foam Wedges",
+   "类目名": "Foam Wedges",
+   "L1 根类目": "Sports & Outdoors",
+   "深度": "4",
+   "父节点ID": "3422251",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "374854011",
+   "完整路径": "Sports & Outdoors > Fan Shop > Office Products > Desk Lamps",
+   "类目名": "Desk Lamps",
+   "L1 根类目": "Sports & Outdoors",
+   "深度": "4",
+   "父节点ID": "2309018011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3410201",
+   "完整路径": "Sports & Outdoors > Hunting & Fishing > Fishing > Terminal Tackle & Accessories > Swivels & Snaps",
+   "类目名": "Swivels & Snaps",
+   "L1 根类目": "Sports & Outdoors",
+   "深度": "5",
+   "父节点ID": "24051791011",
+   "产品样本数": "15",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "719935011",
+   "完整路径": "Sports & Outdoors > Sports > Airsoft > Sights & Optics > Gun Scope Mounts",
+   "类目名": "Gun Scope Mounts",
+   "L1 根类目": "Sports & Outdoors",
+   "深度": "5",
+   "父节点ID": "3294161011",
+   "产品样本数": "1",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13287201",
+   "完整路径": "Sports & Outdoors > Sports > Other Sports > Fencing > Weapons & Parts > Foils",
+   "类目名": "Foils",
+   "L1 根类目": "Sports & Outdoors",
+   "深度": "6",
+   "父节点ID": "13286991",
+   "产品样本数": "1",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "10208170011",
+   "完整路径": "Sports & Outdoors > Outdoor Recreation > Camping & Hiking > Footwear & Accessories > Gaiters",
+   "类目名": "Gaiters",
+   "L1 根类目": "Sports & Outdoors",
+   "深度": "5",
+   "父节点ID": "2204475011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "11162634011",
+   "完整路径": "Sports & Outdoors > Hunting & Fishing > Hunting > Gun Accessories, Maintenance & Storage > Gun & Ammunition Storage & Safes > Gun Racks > Indoor Gun Racks",
+   "类目名": "Indoor Gun Racks",
+   "L1 根类目": "Sports & Outdoors",
+   "深度": "7",
+   "父节点ID": "4200851",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3311044011",
+   "完整路径": "Sports Collectibles > Balls",
+   "类目名": "Balls",
+   "L1 根类目": "Sports Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_sports-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3311058011",
+   "完整路径": "Sports Collectibles > Hockey Sticks & Blades",
+   "类目名": "Hockey Sticks & Blades",
+   "L1 根类目": "Sports Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_sports-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3311062011",
+   "完整路径": "Sports Collectibles > Magazines",
+   "类目名": "Magazines",
+   "L1 根类目": "Sports Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_sports-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9430244011",
+   "完整路径": "Sports Collectibles > Trading Cards > Lots",
+   "类目名": "Lots",
+   "L1 根类目": "Sports Collectibles",
+   "深度": "3",
+   "父节点ID": "3311070011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5395825011",
+   "完整路径": "Sports Collectibles > Stadium Components",
+   "类目名": "Stadium Components",
+   "L1 根类目": "Sports Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_sports-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9430231011",
+   "完整路径": "Sports Collectibles > Trading Cards > Single Cards > Graded Singles",
+   "类目名": "Graded Singles",
+   "L1 根类目": "Sports Collectibles",
+   "深度": "4",
+   "父节点ID": "9430228011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "9430230011",
+   "完整路径": "Sports Collectibles > Trading Cards > Single Cards > Parallel Singles",
+   "类目名": "Parallel Singles",
+   "L1 根类目": "Sports Collectibles",
+   "深度": "4",
+   "父节点ID": "9430228011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "7702513011",
+   "完整路径": "Sports Collectibles > Publications & Media > Media Guides",
+   "类目名": "Media Guides",
+   "L1 根类目": "Sports Collectibles",
+   "深度": "3",
+   "父节点ID": "7702507011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "3311052011",
+   "完整路径": "Sports Collectibles > Golf Clubs",
+   "类目名": "Golf Clubs",
+   "L1 根类目": "Sports Collectibles",
+   "深度": "2",
+   "父节点ID": "L1_sports-collectibles",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2445470011",
+   "完整路径": "Tools & Home Improvement > Power & Hand Tools > Power Tool Parts & Accessories > Woodworking Project Plans & Kits > Woodworking Project Kits",
+   "类目名": "Woodworking Project Kits",
+   "L1 根类目": "Tools & Home Improvement",
+   "深度": "5",
+   "父节点ID": "8106318011",
+   "产品样本数": "5",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "5486418011",
+   "完整路径": "Tools & Home Improvement > Lighting & Ceiling Fans > Ceiling Lights > Island Lights",
+   "类目名": "Island Lights",
+   "L1 根类目": "Tools & Home Improvement",
+   "深度": "4",
+   "父节点ID": "5486428011",
+   "产品样本数": "14",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "553474",
+   "完整路径": "Tools & Home Improvement > Building Supplies > Ladders > Extension Ladders",
+   "类目名": "Extension Ladders",
+   "L1 根类目": "Tools & Home Improvement",
+   "深度": "4",
+   "父节点ID": "553470",
+   "产品样本数": "2",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "6291368011",
+   "完整路径": "Tools & Home Improvement > Electrical > Switches & Dimmers > Outlet Switches",
+   "类目名": "Outlet Switches",
+   "L1 根类目": "Tools & Home Improvement",
+   "深度": "4",
+   "父节点ID": "495324",
+   "产品样本数": "40",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "10671425011",
+   "完整路径": "Tools & Home Improvement > Building Supplies > Building Materials > Doors > Garage Doors, Openers & Parts > Hardware > Circuit Boards",
+   "类目名": "Circuit Boards",
+   "L1 根类目": "Tools & Home Improvement",
+   "深度": "7",
+   "父节点ID": "13398401",
+   "产品样本数": "2",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13398361",
+   "完整路径": "Tools & Home Improvement > Building Supplies > Building Materials > Doors > Exterior Doors > Storm Doors",
+   "类目名": "Storm Doors",
+   "L1 根类目": "Tools & Home Improvement",
+   "深度": "6",
+   "父节点ID": "13398281",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "552952",
+   "完整路径": "Tools & Home Improvement > Power & Hand Tools > Power Tool Parts & Accessories > Saw Blades, Parts & Accessories > Accessories > Reciprocating Saw Accessories",
+   "类目名": "Reciprocating Saw Accessories",
+   "L1 根类目": "Tools & Home Improvement",
+   "深度": "6",
+   "父节点ID": "13708781",
+   "产品样本数": "3",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "8106530011",
+   "完整路径": "Tools & Home Improvement > Power & Hand Tools > Power Tool Parts & Accessories > Battery Packs & Chargers > Charger & Converters > Battery Converters",
+   "类目名": "Battery Converters",
+   "L1 根类目": "Tools & Home Improvement",
+   "深度": "6",
+   "父节点ID": "552376",
+   "产品样本数": "38",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13399821",
+   "完整路径": "Tools & Home Improvement > Paint, Wall Treatments & Supplies > Painting Supplies & Tools > Wall Repair",
+   "类目名": "Wall Repair",
+   "L1 根类目": "Tools & Home Improvement",
+   "深度": "4",
+   "父节点ID": "17881623011",
+   "产品样本数": "55",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "11608080011",
+   "完整路径": "Toys & Games > Remote- & App-Controlled Toys > Quadcopters & Multirotors",
+   "类目名": "Quadcopters & Multirotors",
+   "L1 根类目": "Toys & Games",
+   "深度": "3",
+   "父节点ID": "6925830011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "166307011",
+   "完整路径": "Toys & Games > Learning & Education > Rock Tumblers",
+   "类目名": "Rock Tumblers",
+   "L1 根类目": "Toys & Games",
+   "深度": "3",
+   "父节点ID": "166269011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "196606011",
+   "完整路径": "Toys & Games > Baby & Toddler Toys > Mirrors",
+   "类目名": "Mirrors",
+   "L1 根类目": "Toys & Games",
+   "深度": "3",
+   "父节点ID": "196601011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "676721011",
+   "完整路径": "Toys & Games > Arts & Crafts > Craft Kits > Paint with Water Kits",
+   "类目名": "Paint with Water Kits",
+   "L1 根类目": "Toys & Games",
+   "深度": "4",
+   "父节点ID": "166064011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13291651",
+   "完整路径": "Toys & Games > Games > Casino Equipment > Craps Equipment > Craps Tables",
+   "类目名": "Craps Tables",
+   "L1 根类目": "Toys & Games",
+   "深度": "5",
+   "父节点ID": "7427876011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "2489414011",
+   "完整路径": "Toys & Games > Stuffed Animals & Toys > Plush Pillows",
+   "类目名": "Plush Pillows",
+   "L1 根类目": "Toys & Games",
+   "深度": "3",
+   "父节点ID": "166461011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "13291621",
+   "完整路径": "Toys & Games > Games > Card Games > Poker Sets > Poker Tables",
+   "类目名": "Poker Tables",
+   "L1 根类目": "Toys & Games",
+   "深度": "5",
+   "父节点ID": "13291841",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "1265811011",
+   "完整路径": "Toys & Games > Games > Game Accessories > Game Pieces",
+   "类目名": "Game Pieces",
+   "L1 根类目": "Toys & Games",
+   "深度": "4",
+   "父节点ID": "166221011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  },
+  {
+   "browse_node_id": "6925921011",
+   "完整路径": "Toys & Games > Remote- & App-Controlled Toys > Remote & App Controlled Vehicle Parts > Power Plant & Driveline Systems > Combustion Engines & Parts > Clutch Bells",
+   "类目名": "Clutch Bells",
+   "L1 根类目": "Toys & Games",
+   "深度": "6",
+   "父节点ID": "6925861011",
+   "产品样本数": "0",
+   "是否叶子": "是"
+  }
+ ]
+}

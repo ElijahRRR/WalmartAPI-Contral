@@ -1,4 +1,4 @@
-# eBay 类目映射 —— 离线全量映射(所有者 2026-12-15 已人工核对并认可;**尚未写入放行表**)
+# eBay 类目映射 —— 离线全量映射(所有者 2026-12-15 已人工核对并认可;装进放行表用 ebay_catmap_promote_file)
 # 产生:Claude(编码助手)于 2026-12-14 组织子会话逐条判定;不是所有者放行,也不是 ebay_catmap_suggest 工作流的产物。
 # 范围:所有者提供的亚马逊对账版类目文件 amazon_taxonomy_reconciled_20260814.json(sha256 前 16 位 856e1070d5d04b47)
 #       的 leaves 段共 26,956 个叶子,排除 registry.ebay.CATMAP_EXCLUDED_ROOTS 的九个根类目后剩 15,776 个,本文件一条不漏。
@@ -14,10 +14,12 @@
 #       (从网址看像是抓取时把同级类目记成了下级,属推断),判定时以页面全称为准;「提示」列标了「路径疑似挂错」的就是这种。
 # 中文列是机器翻译,只为所有者人工核对时看懂类目,不是官方译名。
 # eBay 类目 id 与路径来源:refdata/ebay_categories/US_New_Structure_Jun2026.csv(eBay 类目变更页的美站 2026-06 结构原件)。
-#       每个选中的 id 在该文件里都是叶子。它可能与类目接口返回的现行树有出入;将来若导入,必须对当时的 audit.ebay_categories 再过一次叶子闸。
-# 本文件不写进任何表。所有者 2026-12-15 核对后的原话:「我已查看你给我的类目映射,我认可这份映射」。
-#       认可的是本文件的内容;库里的放行表(audit.ebay_category_map)还没有写入,批量放行的入口待做(设计 §十三)。
-#       在那之前,上架仍只认库里「已放行 + 高 + 目标仍是当前树叶子」的映射。
+#       每个选中的 id 在该文件里都是叶子。它可能与类目接口返回的现行树有出入;装入时(ebay_catmap_promote_file)会对当时的 audit.ebay_categories 逐条再过一次叶子闸。
+# 所有者 2026-12-15 核对后的原话:「我已查看你给我的类目映射,我认可这份映射」;同日定:「中和低也算数」。
+#       认可的是本文件的**数据**(下面的列名行与数据行):其 sha256 钉在 registry/ebay.py(APPROVED_CATMAP_SHA256),
+#       数据动一个字节,ebay_catmap_promote_file 就整轮拒跑;这些 # 开头的说明可以改,不影响。
+#       装进放行表(audit.ebay_category_map)由 python cli.py ebay_catmap_promote_file 做,标高 / 中 / 低的行都按可上架写入;
+#       装没装是各环境数据库里的事实,这个文件不记。上架只认库里「已放行 + 高 + 目标仍是当前树叶子」的映射。
 browse_node_id	亚马逊完整路径	亚马逊页面全称	亚马逊全称中文	产品样本数	eBay类目id	eBay类目完整路径	eBay类目中文	置信度	提示	理由
 17942903011	Amazon Devices & Accessories > Amazon Device Accessories > Adapters & Connectors	Amazon Device Adapters Connectors	亚马逊设备转接器与连接器	0	176972	Computers/Tablets & Networking > Tablet & eBook Reader Accs > A/V Cables & Adapters	电脑/平板与网络产品 > 平板与电子书阅读器配件 > 音视频线缆与转接头	低	复核时改了落点	亚马逊设备转接线,落平板影音线;另可123422
 1289283011	Amazon Devices & Accessories > Amazon Device Accessories > Audio	Amazon Device Audio Accessories	亚马逊设备音频配件	0	185043	Consumer Electronics > Surveillance & Smart Home Electronics > Smart Speakers, Hubs & Accessories > Smart Speaker Accessories	消费电子 > 监控与智能家居电子产品 > 智能音箱、网关与配件 > 智能音箱配件	低	复核时改了落点	Echo等音频配件,落智能音箱配件;另可61395

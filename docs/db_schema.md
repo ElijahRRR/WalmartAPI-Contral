@@ -1518,7 +1518,7 @@ ASIN 恢复 done 且图片成功上传后升级为 file_token；已存在 file_t
 | 表 | 一行是什么 | 要点 |
 |---|---|---|
 | `audit.ebay_category_map_suggestions` | 一个亚马逊节点**最近一次**的 LLM 建议 | 主键 (env, marketplace_id, browse_node_id),重出建议覆盖本行。写入方 `ebay_catmap_suggest`。`status`:`picked`(选出且过了机器闸)/ `no_pick`(LLM 说没有合适的)/ `gated`(选了但被机器闸拦下:不在候选集、不是当前树叶子、置信度不认识;`category_id` 为空,原因在 `gate_note`)/ `no_candidate`(没检索到候选,没调 LLM)。LLM 调用失败**不写行**(不覆盖旧建议)。`candidates` 是当时给 LLM 看的候选及来源(`local` / `api` / `local+api`),留作证据。`tree_version` 是出建议时的本地树版本,缺省范围按它跳过「当前版本已出过建议」的节点 |
-| `audit.ebay_category_map` | 一条放行记录 | 写入方只有 `ebay_catmap_promote`(人工逐条点名)。(env, marketplace_id, browse_node_id) 在 `status='approved'` 上唯一;重新放行时旧行置 `retired`、新行 `approved`,同一事务。`source` = `suggestion`(按建议)/ `manual`(人工指定了与建议不同的类目);`approved_run` / `approved_by` 取自那次运行的 `ops.runs` 行 |
+| `audit.ebay_category_map` | 一条放行记录 | 写入函数只有 `services/ebay_catmap.promote`,入口两个:`ebay_catmap_promote`(人工逐条点名)与 `ebay_catmap_promote_file`(把所有者认可的全量映射文件整份装入)。(env, marketplace_id, browse_node_id) 在 `status='approved'` 上唯一;重新放行时旧行置 `retired`、新行 `approved`,同一事务。写入事务里会再核一遍类目树版本、目标类目仍是叶子且路径没变、已放行行没被别的运行改过,任何一样变了整批回滚。`source` = `suggestion`(按建议)/ `manual`(人工指定了与建议不同的类目)/ `owner_file`(所有者认可的映射文件)。`owner_file` 的行一律 `confidence='高'`(所有者 2026-12-15:「中和低也算数」),文件里原来标的档留在 `suggested_confidence`,文件里的类目在 `suggested_category_id`,`notes` 记文件名、认可日期与内容哈希前 16 位;`approved_run` / `approved_by` 取自那次运行的 `ops.runs` 行 |
 
 **读方只有一个判据**(`services/ebay_catmap.category_for` / `category_verdicts`):
 `status='approved'` **且** `confidence='高'` **且**目标类目在 `audit.ebay_categories`

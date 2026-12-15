@@ -2443,7 +2443,8 @@ CREATE TABLE IF NOT EXISTS audit.ebay_category_map_suggestions (
     PRIMARY KEY (env, marketplace_id, browse_node_id)
 );
 
--- 已放行的映射。唯一写入方是 ebay_catmap_promote(人工逐条点名)。
+-- 已放行的映射。写入函数只有 services/ebay_catmap.promote;入口两个:ebay_catmap_promote
+-- (人工逐条点名)与 ebay_catmap_promote_file(所有者认可的全量映射文件整份装入)。
 -- 上架链只认 status='approved' 且 confidence='高' 且目标类目在当前树里仍是叶子。
 -- 重新放行同一节点:旧行置 retired、新行 approved,同一事务。
 CREATE TABLE IF NOT EXISTS audit.ebay_category_map (
@@ -2457,9 +2458,9 @@ CREATE TABLE IF NOT EXISTS audit.ebay_category_map (
     status                text NOT NULL DEFAULT 'approved'
                           CHECK (status IN ('approved', 'retired')),
     tree_version          text NOT NULL,    -- 放行时的类目树版本
-    source                text NOT NULL,    -- suggestion(按建议)/ manual(人工指定类目)
-    suggested_category_id text,             -- 放行时建议表里的类目(留证据)
-    suggested_confidence  text,
+    source                text NOT NULL,    -- suggestion(按建议)/ manual(人工指定类目)/ owner_file(所有者认可的映射文件)
+    suggested_category_id text,             -- 放行所凭的那条建议里的类目(owner_file:文件里的类目),留证据
+    suggested_confidence  text,             -- 那条建议的置信度(owner_file:文件里原来标的 高 / 中 / 低)
     approved_run          bigint,           -- ops.runs.id(放行的那次运行)
     approved_by           text,             -- 那次运行的操作者
     approved_at           timestamptz NOT NULL DEFAULT now(),

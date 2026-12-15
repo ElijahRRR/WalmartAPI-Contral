@@ -296,8 +296,10 @@ def accounts_snapshot_file() -> Path:
 
 # ── 类目映射(设计 §一 D7、§八;2026-12-10 加)────────────────────────
 #
-# 亚马逊类目(browse_node_id)→ eBay 叶子类目。LLM 只写建议表;放行表只由人工
-# 点名的 ebay_catmap_promote 写;上架链只认「已放行 + 高 + 目标仍是当前树叶子」。
+# 亚马逊类目(browse_node_id)→ eBay 叶子类目。LLM 只写建议表;放行表有两个入口:
+# 人工逐条点名的 ebay_catmap_promote,与把所有者认可的全量映射文件整份装进来的
+# ebay_catmap_promote_file(见下面「所有者认可的全量类目映射文件」)。
+# 上架链只认「已放行 + 高 + 目标仍是当前树叶子」。
 
 CATEGORY_MAP_SUGGESTIONS_TABLE = "audit.ebay_category_map_suggestions"
 CATEGORY_MAP_TABLE = "audit.ebay_category_map"
@@ -310,9 +312,10 @@ CONFIDENCES = (CONF_HIGH, CONF_MID, CONF_LOW)
 # 放行表的状态。行不物理删除:重新放行时旧行置 retired。
 MAP_APPROVED = "approved"
 MAP_RETIRED = "retired"
-# 放行的类目从哪来:按建议放行 / 人工指定了与建议不同的类目。
+# 放行的类目从哪来:按建议放行 / 人工指定了与建议不同的类目 / 所有者认可的全量映射文件。
 MAP_SRC_SUGGESTION = "suggestion"
 MAP_SRC_MANUAL = "manual"
+MAP_SRC_OWNER_FILE = "owner_file"
 
 # 建议表的状态(一行 = 一个亚马逊节点最近一次建议)。
 SUGGEST_PICKED = "picked"              # LLM 选了一个,且过了两道机器闸
@@ -382,6 +385,41 @@ OFFICIAL_CATEGORIES_DIR = Path(__file__).resolve().parent.parent / "refdata" / "
 def official_categories_csv() -> Path:
     """输入:无 → 输出:当前收录的 eBay 美站类目结构 CSV 原件路径。"""
     return OFFICIAL_CATEGORIES_DIR / "US_New_Structure_Jun2026.csv"
+
+
+# ── 所有者认可的全量类目映射文件(2026-12-15)────────────────────────────
+#
+# `docs/ebay_catmap_full.tsv`:排除九个根类目后的 15,776 个亚马逊叶子各一行。所有者逐表
+# 人工核对后认可(原话见下),并定了「中和低也算数」—— 文件里标高 / 中 / 低的行都算认可过。
+# `ebay_catmap_promote_file` 把它装进放行表,这是「批量置高」唯一被允许的情形。
+#
+# **认可的是内容,所以钉住内容**:哈希只算数据段(列名那一行 + 全部数据行,不含 `#` 开头
+# 的说明),说明文字以后可以改,数据动一个字节哈希就对不上、整轮拒跑。要换一版映射,
+# 得所有者重新认可,再改这里的哈希、行数与日期。工作流不提供「换个文件」「换个哈希」
+# 的参数。
+APPROVED_CATMAP_SHA256 = "64adbb4dad6a67271fb1e390e292389a03b49206e46d4f8488ecf6ed319ca493"
+APPROVED_CATMAP_ROWS = 15_776            # 数据行数
+APPROVED_CATMAP_MAPPED = 15_765          # 其中有 eBay 类目的(其余 11 行是「无合适候选」)
+APPROVED_CATMAP_DATE = "2026-12-15"
+APPROVED_CATMAP_WORDS = ("我已查看你给我的类目映射,我认可这份映射", "中和低也算数")
+CATMAP_FILE_COLUMNS = ("browse_node_id", "亚马逊完整路径", "亚马逊页面全称", "亚马逊全称中文",
+                       "产品样本数", "eBay类目id", "eBay类目完整路径", "eBay类目中文", "置信度",
+                       "提示", "理由")
+CATMAP_FILE_NO_PICK = "无合适候选"       # 文件里「没选出类目」那一档的写法
+# 文件是按 2026-06 的官方类目结构做的,接口同步下来的现行树可能略有出入。但如果文件里
+# 这么大比例的目标类目在库里的树上找不到或不是叶子,多半是树本身不对(同步残缺、连错了
+# 环境):整轮不写,先把树弄对。本仓自己的运行参数。
+CATMAP_FILE_MAX_MISS_SHARE = 0.2
+
+
+def approved_catmap_file() -> Path:
+    """输入:无 → 输出:所有者认可的全量类目映射文件路径。"""
+    return Path(__file__).resolve().parent.parent / "docs" / "ebay_catmap_full.tsv"
+
+
+def catmap_file_report(env_name: str) -> Path:
+    """输入:环境 → 输出:批量放行的明细清单路径(没放行的、冲突的逐条列出;每次跑覆盖)。"""
+    return paths.reports_dir() / f"ebay_catmap_promote_file_{env_name}.csv"
 
 
 # ── 上架载荷(设计 §6.4、§6.6;2026-12-10 加)──────────────────────────

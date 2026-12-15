@@ -792,16 +792,19 @@ def test_a_named_root_is_not_demoted(index):
     assert any(c["path"].startswith("Coins & Paper Money") for c in cands[:5])
 
 
-def test_the_full_offline_mapping_is_owner_approved_but_not_loaded_and_points_at_leaves(official):
-    """docs/ebay_catmap_full.tsv:所有者认可过的全量映射,但还没写进放行表(文件头要说清这两件事);
-    每个 eBay id 在官方结构里是叶子,路径一致;一个亚马逊叶子一行。"""
+def test_the_full_offline_mapping_is_owner_approved_and_points_at_leaves(official):
+    """docs/ebay_catmap_full.tsv:所有者认可过的全量映射(文件头要说清谁认可的、怎么装进放行表、
+    钉的是什么);每个 eBay id 在官方结构里是叶子,路径一致;一个亚马逊叶子一行。
+    数据内容与钉住的哈希是否一致,由 tests/test_ebay_catmap_file.py 核。"""
     path = os.path.join(os.path.dirname(__file__), "..", "docs", "ebay_catmap_full.tsv")
     with open(path, encoding="utf-8") as f:
         text = f.read()
     head = [l for l in text.splitlines() if l.startswith("#")]
-    assert any("所有者 2026-12-15 已人工核对并认可" in l and "尚未写入放行表" in l for l in head)
+    assert any("所有者 2026-12-15 已人工核对并认可" in l and "ebay_catmap_promote_file" in l
+               for l in head)
+    assert any("中和低也算数" in l for l in head) and any("APPROVED_CATMAP_SHA256" in l for l in head)
     assert any("US_New_Structure_Jun2026.csv" in l for l in head)
-    assert any("本文件不写进任何表" in l for l in head)
+    assert any("装没装是各环境数据库里的事实" in l for l in head)     # 文件自己不声称装没装
     header, *rows = [l.split("\t") for l in text.splitlines() if l and not l.startswith("#")]
     assert header == ["browse_node_id", "亚马逊完整路径", "亚马逊页面全称", "亚马逊全称中文", "产品样本数",
                       "eBay类目id", "eBay类目完整路径", "eBay类目中文", "置信度", "提示", "理由"]

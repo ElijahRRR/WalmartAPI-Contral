@@ -8,8 +8,10 @@
   · **建议**:一个节点调一次 LLM,让它从候选里选一个并给置信度与理由。
     两道机器闸 —— 选中的 id 必须在本次候选集里、必须是当前树的叶子 ——
     不过就记「没选出来」,**不许硬塞**。LLM 只写建议,永不写「已放行」。
-  · **放行与读方**:把映射提到「已放行」的唯一入口是人工点名的
-    `ebay_catmap_promote`(→ `promote`);上架链只经 `category_for` /
+  · **放行与读方**:把映射提到「已放行」有两个入口、**一条写路径**(`promote`):
+    人工逐条点名的 `ebay_catmap_promote`(计划 `plan_promotion`),和把所有者认可的
+    全量映射文件整份装进来的 `ebay_catmap_promote_file`(计划 `plan_file_promotion`)。
+    批量置「高」只对那份钉住了内容哈希的认可文件开放。上架链只经 `category_for` /
     `category_verdicts` 读,只认「已放行 + 高 + 目标类目在当前树里仍是叶子」。
 
 对沃尔玛侧的表(`catalog.products`、`audit.amazon_taxonomy`、
@@ -17,6 +19,7 @@
 """
 
 import csv
+import hashlib
 import json
 import logging
 import math
@@ -447,17 +450,20 @@ def _root_key(name) -> str:
 _EXCLUDED_KEYS = {_root_key(r): r for r in ebay.CATMAP_EXCLUDED_ROOTS}
 
 
-def excluded_roots(node_ids) -> dict[str, str]:
-    """输入:亚马逊节点 id → 输出:{节点: 把它排除掉的根类目名}(只含被排除的节点)。
+def excluded_roots(node_ids, fallback: dict[str, str] | None = None) -> dict[str, str]:
+    """输入:亚马逊节点 id(+ 可选的 {节点: 调用方知道的根类目名})→ 输出:{节点: 把它排除掉的
+    根类目名}(只含被排除的节点)。
 
     所有者 2026-12-11 定的不上 eBay 的根类目(`registry.ebay.CATMAP_EXCLUDED_ROOTS`)。
-    **「这个节点不上 eBay」的唯一判据**:出建议、放行、上架三处都问它。
+    **「这个节点不上 eBay」的唯一判据**:出建议、两个放行入口、上架都问它。
 
     一个节点可以挂在多个根下(DAG):**它的每一个根都在名单里才算排除**。同一个节点
     还挂在别的根下,说明这类商品不只属于被排除的那个大类,不一刀切;它能不能上仍要过
     人工放行那一关。
     根取类目主档与多路径表里登记的;两处都没有的节点退到产品自带面包屑的第一段;
-    连面包屑都没有 = 不知道它的根,不排除(同样过不了「有没有映射」那一关)。
+    连面包屑都没有的,用 `fallback` 里调用方给的根(批量放行给的是认可文件里那一行的
+    路径第一段 —— 库里的亚马逊类目主档不全时,这道闸不至于形同虚设);仍然没有 =
+    不知道它的根,不排除(同样过不了「有没有映射」那一关)。
     """
     ids = list(dict.fromkeys(str(n).strip() for n in node_ids if str(n or "").strip()))
     if not ids:
@@ -474,6 +480,9 @@ def excluded_roots(node_ids) -> dict[str, str]:
                 first = crumb.split(">")[0].strip()
                 if first:
                     roots.setdefault(nid, set()).add(first)
+    for nid, root in (fallback or {}).items():
+        if nid in ids and nid not in roots and str(root or "").strip():
+            roots[nid] = {str(root).strip()}
     out = {}
     for nid, names in roots.items():
         keys = {_root_key(n) for n in names}
@@ -665,7 +674,11 @@ def category_for(env: str, marketplace: str, browse_node_ids) -> dict[str, str]:
             if v == ebay.CATMAP_OK}
 
 
-# ── 放行(只由 ebay_catmap_promote 调)──────────────────────────────
+# ── 放行(两个入口、一条写路径)─────────────────────────────────────
+#
+# `promote` 是放行表唯一的写入函数。喂给它的计划有两个出处:`plan_promotion`
+# (ebay_catmap_promote:人工逐条点名)与 `plan_file_promotion`
+# (ebay_catmap_promote_file:所有者认可的全量映射文件)。
 
 _SQL_SUGGESTIONS = f"""
 SELECT browse_node_id, status, category_id, confidence, model, tree_version
@@ -702,6 +715,12 @@ VALUES (%s, %s, %s, %s, %s, %s, '{ebay.MAP_APPROVED}', %s, %s, %s, %s, %s, %s, %
 _SQL_THIS_RUN = """
 SELECT id, operator FROM ops.runs
 WHERE workflow = %s AND status = 'running' ORDER BY id DESC LIMIT 1
+"""
+# 写入事务里先把这棵树的那一行锁住(共享锁:类目同步要换树版本就得等本事务结束),
+# 再核对版本与计划时看到的是不是同一个。
+_SQL_TREE_LOCKED = f"""
+SELECT tree_version FROM {ebay.CATEGORY_TREES_TABLE} WHERE env = %s AND marketplace_id = %s
+FOR SHARE
 """
 
 
@@ -763,33 +782,257 @@ def plan_promotion(env: str, marketplace: str, nodes: list[str], confidence: str
 
 def promote(env: str, marketplace: str, plan: list[dict], tree_version: str,
             workflow: str) -> dict:
-    """输入:plan_promotion 的计划 → 输出:{approved, retired, unchanged}。**同一事务**里置旧插新。
+    """输入:`plan_promotion` 或 `plan_file_promotion` 的计划 → 输出:{approved, retired, unchanged}。
+    放行表**唯一的写入函数**;**同一事务**里置旧插新。
 
-    旧的已放行行在事务里加锁再比一遍:被别的运行改过(与计划时看到的不同)就整批
-    回滚并报错,不覆盖。
+    事务里把计划时看到的东西再核一遍,任何一样变了就整批回滚并报错,不覆盖:
+      · 类目树:先锁住树的那一行,版本必须还是计划时的那个;计划里每个目标类目必须
+        仍在树里、仍是叶子、路径没变(计划之后类目同步换了树,就别按旧树的结论写);
+      · 旧的已放行行:加锁再比,被别的运行改过(与计划时看到的不同)就不写;计划时
+        没有、现在冒出来一条的,也算被改过(唯一索引会拦下,同样整批回滚)。
     """
     todo = [p for p in plan if not p["unchanged"]]
     out = {"approved": 0, "retired": 0, "unchanged": len(plan) - len(todo)}
     if not todo:
         return out
-    with db.pg_conn() as conn, conn.cursor() as cur:
-        cur.execute(_SQL_THIS_RUN, (workflow,))
-        run = cur.fetchone()
-        run_id, operator = (run[0], run[1]) if run else (None, None)
-        cur.execute(_SQL_APPROVED_LOCKED, (env, marketplace, [p["node"] for p in todo]))
-        locked = {r[1]: {"id": r[0], "category_id": r[2], "confidence": r[3]} for r in cur.fetchall()}
-        for p in todo:
-            if locked.get(p["node"]) != p["old"]:
-                raise RuntimeError(f"节点 {p['node']} 的已放行映射在计划之后被改过,整批不写,重跑一次")
-            if p["old"]:
-                cur.execute(_SQL_RETIRE, (run_id, p["old"]["id"]))
-                out["retired"] += cur.rowcount
-            note = (f"人工指定类目(建议是 {p['suggested_category_id'] or '无'})"
-                    if p["source"] == ebay.MAP_SRC_MANUAL
-                    else f"按建议放行(LLM 置信 {p['suggested_confidence']},模型 {p['model']})")
-            cur.execute(_SQL_APPROVE, (
-                env, marketplace, p["node"], p["category_id"], p["category_path"],
-                p["confidence"], tree_version, p["source"], p["suggested_category_id"],
-                p["suggested_confidence"], run_id, operator, note))
-            out["approved"] += 1
+    changed = "在计划之后被改过,整批不写,重跑一次"
+    try:
+        with db.pg_conn() as conn, conn.cursor() as cur:
+            cur.execute(_SQL_THIS_RUN, (workflow,))
+            run = cur.fetchone()
+            run_id, operator = (run[0], run[1]) if run else (None, None)
+            cur.execute(_SQL_TREE_LOCKED, (env, marketplace))
+            tree = cur.fetchone()
+            if tree is None or tree[0] != tree_version:
+                raise RuntimeError(f"{env} {marketplace} 的类目树{changed}"
+                                   f"(计划时是 {tree_version},现在是 {tree[0] if tree else '没有'})")
+            cur.execute(_SQL_LEAF_INFO, (env, marketplace,
+                                         sorted({p["category_id"] for p in todo})))
+            leaf = {cid: (is_leaf, path) for cid, is_leaf, path in cur.fetchall()}
+            cur.execute(_SQL_APPROVED_LOCKED, (env, marketplace, [p["node"] for p in todo]))
+            locked = {r[1]: {"id": r[0], "category_id": r[2], "confidence": r[3]}
+                      for r in cur.fetchall()}
+            for p in todo:
+                if leaf.get(p["category_id"]) != (True, p["category_path"]):
+                    raise RuntimeError(f"类目 {p['category_id']}(节点 {p['node']}){changed}")
+                if locked.get(p["node"]) != p["old"]:
+                    raise RuntimeError(f"节点 {p['node']} 的已放行映射{changed}")
+                if p["old"]:
+                    cur.execute(_SQL_RETIRE, (run_id, p["old"]["id"]))
+                    out["retired"] += cur.rowcount
+                cur.execute(_SQL_APPROVE, (
+                    env, marketplace, p["node"], p["category_id"], p["category_path"],
+                    p["confidence"], tree_version, p["source"], p["suggested_category_id"],
+                    p["suggested_confidence"], run_id, operator, _approval_note(p)))
+                out["approved"] += 1
+    except Exception as e:
+        if type(e).__name__ == "UniqueViolation":       # 计划时没有已放行行,写的时候冒出来一条
+            raise RuntimeError(f"有节点的已放行映射{changed}({e})"[:400]) from e
+        raise
     return out
+
+
+def _approval_note(p: dict) -> str:
+    """放行行的备注:这条映射是凭什么放行的。三个来源各写各的,不串。"""
+    if p["source"] == ebay.MAP_SRC_OWNER_FILE:
+        return p["note"]
+    if p["source"] == ebay.MAP_SRC_MANUAL:
+        return f"人工指定类目(建议是 {p['suggested_category_id'] or '无'})"
+    return f"按建议放行(LLM 置信 {p['suggested_confidence']},模型 {p['model']})"
+
+
+# ── 所有者认可的映射文件(只由 ebay_catmap_promote_file 调)──────────────
+#
+# 一行文件数据在这一轮的去向,恰好一种。前两种会写库,其余都不写、逐条点名。
+FILE_APPROVE = "approve"                # 放行(原来没有已放行的映射)
+FILE_REPLACE = "replace"                # 点名覆盖:旧的置 retired,按文件放行
+FILE_IN_PLACE = "in_place"              # 已经是这个类目、已经是「高」:不动
+FILE_IN_PLACE_DEAD = "in_place_dead"    # 同上,但目标类目现在不在树里或不是叶子(上架会拦)
+FILE_KEPT_LOWER = "kept_lower"          # 库里已放行的是同一个类目,但标的是中 / 低:保留
+FILE_KEPT_OTHER = "kept_other"          # 库里已放行的是另一个类目:保留
+FILE_EXCLUDED = "excluded"              # 亚马逊根类目不上 eBay
+FILE_NOT_IN_TREE = "not_in_tree"        # 目标类目不在当前类目树里
+FILE_NOT_LEAF = "not_leaf"              # 目标类目在树里,但不是叶子
+FILE_MOVED = "moved"                    # 目标类目还在、还是叶子,但路径与认可时不同
+FILE_NO_PICK = "no_pick"                # 文件里就没给这一行选类目
+
+FILE_BUCKETS = (FILE_APPROVE, FILE_REPLACE, FILE_IN_PLACE, FILE_IN_PLACE_DEAD, FILE_KEPT_LOWER,
+                FILE_KEPT_OTHER, FILE_EXCLUDED, FILE_NOT_IN_TREE, FILE_NOT_LEAF, FILE_MOVED,
+                FILE_NO_PICK)
+
+_SQL_APPROVED_DETAIL = f"""
+SELECT id, browse_node_id, category_id, confidence, source, approved_at
+FROM {ebay.CATEGORY_MAP_TABLE}
+WHERE env = %s AND marketplace_id = %s AND browse_node_id = ANY(%s) AND status = '{ebay.MAP_APPROVED}'
+"""
+
+
+def _data_lines(text: str) -> list[str]:
+    """文件的数据段:列名那一行 + 全部数据行(不含空行与 `#` 开头的说明)。"""
+    return [line for line in text.split("\n") if line and not line.startswith("#")]
+
+
+def content_sha256(text: str) -> str:
+    """输入:映射文件全文 → 输出:数据段的 sha256。说明文字(`#` 行)不参与:所有者认可的是数据。"""
+    return hashlib.sha256(("\n".join(_data_lines(text)) + "\n").encode("utf-8")).hexdigest()
+
+
+def read_approved_file(path: Path | None = None, sha256: str | None = None) -> dict:
+    """输入:无(两个参数只给测试换夹具用;工作流不许透传)→ 输出:
+    {sha256, rows: [{node, amazon_path, root, category_id, category_path, label}]}。
+
+    读所有者认可的全量映射文件。**数据段的 sha256 必须等于 registry 里钉住的那个**,
+    否则整个抛错:认可的是那一版内容,不是这个文件后来变成的样子。形状也逐行核
+    (列数、节点不重复、标了高 / 中 / 低的必须有类目、「无合适候选」的必须没有)。
+    """
+    path = path or ebay.approved_catmap_file()
+    want = sha256 or ebay.APPROVED_CATMAP_SHA256
+    text = path.read_text(encoding="utf-8")
+    got = content_sha256(text)
+    if got != want:
+        raise RuntimeError(
+            f"映射文件 {path.name} 的内容与所有者认可的那一版对不上(数据段 sha256 前 16 位:现在 "
+            f"{got[:16]},认可的是 {want[:16]})。拒绝继续 —— 要换一版映射,得所有者重新认可,"
+            "再更新 registry/ebay.py 里的 APPROVED_CATMAP_SHA256。")
+    header, *lines = [line.split("\t") for line in _data_lines(text)]
+    if tuple(header) != ebay.CATMAP_FILE_COLUMNS:
+        raise RuntimeError(f"映射文件 {path.name} 的列名与登记的对不上:{header}")
+    col = {name: i for i, name in enumerate(header)}
+    rows, seen = [], set()
+    for n, cells in enumerate(lines, 1):
+        if len(cells) != len(header):
+            raise RuntimeError(f"映射文件 {path.name} 第 {n} 行数据是 {len(cells)} 列,应是 {len(header)} 列")
+        node, label = cells[col["browse_node_id"]].strip(), cells[col["置信度"]].strip()
+        cid = cells[col["eBay类目id"]].strip()
+        if not node or node in seen:
+            raise RuntimeError(f"映射文件 {path.name} 第 {n} 行数据的节点是空的或重复了:{node!r}")
+        seen.add(node)
+        if label == ebay.CATMAP_FILE_NO_PICK:
+            if cid:
+                raise RuntimeError(f"映射文件 {path.name} 节点 {node}:标了「{label}」却带着类目 {cid}")
+        elif label not in ebay.CONFIDENCES or not cid:
+            raise RuntimeError(f"映射文件 {path.name} 节点 {node}:置信度 {label!r} / 类目 {cid!r} 读不懂")
+        amazon_path = cells[col["亚马逊完整路径"]].strip()
+        rows.append({"node": node, "amazon_path": amazon_path,
+                     "root": amazon_path.split(PATH_SEP)[0].strip(), "category_id": cid,
+                     "category_path": cells[col["eBay类目完整路径"]].strip(), "label": label})
+    return {"sha256": got, "rows": rows}
+
+
+def _same_path(a: str, b: str) -> bool:
+    return " ".join(str(a or "").split()) == " ".join(str(b or "").split())
+
+
+def plan_file_promotion(env: str, marketplace: str, approved: dict, *,
+                        nodes: list[str] | None = None, overwrite: bool = False,
+                        accept_moved: bool = False) -> dict:
+    """输入:环境/站点 + `read_approved_file` 的产物(+ 点名的节点、是否覆盖、是否接受路径变了的)
+    → 输出:{tree, plan: [给 `promote` 的计划行], buckets: {去向: [行]}, miss_share}。只读,不写。
+
+    文件里每一行有类目的映射,逐条过闸、恰好落进一个去向(`FILE_*`):
+
+      1. 亚马逊根类目不上 eBay(`excluded_roots`,库里没有这个节点的类目信息时看文件里
+         那一行的根)→ 不放;
+      2. 库里已经有这个节点的已放行映射:
+           同一个类目、已是「高」 → 不动(目标类目现在不是叶子的单列,上架会拦);
+           同一个类目、标的是中 / 低,或是另一个类目 → **保留库里的**,点名。那是有人
+           逐条点名放行的结果(可能正是故意降到「中」好先不上架),整份文件重跑一遍
+           不许把它翻回去。只有点了名(`nodes`)并明说 `overwrite` 才置旧插新;
+      3. 目标类目必须在**当前**类目树里、是叶子 → 否则不放(文件是按 2026-06 的官方
+         结构做的,现行树可能有出入);
+      4. 目标类目还在、还是叶子,但路径与文件里写的不同(eBay 改了名或挪了位置)→
+         缺省不放、列出「文件里的路径 → 现在的路径」:所有者认可的是当时看到的那个路径。
+         看过对照后用 `accept_moved` 才放。
+
+    **不查「节点认识不认识」**(逐条点名那边有这道闸,是防敲错):这里的节点来自钉住了
+    哈希的认可文件,库里的亚马逊类目主档全不全不影响它是不是所有者认可过的。
+    过了闸的一律按「高」写(所有者 2026-12-15:「中和低也算数」);文件里原来标的档
+    留在 `suggested_confidence` 与备注里。
+
+    `nodes` 给了就只处理点名的那几行:有不在文件里的、或文件里没给类目的,整个抛错
+    (点了名却办不了,不许悄悄跳过)。库里没有这个站点的类目树也抛错:读不到不是没有。
+    """
+    if overwrite and nodes is None:
+        raise ValueError("overwrite 只能配点名的节点(nodes),整份文件重跑永不覆盖")
+    tree = ebay_taxonomy.current_tree(env, marketplace)
+    if tree is None:
+        raise RuntimeError(f"库里没有 {env} {marketplace} 的 eBay 类目树,先跑 ebay_taxonomy_sync")
+    rows = approved["rows"]
+    if nodes is not None:
+        by_node = {r["node"]: r for r in rows}
+        problems = [f"{n}:文件里没有这个节点" for n in nodes if n not in by_node]
+        problems += [f"{n}:文件里这一行是「{ebay.CATMAP_FILE_NO_PICK}」,没有类目可放行"
+                     for n in nodes if n in by_node and not by_node[n]["category_id"]]
+        if problems:
+            raise RuntimeError("点名的节点办不了,整批不写:" + ";".join(problems))
+        rows = [by_node[n] for n in nodes]
+
+    buckets: dict[str, list[dict]] = {b: [] for b in FILE_BUCKETS}
+    mapped = [r for r in rows if r["category_id"]]
+    buckets[FILE_NO_PICK] = [dict(r, why="文件里没给这一行选类目") for r in rows if not r["category_id"]]
+    ids = [r["node"] for r in mapped]
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_SQL_LEAF_INFO, (env, marketplace, sorted({r["category_id"] for r in mapped})))
+        leaf = {cid: (is_leaf, path) for cid, is_leaf, path in cur.fetchall()}
+        cur.execute(_SQL_APPROVED_DETAIL, (env, marketplace, ids))
+        current = {r[1]: {"id": r[0], "category_id": r[2], "confidence": r[3], "source": r[4],
+                          "approved_at": r[5]} for r in cur.fetchall()}
+    barred = excluded_roots(ids, fallback={r["node"]: r["root"] for r in mapped})
+
+    plan = []
+    for r in mapped:
+        node, cid = r["node"], r["category_id"]
+        now = leaf.get(cid)                       # (是不是叶子, 现在的路径) 或 None
+        old = current.get(node)
+        row = dict(r, current_path=now[1] if now else "", old=old)
+        if node in barred:
+            buckets[FILE_EXCLUDED].append(dict(row, why=f"亚马逊根类目「{barred[node]}」不上 eBay"))
+            continue
+        replacing = False
+        if old is not None:
+            same = old["category_id"] == cid
+            if same and old["confidence"] == ebay.CONF_HIGH:
+                if now and now[0]:
+                    buckets[FILE_IN_PLACE].append(dict(row, why="已经放行过"))
+                else:
+                    buckets[FILE_IN_PLACE_DEAD].append(dict(
+                        row, why="已经放行过,但目标类目现在" + ("不是叶子" if now else "不在类目树里")
+                                 + ",上架会拦下;要换类目得所有者重新认可,或逐条点名另放一个"))
+                continue
+            if not overwrite:
+                if same:
+                    buckets[FILE_KEPT_LOWER].append(dict(
+                        row, why=f"库里已放行的是同一个类目,但标的是「{old['confidence']}」"
+                                 "(不会被上架),没动"))
+                else:
+                    buckets[FILE_KEPT_OTHER].append(dict(
+                        row, why=f"库里已放行的是另一个类目 {old['category_id']}"
+                                 f"(「{old['confidence']}」),没动"))
+                continue
+            replacing = True
+        if now is None:
+            buckets[FILE_NOT_IN_TREE].append(dict(row, why=f"类目 {cid} 不在当前类目树里"))
+        elif not now[0]:
+            buckets[FILE_NOT_LEAF].append(dict(row, why=f"类目 {cid} 现在不是叶子"))
+        elif not _same_path(now[1], r["category_path"]) and not accept_moved:
+            buckets[FILE_MOVED].append(dict(row, why="类目还在、还是叶子,但路径与认可时不同"))
+        else:
+            moved = not _same_path(now[1], r["category_path"])
+            note = (f"所有者认可的映射文件 {ebay.approved_catmap_file().name}(认可于 "
+                    f"{ebay.APPROVED_CATMAP_DATE},数据内容 sha256 前 16 位 {approved['sha256'][:16]}),"
+                    f"文件原标「{r['label']}」"
+                    + (f";类目路径与认可时不同(认可时:{r['category_path']}),经确认后放行"
+                       if moved else ""))
+            plan.append({
+                "node": node, "category_id": cid, "category_path": now[1],
+                "confidence": ebay.CONF_HIGH,
+                "old": {k: old[k] for k in ("id", "category_id", "confidence")} if old else None,
+                "source": ebay.MAP_SRC_OWNER_FILE, "suggested_category_id": cid,
+                "suggested_confidence": r["label"], "model": None, "unchanged": False,
+                "note": note,
+            })
+            buckets[FILE_REPLACE if replacing else FILE_APPROVE].append(
+                dict(row, moved=moved, why="覆盖库里原有的映射" if replacing else ""))
+    missing = len(buckets[FILE_NOT_IN_TREE]) + len(buckets[FILE_NOT_LEAF])
+    return {"tree": tree, "plan": plan, "buckets": buckets,
+            "miss_share": missing / len(mapped) if mapped else 0.0}

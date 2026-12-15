@@ -26,7 +26,7 @@
 import logging
 
 from registry import ebay
-from services import ebay_catmap, notify_fmt
+from services import ebay_catmap, ebay_params, notify_fmt
 
 DANGEROUS = True
 
@@ -48,6 +48,8 @@ def _named(params: dict, key: str) -> str | None:
 
 def run(params: dict) -> str:
     """输入:nodes(必填)/ as / category → 输出:每个节点放行成了什么。"""
+    # `-p catgory=79654`(敲错)若被当成没给,就会改按建议里的类目放行:先拦键名。
+    ebay_params.reject_unknown(params, ("nodes", "as", "category"), WORKFLOW)
     raw = _named(params, "nodes")
     if raw is None:
         raise RuntimeError("必须用 -p nodes=节点1,节点2 逐条点名;本工作流没有「全量放行」")

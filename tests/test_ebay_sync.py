@@ -648,6 +648,29 @@ def test_a_batch_ebay_turned_away_at_account_level_is_reported_not_dropped(monke
         assert out == new_out()
 
 
+@pytest.mark.parametrize("answer,bucket", [
+    (maybe_sent(), "unconfirmed"),
+    (api_error(400, 25002), "failed"),
+    (_client.EbayRateLimited(429, [], "", "acct_a POST /x"), "failed"),
+])
+def test_a_batch_that_reached_ebay_stays_in_the_results_even_if_booking_it_fails(
+        monkeypatch, answer, bucket):
+    """整批一级的结果(不明、被拒)落账那一下若数据库出错,这一批不许从摘要里消失 ——
+    它到过 eBay,不是「没发出去」。"""
+    book = Book(monkeypatch, [row("B0A")])
+    book.answer = answer
+
+    def down(*a, **k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(ebay_listings, "call_settle", down)
+    out = new_out()
+    with pytest.raises(RuntimeError, match="db down"):
+        sync.push(ACCT, decisions((row("B0A"), obs("B0A", **OUT_OF_STOCK))), out,
+                  workflow="ebay_sync")
+    assert [d.asin for d, _why in out[bucket]] == ["B0A"]
+
+
 def test_nothing_is_reported_confirmed_if_the_bookkeeping_transaction_fails(monkeypatch):
     """落定与记登记簿在一个事务里。中途数据库出错会整批回滚 —— 此前几条不许已经报成「确认」。"""
     book = Book(monkeypatch, [row("B0A"), row("B0B")])

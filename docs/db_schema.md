@@ -1522,9 +1522,11 @@ ASIN 恢复 done 且图片成功上传后升级为 file_token；已存在 file_t
 
 **读方只有一个判据**(`services/ebay_catmap.category_for` / `category_verdicts`):
 `status='approved'` **且** `confidence='高'` **且**目标类目在 `audit.ebay_categories`
-(当前树)里仍是叶子。结论四种:可用 / 没有映射 / 映射不是高 / 目标类目已不是叶子
-(含换版后已不在树里)。库读不到、库里没有该站点的类目树,一律抛错 —— 读不到不是
+(当前树)里仍是叶子,**且**节点所在的亚马逊根类目没被排除。结论五种:可用 / 没有映射 /
+映射不是高 / 目标类目已不是叶子(含换版后已不在树里)/ 所在的亚马逊根类目不上 eBay
+(压过前四种,哪怕库里留着一条已放行的映射)。库读不到、库里没有该站点的类目树,一律抛错 —— 读不到不是
 「没有映射」。
 
 eBay 官方的美站类目结构原件另存在 `refdata/ebay_categories/`(出处见同目录
-`SOURCES.tsv`),**只给测试与离线查看用,不灌进 `audit.ebay_categories`**。
+`SOURCES.tsv`),**只给测试与离线查看用,代码不把它灌进 `audit.ebay_categories`**
+(开发用的沙箱库里手工灌过一棵版本标 `DRYRUN` 的,只为没有密钥时空跑;真环境里不该有)。

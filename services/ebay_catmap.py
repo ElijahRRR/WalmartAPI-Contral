@@ -729,8 +729,8 @@ def plan_promotion(env: str, marketplace: str, nodes: list[str], confidence: str
     """输入:环境/站点 + 点名的节点 + 目标置信度(+ 人工指定的类目)→ 输出:(计划, 拒绝 {节点: 原因}, 树版本)。
 
     只读,不写。每个节点:类目取人工指定的,否则取它最近一次「选出来了」的建议;
-    闸:根类目没被排除(`excluded_roots`)、节点认识、有类目可放、类目在当前树里且是
-    叶子。已是同一类目同一置信度的已放行行 → 计划里标 unchanged,真跑不动它。
+    闸:根类目没被排除(`excluded_roots`)、节点认识(类目主档、产品、建议、已放行映射
+    里至少有一处见过它;防的是点名时敲错)、有类目可放、类目在当前树里且是叶子。已是同一类目同一置信度的已放行行 → 计划里标 unchanged,真跑不动它。
     """
     if confidence not in ebay.CONFIDENCES:
         raise ValueError(f"置信度只能是 {'/'.join(ebay.CONFIDENCES)},给的是 {confidence!r}")
@@ -758,8 +758,10 @@ def plan_promotion(env: str, marketplace: str, nodes: list[str], confidence: str
         if n in barred:
             # 清单只定范围,不免任何闸:点了名也不放行。要改就改 registry 里的名单。
             refused[n] = f"亚马逊根类目「{barred[n]}」不上 eBay(所有者 2026-12-11)"
-        elif n not in known and s is None:
-            refused[n] = "不认识的亚马逊节点(类目主档、产品、建议里都没有)"
+        elif n not in known and s is None and n not in current:
+            # 「认识」多一条:放行表里已有这个节点的已放行映射(认可文件装进来的节点,库里的
+            # 亚马逊类目主档未必有它)。不然装进来之后想逐条改类目、降到「中」都点不动。
+            refused[n] = "不认识的亚马逊节点(类目主档、产品、建议、已放行映射里都没有)"
         elif not cid:
             why = "还没有建议" if s is None else f"建议没选出类目(状态 {s['status']})"
             refused[n] = f"{why},也没用 category= 指定"
@@ -928,6 +930,8 @@ def plan_file_promotion(env: str, marketplace: str, approved: dict, *,
                         accept_moved: bool = False) -> dict:
     """输入:环境/站点 + `read_approved_file` 的产物(+ 点名的节点、是否覆盖、是否接受路径变了的)
     → 输出:{tree, plan: [给 `promote` 的计划行], buckets: {去向: [行]}, miss_share}。只读,不写。
+    `miss_share` = 这次处理的行里,目标类目在当前树上找不到或不是叶子的比例(每一行都算,
+    与库里已经装了什么无关),给调用方判断「这棵树是不是不对」。
 
     文件里每一行有类目的映射,逐条过闸、恰好落进一个去向(`FILE_*`):
 
@@ -1033,6 +1037,8 @@ def plan_file_promotion(env: str, marketplace: str, approved: dict, *,
             })
             buckets[FILE_REPLACE if replacing else FILE_APPROVE].append(
                 dict(row, moved=moved, why="覆盖库里原有的映射" if replacing else ""))
-    missing = len(buckets[FILE_NOT_IN_TREE]) + len(buckets[FILE_NOT_LEAF])
+    # 「文件里多大比例的目标类目在这棵树上不能用」——**每一行都算**,不管它落进了哪个去向:
+    # 只数走到叶子闸的那几行的话,文件装过一遍之后这个比例就永远是 0,树坏了也拦不住。
+    missing = sum(1 for r in mapped if not (leaf.get(r["category_id"]) or (False, ""))[0])
     return {"tree": tree, "plan": plan, "buckets": buckets,
             "miss_share": missing / len(mapped) if mapped else 0.0}

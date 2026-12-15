@@ -493,6 +493,58 @@ def test_pg_a_tree_that_misses_too_much_of_the_file_stops_the_whole_run(pg, monk
 
 
 @needs_pg
+def test_pg_the_broken_tree_check_still_fires_after_the_file_has_been_loaded(pg, monkeypatch):
+    """比例按文件里每一行的目标类目算,不看库里已经装了什么:只数走到叶子闸的那几行的话,
+    文件装过一遍之后这个比例永远是 0,树坏了也拦不住。"""
+    n = pg["nid"]
+    wf.run({"execute": True})                                    # 1、2、3 装好了
+    _db(f"DELETE FROM {ebay.CATEGORIES_TABLE} WHERE env = %s AND category_id IN ('F', 'X')", pg["env"])
+    p = _plan(pg, accept_moved=True)
+    assert _nodes(p, cm.FILE_IN_PLACE_DEAD) == [n("1"), n("2")]
+    assert p["miss_share"] == pytest.approx(6 / 7)               # 只剩 B 还能用
+    with pytest.raises(RuntimeError, match="⛔ 整轮不写 —— 文件里 86% 的目标类目"):
+        wf.run({"execute": True, "path_changed": "1"})
+    assert [r[0] for r in _rows(pg)] == [n("1"), n("2"), n("3")]  # 没有新写任何一行
+
+
+@needs_pg
+def test_pg_a_refused_run_does_not_claim_it_approved_anything(pg, monkeypatch):
+    monkeypatch.setattr(ebay, "CATMAP_FILE_MAX_MISS_SHARE", 0.2)
+    with pytest.raises(RuntimeError) as e:
+        wf.run({"execute": True})
+    text = str(e.value)
+    assert "· 过了闸、但这一轮没写的 3" in text
+    assert "· 放行 " not in text and "· 将放行 " not in text
+    assert "全部按可上架" not in text and "这次放行的构成" not in text
+    assert _rows(pg) == []
+
+
+@needs_pg
+def test_pg_the_tree_time_is_labelled_for_what_it_is(pg):
+    """类目同步发现版本没变就不重拉、时间不动:摘要不能让人以为那是「刚才同步的时间」。"""
+    assert "上次整棵重拉于 " in wf.run({}) and "(北京时间)" in wf.run({})
+
+
+@needs_pg
+def test_pg_a_node_loaded_from_the_file_can_then_be_changed_point_by_point(pg):
+    """文件里的节点库里的亚马逊类目主档未必有。装进来之后想逐条换类目、降到「中」先不上,
+    逐条点名那边不能说「不认识这个节点」。"""
+    n = pg["nid"]
+    _load(pg)
+    plan, refused, ver = cm.plan_promotion(pg["env"], "EBAY_US", [n("2")], "中", None)
+    assert refused == {n("2"): "还没有建议,也没用 category= 指定"}      # 认识它了;只是没说放哪
+    plan, refused, ver = cm.plan_promotion(pg["env"], "EBAY_US", [n("2")], "中", "X")
+    assert refused == {}
+    cm.promote(pg["env"], "EBAY_US", plan, ver, "ebay_catmap_promote")
+    assert cm.category_verdicts(pg["env"], "EBAY_US", [n("2")])[n("2")][0] == ebay.CATMAP_NOT_HIGH
+    # 整份文件再跑一遍,不会把这次人工降档翻回去
+    assert _nodes(_plan(pg), cm.FILE_KEPT_LOWER) == [n("2")]
+    # 从没见过的节点照旧拦下(防点名时敲错)
+    _, refused, _ = cm.plan_promotion(pg["env"], "EBAY_US", ["typo-node"], "高", "X")
+    assert "不认识的亚马逊节点" in refused["typo-node"]
+
+
+@needs_pg
 def test_pg_a_run_that_can_load_nothing_is_a_failure_not_a_success(pg):
     n = pg["nid"]
     with pytest.raises(RuntimeError, match="⛔ 一条都装不进去"):

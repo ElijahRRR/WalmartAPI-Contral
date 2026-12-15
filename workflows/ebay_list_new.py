@@ -54,8 +54,8 @@ from collections import Counter
 
 from api.ebay import _client
 from registry import db, ebay
-from services import (ebay_accounts, ebay_admission, ebay_conform, ebay_listings, ebay_pricing,
-                      ebay_refresh, ebay_sheet, ebay_submit, notify_fmt)
+from services import (ebay_accounts, ebay_admission, ebay_conform, ebay_listings, ebay_params,
+                      ebay_pricing, ebay_refresh, ebay_sheet, ebay_submit, notify_fmt)
 
 DANGEROUS = True
 
@@ -433,6 +433,7 @@ def _account_rows(name: str, r: dict) -> list[str]:
 
 def run(params: dict) -> str:
     """输入:可选 account / limit → 输出:每个账号发布了几条、哪些结果不明或被拒、各行不上的原因。"""
+    ebay_params.reject_unknown(params, ("account", "limit", "gap_wait"), WORKFLOW)
     only = _named(params, "account")
     limit = _limit(params)
     gap_wait = _gap_wait(params)

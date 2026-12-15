@@ -270,21 +270,23 @@ def _push_batch(account: dict, batch: list[Decision], out: dict, workflow: str) 
         rows = inventory.bulk_update_price_quantity(account, requests)
     except Exception as err:                            # noqa: BLE001 逐类处置,归类同上架
         kind = ebay_submit.classify(err)
+        # 先把这一批写进结果、再落账:落账那一下若失败(数据库出错),这一批也不许从摘要里
+        # 消失 —— 它已经到过 eBay 了,不是「没发出去」。
         if kind == "unknown":
             logger.warning("eBay 改价改库存一批 %d 条结果不明:%s", len(batch), err)
+            out["unconfirmed"] += [(d, "整批结果不明") for d in batch]
             _settle_all(ids, ebay.CALL_UNCONFIRMED, settled_by="no_response",
                         basis=f"发出后没拿到可读的响应:{err}")
-            out["unconfirmed"] += [(d, "整批结果不明") for d in batch]
             return False
         http, error_ids = getattr(err, "status", None), getattr(err, "error_ids", None)
         # 连不上、或被本仓自己的配额计数拦下:请求没出去,不算发出过(不占修订次数)。
         unsent = kind == "not_sent" or isinstance(err, _client.EbayQuotaError)
-        _settle_all(ids, ebay.CALL_FAILED, settled_by="not_sent" if unsent else "response",
-                    basis=str(err), http_status=http, error_ids=error_ids)
         if not unsent:
             # 到了 eBay、被它整批挡回来的(限流、授权失效、账号级错误码):这一批算试过了,
             # 要出现在结果里 —— 它们已经记进修订次数,下一轮也会照目标值再发。
             out["failed"] += [(d, f"整批被 eBay 拒绝:{err}"[:300]) for d in batch]
+        _settle_all(ids, ebay.CALL_FAILED, settled_by="not_sent" if unsent else "response",
+                    basis=str(err), http_status=http, error_ids=error_ids)
         if kind in ("not_sent", "account"):
             raise ebay_submit.AccountStop(str(err)[:300]) from err
         return False

@@ -7,7 +7,7 @@
   python cli.py ebay_catmap_promote_file -p nodes=3736081 -p overwrite=1
                                                               # 点名:按文件覆盖库里原有的那一条
 
-**它是干什么的。** 所有者 2026-12-15 逐表核对并认可了 `docs/ebay_catmap_full.tsv`(15,776 个
+**它是干什么的。** 所有者 2026-12-15 查看后认可了 `docs/ebay_catmap_full.tsv`(15,776 个
 亚马逊类目各对一个 eBay 类目)。但上架不读这个文件,它只查数据库里「已放行」的映射;
 那张表不装进去,每个产品上架时都会被拦在「类目没有映射」。逐条点名的
 `ebay_catmap_promote` 一次只能放几个,15,765 条点不过来 —— 这条工作流一次把整份文件装进去。
@@ -31,7 +31,8 @@
     覆盖某一条,点名并明说:`-p nodes=<节点> -p overwrite=1`。
 
 库里没有这个环境的类目树 → 整轮报错(读不到不是没有);文件里这么多目标类目在树上
-找不到或不是叶子、超过两成 → 整轮不写(多半是树不对:同步残缺,或连错了环境)。
+找不到或不是叶子、超过两成 → 整轮不写(多半是树不对:同步残缺,或连错了环境)。这个比例
+按文件里每一行算,与库里已经装了多少无关;点名(`nodes`)的小批量不受它管。
 
 参数(都是可选):
   · `-p nodes=a,b`:只处理点名的节点。空值报错;有节点不在文件里、或文件里没给它类目,
@@ -50,7 +51,7 @@ import logging
 from collections import Counter
 
 from registry import ebay
-from services import ebay_catmap, notify_fmt
+from services import ebay_catmap, ebay_params, notify_fmt
 
 DANGEROUS = True
 
@@ -133,6 +134,8 @@ def _write_report(env: str, buckets: dict) -> str:
 
 def run(params: dict) -> str:
     """输入:可选 nodes / overwrite / path_changed → 输出:放行了多少条、哪些没放、各是为什么。"""
+    # `-p node=123`(少个 s)若被当成没给,就是整份文件真跑:先拦键名。
+    ebay_params.reject_unknown(params, ("nodes", "overwrite", "path_changed"), WORKFLOW)
     raw = _named(params, "nodes")
     nodes = None
     if raw is not None:
@@ -166,8 +169,10 @@ def run(params: dict) -> str:
     fetched = tree.get("fetched_at")
     metrics = [
         ("环境 / 站点", f"{env} {mkt}"),
+        # 这个时间是「上次把整棵树重新拉下来」的时刻:类目同步发现版本没变就不重拉,时间不动。
         ("类目树", f"版本 {tree['tree_version']},{tree['leaf_count']} 个叶子"
-                   + (f",同步于 {fetched:%Y-%m-%d %H:%M}" if fetched else "")),
+                   + (f",上次整棵重拉于 {fetched.astimezone(ebay.CN_TZ):%Y-%m-%d %H:%M}(北京时间)"
+                      if fetched else "")),
         ("映射文件", f"{ebay.approved_catmap_file().name},内容与所有者认可的那一版一致"
                      f"(sha256 前 16 位 {approved['sha256'][:16]},{len(approved['rows'])} 行)"),
         ("将放行" if not execute else "放行", len(writing)),
@@ -200,16 +205,22 @@ def run(params: dict) -> str:
         return notify_fmt.summary(notify_fmt.head(NAME, gist), metrics=metrics, notes=notes,
                                   sections=sections, warns=warns, tail=tail)
 
+    def refuse(gist: str) -> RuntimeError:
+        """整轮不写时的摘要:不许还挂着「放行 N」「全部按可上架写入」——那是没发生的事。"""
+        metrics[-1] = ("过了闸、但这一轮没写的", len(writing))
+        sections[0] = ("这次放行的构成", [])
+        return RuntimeError(text(gist))
+
     trouble = "" if not (skipped or dead) else f";⚠ 没放 {skipped} 条" + (
         f"、已失效 {dead} 条" if dead else "")
     # 两种「不该报成功」的情形:类目树看着不对;什么都装不进去。
     if nodes is None and p["miss_share"] > ebay.CATMAP_FILE_MAX_MISS_SHARE:
-        raise RuntimeError(text(
+        raise refuse(
             f"{prefix}{env} {mkt}:⛔ 整轮不写 —— 文件里 {p['miss_share']:.0%} 的目标类目在库里的"
             f"类目树上找不到或不是叶子(上限 {ebay.CATMAP_FILE_MAX_MISS_SHARE:.0%})。多半是树不对:"
-            "同步残缺,或连错了环境(看上面的「环境 / 站点」与「类目树」),先 ebay_taxonomy_sync"))
+            "同步残缺,或连错了环境(看下面的「环境 / 站点」与「类目树」),先 ebay_taxonomy_sync")
     if not writing and not n[ebay_catmap.FILE_IN_PLACE] and (skipped or dead):
-        raise RuntimeError(text(f"{prefix}{env} {mkt}:⛔ 一条都装不进去{trouble}"))
+        raise refuse(f"{prefix}{env} {mkt}:⛔ 一条都装不进去{trouble}")
 
     if not execute:
         return text(f"{prefix}{env} {mkt}:将放行 {len(writing)} 条为可上架{trouble}"

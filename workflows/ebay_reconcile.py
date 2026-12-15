@@ -26,7 +26,7 @@
 import logging
 
 from registry import db, ebay
-from services import ebay_accounts, ebay_sheet, ebay_submit, notify_fmt
+from services import ebay_accounts, ebay_params, ebay_sheet, ebay_submit, notify_fmt
 
 DANGEROUS = True
 
@@ -37,6 +37,7 @@ NAME = "eBay 对账"
 
 def run(params: dict) -> str:
     """输入:可选 account → 输出:每个账号已达 / 未达 / 读不到 各几条,逐条说明。"""
+    ebay_params.reject_unknown(params, ("account",), "ebay_reconcile")
     if "account" in params and not str(params["account"]).strip():
         raise RuntimeError("参数 account 是空的(命令行里的变量没展开?)。拒绝退化成全部账号。")
     only = str(params["account"]).strip() if params.get("account") else None

@@ -1,7 +1,7 @@
 """「eBay 上架表」的读写(registry.ebay.LISTING_SHEET;设计 docs/ebay_design.md §6.1)。
 
 这张表是上架的入口:「店铺」「ASIN」两列由人填,一行 = 让这个 eBay 账号上这个产品;
-其余列由程序回写。做法与沃尔玛上架表同一套:
+其余列由程序回写(上架、对账、同步收尾时都回写)。做法与沃尔玛上架表同一套:
 
   · **列按表头名定位**(`services/sheet_layout`),源码里没有写死的列字母。表头缺失
     或重复 → 整轮拒绝读写,宁可不跑也不写错列。
@@ -24,7 +24,7 @@ HeaderMismatch = sheet_layout.HeaderMismatch
 
 #: 程序回写的列,也是回写时的先后:SKU 最先、「是否上架」最后 —— 写入跨多个请求而
 #: 中途失败时,最多留下「有码还没标上架」的行,不会出现「标了上架却没有码」。
-MACHINE_FIELDS = ("sku", "category", "price", "listing_id", "list_date",
+MACHINE_FIELDS = ("sku", "category", "price", "qty", "listing_id", "list_date", "synced_at",
                   "not_listed_reason", "listed")
 
 UNKNOWN_REASON = "有提交结果不明,先跑 ebay_reconcile"
@@ -88,14 +88,20 @@ def _price_text(value) -> str:
     return "" if value is None else f"{float(value):.2f}"
 
 
+def _time_text(value) -> str:
+    """时刻 → 北京时间「年-月-日 时:分」;没有回空串。"""
+    return value.astimezone(ebay.CN_TZ).strftime("%Y-%m-%d %H:%M") if value else ""
+
+
 def desired(row: dict, listing: dict | None, in_flight: bool, reason: str | None) -> dict:
     """输入:表上一行 + 它在登记簿里的行(本店铺名下的;没有为 None)+ 是否在途 +
     本轮给的原因(没有为 None)→ 输出:{字段: 应该是什么}(只含本函数说得出的列)。
 
     没有登记行:只有本轮给了原因才动「未上架理由」,别的列不碰(可能是人手工标的)。
-    有登记行:码、类目、价格跟登记簿;已发布 → Yes + 编号 + 日期、清掉理由;
-    在途 → Unknown;被拒 → 理由取登记簿里 eBay 的原话;其余(占了位还没发完)→
-    本轮给了原因就写,没给就不动。
+    有登记行:码、类目跟登记簿;价格、数量是 **eBay 最近一次确认收下的值**(同步改价、
+    清零、回补成功后跟着变),「最近同步时间」是那次确认的时刻 —— 同步核对过、但值没变
+    的行,这一格不动;已发布 → Yes + 编号 + 日期、清掉理由;在途 → Unknown;被拒 →
+    理由取登记簿里 eBay 的原话;其余(占了位还没发完)→ 本轮给了原因就写,没给就不动。
     """
     out: dict = {}
     if listing is None:
@@ -106,6 +112,10 @@ def desired(row: dict, listing: dict | None, in_flight: bool, reason: str | None
     out["category"] = str(listing.get("category_id") or "")
     if listing.get("sent_price") is not None:
         out["price"] = _price_text(listing["sent_price"])
+    if listing.get("sent_qty") is not None:
+        out["qty"] = str(listing["sent_qty"])
+    if listing.get("sent_at") is not None:
+        out["synced_at"] = _time_text(listing["sent_at"])
     status = listing["status"]
     if status == ebay.LISTING_PUBLISHED:
         published = listing.get("published_at")
@@ -125,7 +135,7 @@ def desired(row: dict, listing: dict | None, in_flight: bool, reason: str | None
 
 
 def _same(field: str, have: str, want: str) -> bool:
-    if field == "price":
+    if field in ("price", "qty"):
         try:
             return float(have) == float(want)       # 表里显示 19.9、库里是 19.90,不算变化
         except ValueError:

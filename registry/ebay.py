@@ -137,8 +137,18 @@ LISTING_QTY = 5                   # D9:有货时每条刊登放 5 件
 ACCOUNT_CAPACITY_DEFAULT = 1000   # D8:每账号刊登容量(飞书账号表可逐账号改)
 MAX_ATTEMPTS = 3                  # 同一条刊登可重试的失败最多试几次
 PRICE_MIN_DELTA = 0.01            # 同步:价格差不足 1 分不发
-BULK_MAX = 25                     # 批量改价改库存一次最多几条(官方上限)
-REVISE_PER_DAY = 250              # 官方:每条 listing 每自然日最多修订次数
+# 批量改价改库存一次最多几条。官方规范(bulkUpdatePriceQuantity)自己两处说法不一:
+# 接口说明写「一次只能改一个 SKU、它名下最多 25 个报价」,请求字段说明写「最多 25 个
+# 商品」。先按 25 个商品切;真账号上若整批被拒,用 `ebay_sync -p batch=1` 退到一次一个
+# 商品,结果抄回设计 §十一 第 10 项。
+BULK_MAX = 25
+# 官方规范同一处:"Each listing can be revised up to 250 times in one calendar day"。
+REVISE_PER_DAY = 250
+# 本仓实际执行的值:官方的 80%(与主力接口配额同一个比例)。「自然日」按哪个时区算
+# 规范没写,所以按**最近 24 小时**滚动计数 —— 任何时区的一个自然日都装在某个 24 小时
+# 窗口里,滚动窗口不超,自然日就不会超。
+REVISE_PER_DAY_CAP = 200
+REVISE_WINDOW_HOURS = 24
 
 # ── SKU ──────────────────────────────────────────────────────────────
 #
@@ -182,7 +192,12 @@ CALL_PENDING = "pending"           # 已落账;post_started_at 为空 = 确定�
 CALL_SUCCESS = "success"
 CALL_FAILED = "failed"             # eBay 明确拒绝
 CALL_NO_VERDICT = "no_verdict"     # 对账也读不到,等人看
-CALL_STATUSES = (CALL_PENDING, CALL_SUCCESS, CALL_FAILED, CALL_NO_VERDICT)
+# 发出去了、没拿到这一条的明确结果,**且不需要对账** —— 只用于改价改库存
+# (STEP_PRICE_QTY):那个接口设的是绝对值,重发无害,所以不占着「在途」等人查,
+# 而是落定成「未确认」;下一轮同步对这条不比差异、照目标值再发一次(设计 §7.4)。
+# 上架三步的结果不明**不许**用它:那三步重发有害,要保持未落定、等对账。
+CALL_UNCONFIRMED = "unconfirmed"
+CALL_STATUSES = (CALL_PENDING, CALL_SUCCESS, CALL_FAILED, CALL_NO_VERDICT, CALL_UNCONFIRMED)
 # 未落定 = 「还在途」;判据的唯一出处(设计 §6.4),SQL 与代码都引用它。
 CALL_OPEN_STATUSES = (CALL_PENDING, CALL_NO_VERDICT)
 
@@ -433,6 +448,7 @@ ADMISSION_OVERSAMPLE = 5
 RECONCILE_CONFIRM_SECONDS = 5
 # 一个账号连续这么多条提交结果不明,本轮就停掉它:结果不明的提交占着位、占着 UPC 且
 # 不许回收,出口或 eBay 有问题时接着发只会越积越多。本仓自己的运行参数。
+# 同步也用它:连续这么多**批**改价改库存整批没成(结果不明或 eBay 报系统错),停掉该账号。
 UNKNOWN_STREAK_STOP = 3
 
 # ── 账号开通(设计 §二 ebay_bootstrap_account;2026-12-10 加)─────────────
@@ -480,17 +496,19 @@ LISTING_SHEET = Spreadsheet(
     name="eBay 上架表",
     token=os.environ.get("FEISHU_EBAY_SHEET_TOKEN", ""),
     sheet_id=os.environ.get("FEISHU_EBAY_LISTING_SHEET_ID", ""),
-    columns=("store", "asin", "sku", "category", "price", "listed", "listing_id",
-             "list_date", "not_listed_reason"),
+    columns=("store", "asin", "sku", "category", "price", "qty", "listed", "listing_id",
+             "list_date", "synced_at", "not_listed_reason"),
     headers={
         "store": "店铺",                    # 人填:eBay 账号表里的「账号」
         "asin": "ASIN",                     # 人填
         "sku": "SKU",                       # 以下程序回写
         "category": "eBay类目",
-        "price": "eBay价格",
+        "price": "eBay价格",                # eBay 最近一次确认收下的价格
+        "qty": "eBay数量",                  # eBay 最近一次确认收下的数量(5 = 在售,0 = 缺货)
         "listed": "是否上架",
         "listing_id": "eBay编号",
         "list_date": "上架日期",
+        "synced_at": "最近同步时间",        # 上面两个值最近一次被 eBay 确认的时刻(北京时间)
         "not_listed_reason": "未上架理由",
     },
 )
@@ -515,3 +533,8 @@ SCRAPE_TIMEOUT_HOURS = 24          # 台账里超过这么久没采完的批次�
 # (各处 SQL 里直接写的字面量),这里登记一份,tests/test_ebay_admission.py 拿它与
 # 候选池 SQL 对表,那边改了写法会变红。
 AUDIT_APPROVED = "approved"
+# 审核**否决**的写法。同步只在这个值上把在架品清零(设计 E6)。⚠ `pending` 不是否决:
+# 沃尔玛侧的摄取在产品慢变字段变了时会把 approved 自动翻回 pending(等重审,见
+# services/product_ingest 的 upsert),而眼下的审核调度不覆盖只在 eBay 上架的产品 ——
+# 把 pending 也当撤销,亚马逊页面一改字,eBay 上的刊登就会被清零且没人重审。
+AUDIT_REJECTED = "rejected"

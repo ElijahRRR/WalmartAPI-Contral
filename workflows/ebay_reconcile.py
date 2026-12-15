@@ -15,6 +15,8 @@
     留到下一轮对账或等人看。读不到不等于没有。
 
 另:请求发出之前进程就中断的(流水里没有「请求发出」的时刻),确定没发出,直接落失败。
+改价改库存(`ebay_sync`)发出后没落定的**不反查**:那个接口设的是绝对值,记成「未确认」,
+下一轮 `ebay_sync` 照目标值再发一次即可。
 
 只读 eBay,不补交任何东西。写库只写两处:流水的结论、登记簿的推进。收尾时按登记簿
 的现状回写「eBay 上架表」:查清楚的行,表上的 Unknown 变成 Yes 或清掉。
@@ -45,7 +47,7 @@ def run(params: dict) -> str:
     warns = [f"⚠ {note}"] if note else []
     skipped_rows = [f"{n}:{why}" for n, why in sorted(skipped.items())]
 
-    total = {"reached": 0, "not_reached": 0, "unreadable": 0, "not_sent": 0}
+    total = {"reached": 0, "not_reached": 0, "unreadable": 0, "not_sent": 0, "resend": 0}
     sections, failed = [], []
     for a in accounts:
         try:
@@ -56,7 +58,7 @@ def run(params: dict) -> str:
             sections.append((a["name"], [f"⚠ 对账出错({ebay_accounts.diagnose(e)}):{e}"[:400]]))
             continue
         for k in total:
-            total[k] += out[k]
+            total[k] += out.get(k, 0)
         sections.append((a["name"], out["rows"]))
 
     # 回写上架表。表没登记或写不上不算对账失败(库里已经落定),但要说出来。
@@ -86,7 +88,8 @@ def run(params: dict) -> str:
         metrics=[("账号", len(accounts)), ("未落定的提交", open_before)],
         notes=[("已达(收编)", total["reached"]), ("未达(下轮上架重走这一步)", total["not_reached"]),
                ("读不到(无结论,不补交)", total["unreadable"]),
-               ("请求没发出", total["not_sent"]), ("回写表格行数", written)],
+               ("请求没发出", total["not_sent"]),
+               ("改价改库存未确认(下轮同步再发)", total["resend"]), ("回写表格行数", written)],
         sections=sections + [("没对账的账号", skipped_rows)],
         warns=warns,
         tail="未达的那几条:python cli.py ebay_list_new 会接着走"

@@ -2352,7 +2352,7 @@ CREATE TABLE IF NOT EXISTS ops.ebay_calls (
     account         text NOT NULL,
     sku             text NOT NULL,
     step            text NOT NULL,          -- item_put / offer_create / offer_publish / price_qty
-    status          text NOT NULL DEFAULT 'pending',
+    status          text NOT NULL DEFAULT 'pending',  -- pending / success / failed / no_verdict / unconfirmed(只用于 price_qty)
     batch_id        text,                   -- 批量调用同批同值
     target          jsonb,                  -- 这次要送达的值(price_qty:价格与数量)
     workflow        text,
@@ -2362,7 +2362,7 @@ CREATE TABLE IF NOT EXISTS ops.ebay_calls (
     http_status     integer,
     error_ids       text[],                 -- eBay 错误码
     raw             jsonb,                  -- eBay 响应原文(截断)
-    settled_by      text,                   -- response / reconcile / manual
+    settled_by      text,                   -- response / not_sent / reconcile / manual / no_response
     close_basis     text                    -- 落定的事实依据(人话)
 );
 CREATE INDEX IF NOT EXISTS ebay_calls_sku_idx ON ops.ebay_calls (sku, id DESC);

@@ -1456,7 +1456,9 @@ ASIN 恢复 done 且图片成功上传后升级为 file_token；已存在 file_t
   全平台同时只有一行,换账号也撞。**被 eBay 拒绝(`rejected`)的行照样占着**:
   同一个产品不会被换个账号自动再试,要重上由人工释放。
 - **进度与已发送值**:`status`、`offer_id`、`listing_id`,以及最近一次**确认送达**
-  的 `sent_price` / `sent_qty`(同步工作流拿它算差异)。
+  的 `sent_price` / `sent_qty` 与那次确认的时刻 `sent_at`。`ebay_sync` 拿它算差异,
+  eBay 确认收下之后才写、只写那次发了的那一项(`ebay_listings.confirm_sent`);
+  上架表的「eBay价格」「eBay数量」「最近同步时间」三列是它们的投影。
 
 `status` 只有确认过的阶段:`reserved → item_ok → offer_ok → published`,外加
 `rejected`(终态)与 `released`(只有人工命令能写)。**「结果不明」不是这里的
@@ -1476,9 +1478,22 @@ ASIN 恢复 done 且图片成功上传后升级为 file_token；已存在 file_t
 | `pending` 且 `post_started_at` 有值 | 发出去了没拿到响应,**结果不明** | 不许重发,等对账 |
 | `success` / `failed` | eBay 给了结论(`failed` 留错误码与原文) | — |
 | `no_verdict` | 对账也读不到 | 不许重发,等人看 |
+| `unconfirmed` | **只用于改价改库存(`step='price_qty'`)**:发出去了,没拿到这一条的明确结果 | 不需要对账(那个接口设的是绝对值);下一轮 `ebay_sync` 照目标值再发 |
 
 「还在途吗」只有一个判据:该 SKU 有 `pending` / `no_verdict` 的流水行
 (`registry.ebay.CALL_OPEN_STATUSES`)。首次落定即定稿,落定的 UPDATE 带旧状态条件。
+`unconfirmed` 是落定了的,不算在途。
+
+`settled_by` 记这行是怎么落定的:`response`(当场拿到 eBay 的答复)/ `not_sent`
+(请求确定没发出)/ `reconcile`(对账反查)/ `manual`(人工)/ `no_response`
+(发出后没拿到这一条的结果,只配 `unconfirmed`)。
+
+**改价改库存的流水**(`step='price_qty'`,`ebay_sync` 写):一次请求带多条,同批的行
+同一个 `batch_id`、在一个事务里落 pending。`target` 记这次要送达的值,**只写这次发了的
+项**(`price` 和/或 `qty`,另有 `offer_id`)。同步靠这张表回答两个问题
+(`ebay_listings.syncable`):① 某条刊登的价格 / 数量最近一次发出去有没有得到确认 ——
+最近一条带这一项、发出过(`post_started_at` 有值且不是 `not_sent`)的行不是 `success`,
+这一项下一轮就不比差异、照目标值再发;② 最近 24 小时发出过几次(官方有每日修订上限)。
 
 ### 类目树与类目属性(audit schema)
 

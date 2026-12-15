@@ -114,8 +114,8 @@ class FakeSheet:
     每行是 {表头文字: 值}。写入按 A1 范围落到格子里,`writes` 记下每次写的范围。
     """
 
-    HEADER = ("店铺", "ASIN", "SKU", "eBay类目", "eBay价格", "是否上架", "eBay编号",
-              "上架日期", "未上架理由")
+    HEADER = ("店铺", "ASIN", "SKU", "eBay类目", "eBay价格", "eBay数量", "是否上架", "eBay编号",
+              "上架日期", "最近同步时间", "未上架理由")
 
     def __init__(self, monkeypatch, rows=(), header=None, registered=True):
         import dataclasses

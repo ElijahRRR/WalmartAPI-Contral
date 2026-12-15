@@ -105,8 +105,15 @@ def test_capacity_statuses_are_the_live_stages_only():
 
 
 def test_open_calls_are_exactly_the_unsettled_ones():
+    """「未确认」是落定了的:改价改库存设的是绝对值,不占着在途等人查(设计 §7.4)。"""
     assert set(ebay.CALL_OPEN_STATUSES) == \
-        set(ebay.CALL_STATUSES) - {ebay.CALL_SUCCESS, ebay.CALL_FAILED}
+        set(ebay.CALL_STATUSES) - {ebay.CALL_SUCCESS, ebay.CALL_FAILED, ebay.CALL_UNCONFIRMED}
+
+
+def test_the_revision_cap_stays_below_the_official_daily_limit():
+    """官方:每条 listing 每自然日最多修订 250 次(数字与原文由 tests/test_ebay_sync.py 对规范原件)。"""
+    assert 0 < ebay.REVISE_PER_DAY_CAP < ebay.REVISE_PER_DAY == 250
+    assert ebay.REVISE_WINDOW_HOURS == 24       # 滚动 24 小时盖得住任何时区的一个自然日
 
 
 def test_owner_decisions_are_the_registered_values():

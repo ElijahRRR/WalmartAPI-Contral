@@ -12,6 +12,9 @@
   · 「还在途吗」只有一个判据:`IN_FLIGHT`。
   · UPC 只经池自己的三个函数;去向只有三种:发布成功标已用、还没发出过就失败
     则回收、其余一律不回收。
+  · `sent_price` / `sent_qty` 只在 eBay **确认收下**之后写(`confirm_sent`)。改价改库存
+    没得到确认的那一项,登记簿的值不动,账记在流水里:`syncable` 据此告诉同步
+    「这一项下一轮不比差异、照目标值再发」。
 """
 
 import json
@@ -125,7 +128,7 @@ def reserve(conn, account: dict, candidate: dict, workflow: str) -> tuple[dict |
 
 _COLS = ("sku", "env", "account", "marketplace_id", "asin", "upc", "brand_key", "category_id",
          "status", "offer_id", "listing_id", "payload_sig", "attempts", "sent_price", "sent_qty",
-         "published_at", "last_error")
+         "sent_at", "published_at", "last_error")
 _SELECT = "SELECT " + ", ".join(f"l.{c}" for c in _COLS) + f" FROM {ebay.LISTINGS_TABLE} l"
 
 
@@ -202,6 +205,49 @@ def for_asins(conn, env: str, asins: list[str]) -> dict[str, dict]:
         cur.execute(f"{_SELECT} WHERE l.env = %s AND l.asin = ANY(%s) "
                     f"AND l.status <> '{ebay.LISTING_RELEASED}'", (env, list(asins)))
         return {row["asin"]: row for row in _rows(cur)}
+
+
+# 「可能已经到了 eBay 的改价改库存调用」:请求发出过,且不是事后确定没发出的。
+_SYNC_CALLS = (f"FROM {ebay.CALLS_TABLE} c WHERE c.sku = l.sku "
+               f"AND c.step = '{ebay.STEP_PRICE_QTY}' AND c.post_started_at IS NOT NULL "
+               "AND c.settled_by IS DISTINCT FROM 'not_sent'")
+_SQL_SYNCABLE = f"""
+SELECT l.sku, l.asin, l.offer_id, l.listing_id, l.sent_price, l.sent_qty, l.sent_at,
+       {IN_FLIGHT} AS in_flight,
+       (SELECT c.status {_SYNC_CALLS} AND c.target ->> 'price' IS NOT NULL
+        ORDER BY c.id DESC LIMIT 1) AS last_price_call,
+       (SELECT c.status {_SYNC_CALLS} AND c.target ->> 'qty' IS NOT NULL
+        ORDER BY c.id DESC LIMIT 1) AS last_qty_call,
+       (SELECT count(*) {_SYNC_CALLS}
+        AND c.post_started_at >= now() - make_interval(hours => %s::int)) AS revisions
+FROM {ebay.LISTINGS_TABLE} l
+WHERE l.env = %s AND l.account = %s AND l.status = '{ebay.LISTING_PUBLISHED}'
+ORDER BY l.published_at, l.sku
+"""
+_SYNC_COLS = ("sku", "asin", "offer_id", "listing_id", "sent_price", "sent_qty", "sent_at",
+              "in_flight", "last_price_call", "last_qty_call", "revisions")
+
+
+def syncable(conn, env: str, account: str) -> list[dict]:
+    """输入:环境 + 账号 → 输出:该账号全部已发布的登记行(按发布先后),每行另带四项同步用的账:
+
+      · `in_flight`:还有没落定的写调用(同步不碰它);
+      · `price_unconfirmed` / `qty_unconfirmed`:最近一次**发出过**这一项的改价改库存
+        没得到 eBay 确认(被拒、结果不明)。此时登记簿里这一项的值未必还是 eBay 上的值
+        —— 同步对它不比差异,照目标值再发(设的是绝对值,重发无害);
+      · `revisions`:最近 `REVISE_WINDOW_HOURS` 小时里发出过几次改价改库存(官方有每日上限)。
+
+    确定没发出的调用(`settled_by = 'not_sent'`)不算数:它没到 eBay,既没改动什么,
+    也不占修订次数。
+    """
+    with conn.cursor() as cur:
+        cur.execute(_SQL_SYNCABLE, (ebay.REVISE_WINDOW_HOURS, env, account))
+        rows = [dict(zip(_SYNC_COLS, row)) for row in cur.fetchall()]
+    for row in rows:
+        for field in ("price", "qty"):
+            last = row.pop(f"last_{field}_call")
+            row[f"{field}_unconfirmed"] = last is not None and last != ebay.CALL_SUCCESS
+    return rows
 
 
 def error_text(last_error) -> str:
@@ -286,12 +332,24 @@ def note_failure(conn, sku: str, error: dict) -> int:
     return row[0] if row else 0
 
 
-def confirm_sent(conn, sku: str, price, qty: int) -> bool:
-    """输入:SKU + 价格 + 数量 → 输出:是否记上。只在 eBay **确认收下**这组值之后调。"""
+def confirm_sent(conn, sku: str, price=None, qty: int | None = None) -> bool:
+    """输入:SKU + 这次 eBay 确认收下的价格和/或数量 → 输出:是否记上。
+
+    只在 eBay **确认收下**之后调。只写这次发了的那一项:没发的项(None)保持原值 ——
+    只改了数量的那次,不许顺手把价格那一格也盖一遍。只动已发布的行。
+    """
+    if price is None and qty is None:
+        raise ValueError(f"confirm_sent({sku}):价格和数量至少要有一项")
+    sets, params = ["sent_at = now()", "updated_at = now()"], []
+    if price is not None:
+        sets.append("sent_price = %s")
+        params.append(price)
+    if qty is not None:
+        sets.append("sent_qty = %s")
+        params.append(qty)
     with conn.cursor() as cur:
-        cur.execute(f"UPDATE {ebay.LISTINGS_TABLE} SET sent_price = %s, sent_qty = %s, "
-                    "sent_at = now(), updated_at = now() WHERE sku = %s AND status = %s",
-                    (price, qty, sku, ebay.LISTING_PUBLISHED))
+        cur.execute(f"UPDATE {ebay.LISTINGS_TABLE} SET {', '.join(sets)} "
+                    "WHERE sku = %s AND status = %s", (*params, sku, ebay.LISTING_PUBLISHED))
         return cur.rowcount == 1
 
 
@@ -312,6 +370,27 @@ def call_begin(account: dict, sku: str, step: str, *, target: dict | None = None
                      json.dumps(target, ensure_ascii=False) if target is not None else None,
                      workflow))
         return cur.fetchone()[0]
+
+
+def calls_begin(account: dict, items: list[tuple[str, dict]], step: str, *, workflow: str,
+                batch_id: str) -> list[int]:
+    """输入:账号 dict + [(SKU, 这次要送达的值)] + 步骤 + 批次号 → 输出:流水 id(与输入同序)。
+
+    `call_begin` 的批量版,给一次请求带多条的接口(改价改库存)用:同一批的流水在
+    **一个事务里**落 pending 并立即提交,同批同一个 `batch_id`。要么整批有账,要么整批
+    没有 —— 不会出现「请求里带了 25 条,账上只有 20 条」。
+    """
+    assert step in ebay.STEPS, step
+    ids = []
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        for sku, target in items:
+            cur.execute(f"INSERT INTO {ebay.CALLS_TABLE} "
+                        "(env, account, sku, step, status, batch_id, target, workflow) "
+                        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+                        (account["env"], account["name"], sku, step, ebay.CALL_PENDING, batch_id,
+                         json.dumps(target, ensure_ascii=False), workflow))
+            ids.append(cur.fetchone()[0])
+    return ids
 
 
 def call_started(call_ids: list[int]) -> int:
@@ -344,6 +423,25 @@ def close_unsent(conn, env: str, account: str) -> list[tuple[str, str]]:
         return [(sku, step) for sku, step in cur.fetchall()]
 
 
+def close_unconfirmed(conn, env: str, account: str) -> list[str]:
+    """输入:环境 + 账号 → 输出:[SKU],这些刊登发出后没落定的改价改库存被落定成了「未确认」。
+
+    改价改库存发出去之后进程断了(或响应没等到)留下的流水:eBay 可能收下了、也可能
+    没有。这个接口设的是绝对值,**不需要反查**(设计 §7.4):落成 `unconfirmed`,这条
+    刊登不再算在途,下一轮同步对它不比差异、照目标值再发。同步开头与对账共用这一份。
+    只动改价改库存这一步;上架三步的结果不明不归这里管(它们要保持未落定、等对账)。
+    """
+    opens = ", ".join(repr(s) for s in ebay.CALL_OPEN_STATUSES)
+    with conn.cursor() as cur:
+        cur.execute(f"UPDATE {ebay.CALLS_TABLE} SET status = %s, finished_at = now(), "
+                    "settled_by = 'no_response', "
+                    "close_basis = '改价改库存发出后没拿到结果;设的是绝对值,不反查,下一轮照目标值再发' "
+                    f"WHERE env = %s AND account = %s AND step = %s AND status IN ({opens}) "
+                    "AND post_started_at IS NOT NULL RETURNING sku",
+                    (ebay.CALL_UNCONFIRMED, env, account, ebay.STEP_PRICE_QTY))
+        return sorted({row[0] for row in cur.fetchall()})
+
+
 def call_settle(conn, call_id: int, status: str, *, settled_by: str, close_basis: str,
                 http_status: int | None = None, error_ids: list[str] | None = None,
                 raw=None, from_status: str = ebay.CALL_PENDING) -> bool:
@@ -353,7 +451,8 @@ def call_settle(conn, call_id: int, status: str, *, settled_by: str, close_basis
     pending;对账把 no_verdict 翻成有结论时显式传 no_verdict(读不到可以被后来
     读到翻过来,读到了不许被后来读不到抹掉)。
     `settled_by`:response(当场拿到响应)/ not_sent(请求确定没发出)/
-    reconcile(对账反查)/ manual(人工)。
+    reconcile(对账反查)/ manual(人工)/ no_response(发出后没拿到这一条的结果,
+    只配 `unconfirmed` 用)。
     """
     assert status in ebay.CALL_STATUSES and status != ebay.CALL_PENDING, status
     assert from_status in ebay.CALL_OPEN_STATUSES, from_status

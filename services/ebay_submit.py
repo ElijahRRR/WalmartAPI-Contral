@@ -279,29 +279,39 @@ _LOOKUPS = {
 
 
 def reconcile(account: dict, *, write: bool = True) -> dict:
-    """输入:账号 dict → 输出:{reached, not_reached, unreadable, not_sent, rows: [逐条说明]}。
+    """输入:账号 dict → 输出:{reached, not_reached, unreadable, not_sent, resend, rows: [逐条说明]}。
 
     把这个账号所有没落定的流水查清楚:
       · 请求发出前进程就断了(没有 post_started_at):确定没发出,落 failed / not_sent;
+      · 改价改库存发出后没落定的:**不反查**,落 unconfirmed(`resend` 计数)。那个接口
+        设的是绝对值,下一轮 `ebay_sync` 照目标值再发一次即可(设计 §7.4);
       · 已达:收编,落 success 并把登记簿推进一步(补上 offerId / listingId);
       · 未达(隔几秒确认两次):落 failed,登记簿不动 —— 下一轮上架按原方法再走这一步;
       · 读不到 / 读不全 / 查到多个报价:落(或保持)no_verdict,不补交,等人看。
     只读 eBay。`write=False` 时连库也不写,只报将怎么落。
     """
-    out = {"reached": 0, "not_reached": 0, "unreadable": 0, "not_sent": 0, "rows": []}
+    out = {"reached": 0, "not_reached": 0, "unreadable": 0, "not_sent": 0, "resend": 0,
+           "rows": []}
     env, name = account["env"], account["name"]
     with db.pg_conn() as conn:
         calls = ebay_listings.open_calls(conn, env, name)
         listings = {c["sku"]: ebay_listings.get(conn, c["sku"]) for c in calls}
         unsent = [c for c in calls
                   if c["post_started_at"] is None and c["status"] == ebay.CALL_PENDING]
+        resend = [c for c in calls if c["step"] == ebay.STEP_PRICE_QTY and c not in unsent]
         if unsent and write:
             ebay_listings.close_unsent(conn, env, name)
+        if resend and write:
+            ebay_listings.close_unconfirmed(conn, env, name)
     for call in unsent:
         out["not_sent"] += 1
         out["rows"].append(f"{call['sku']} {call['step']}:请求发出前就中断了,确定没发出")
+    for call in resend:
+        out["resend"] += 1
+        out["rows"].append(f"{call['sku']} {call['step']}:改价改库存发出后没拿到结果;设的是"
+                           "绝对值,不反查,下一轮 ebay_sync 照目标值再发")
     for call in calls:
-        if call in unsent:
+        if call in unsent or call in resend:
             continue
         sku, step, was = call["sku"], call["step"], call["status"]
         listing = listings.get(sku)

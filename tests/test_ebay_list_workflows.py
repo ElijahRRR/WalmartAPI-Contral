@@ -45,9 +45,10 @@ def held(asin, status=ebay.LISTING_RESERVED, account="acct_a", **over):
     base = {"sku": f"E{asin}", "env": "sandbox", "account": account, "marketplace_id": "EBAY_US",
             "asin": asin, "upc": "012345678905", "category_id": "63861", "status": status,
             "offer_id": None, "listing_id": None, "attempts": 0, "sent_price": None,
-            "sent_qty": None, "published_at": None, "last_error": None}
+            "sent_qty": None, "sent_at": None, "published_at": None, "last_error": None}
     if status == ebay.LISTING_PUBLISHED:
-        base.update(listing_id=f"L{asin}", sent_price="19.99", sent_qty=5, published_at=WHEN)
+        base.update(listing_id=f"L{asin}", sent_price="19.99", sent_qty=5, sent_at=WHEN,
+                    published_at=WHEN)
     base.update(over)
     return base
 
@@ -168,7 +169,7 @@ class World:
         mine = self.registry[asin]
         if outcome[0] == ebay_submit.PUBLISHED:
             mine.update(status=ebay.LISTING_PUBLISHED, listing_id=outcome[1], sent_qty=5,
-                        sent_price=mine["sent_price"] or price, published_at=WHEN)
+                        sent_price=mine["sent_price"] or price, sent_at=WHEN, published_at=WHEN)
         elif outcome[0] == ebay_submit.UNKNOWN:
             self.in_flight.add(mine["sku"])
         elif outcome[0] == ebay_submit.REJECTED:
@@ -327,14 +328,15 @@ def test_dry_run_warns_when_the_account_is_not_set_up_but_still_judges_the_rows(
 # ── 真跑:表是入口 ───────────────────────────────────────────────────
 
 def test_rows_are_listed_in_sheet_order_and_the_results_are_written_back(monkeypatch):
-    """占一条发一条;发布后把码、类目、价格、Yes、编号、日期写回这一行。"""
+    """占一条发一条;发布后把码、类目、价格、数量、Yes、编号、日期、同步时间写回这一行。"""
     w = World(monkeypatch, [line("B0A", **{"未上架理由": "上一轮留下的"}), line("B0B")])
     text = wf.run({})
     assert w.writes() == [("reserve", "acct_a", "B0A"), ("submit", "acct_a", "B0A", False, "19.99"),
                           ("reserve", "acct_a", "B0B"), ("submit", "acct_a", "B0B", False, "19.99")]
     assert w.cells(2) == {"店铺": "acct_a", "ASIN": "B0A", "SKU": "EB0A", "eBay类目": "63861",
-                          "eBay价格": "19.99", "是否上架": "Yes", "eBay编号": "LB0A",
-                          "上架日期": "2026-12-10", "未上架理由": ""}
+                          "eBay价格": "19.99", "eBay数量": "5", "是否上架": "Yes",
+                          "eBay编号": "LB0A", "上架日期": "2026-12-10",
+                          "最近同步时间": "2026-12-10 11:00", "未上架理由": ""}
     assert w.cells(3)["是否上架"] == "Yes"
     assert "发布 2 条" in text.splitlines()[0] and "回写表格行数 2" in text
     assert w.admit_calls == [{"account": "acct_a", "asins": ["B0A", "B0B"], "want": 2,

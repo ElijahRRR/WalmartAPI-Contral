@@ -792,13 +792,14 @@ def test_a_named_root_is_not_demoted(index):
     assert any(c["path"].startswith("Coins & Paper Money") for c in cands[:5])
 
 
-def test_the_full_offline_mapping_is_a_suggestion_file_with_valid_leaves(official):
-    """docs/ebay_catmap_full.tsv:只是建议;每个 eBay id 在官方结构里是叶子,路径一致;一个亚马逊叶子一行。"""
+def test_the_full_offline_mapping_is_owner_approved_but_not_loaded_and_points_at_leaves(official):
+    """docs/ebay_catmap_full.tsv:所有者认可过的全量映射,但还没写进放行表(文件头要说清这两件事);
+    每个 eBay id 在官方结构里是叶子,路径一致;一个亚马逊叶子一行。"""
     path = os.path.join(os.path.dirname(__file__), "..", "docs", "ebay_catmap_full.tsv")
     with open(path, encoding="utf-8") as f:
         text = f.read()
     head = [l for l in text.splitlines() if l.startswith("#")]
-    assert any("建议,不是已放行" in l for l in head)
+    assert any("所有者 2026-12-15 已人工核对并认可" in l and "尚未写入放行表" in l for l in head)
     assert any("US_New_Structure_Jun2026.csv" in l for l in head)
     assert any("本文件不写进任何表" in l for l in head)
     header, *rows = [l.split("\t") for l in text.splitlines() if l and not l.startswith("#")]

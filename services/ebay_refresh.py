@@ -42,11 +42,12 @@ def stale_of(asins) -> tuple[list[str], int]:
     return stale, sum(1 for a in stale if seen[a].scraped_at is None)
 
 
-def refresh(asins, *, execute: bool, wait_minutes: int) -> list[str]:
-    """输入:本轮要看的 ASIN + 是否真跑 + 最多等几分钟 → 输出:给摘要的几行。
+def refresh(asins, *, execute: bool, wait_minutes: int, who: str = "ebay_list_new") -> list[str]:
+    """输入:本轮要看的 ASIN + 是否真跑 + 最多等几分钟(+ 哪条工作流在推)→ 输出:给摘要的几行。
 
     `execute=False`(空跑)只报「真跑时将推多少个」,不推、不等、不写台账。
     `wait_minutes=0`:只推不等(这一轮多半用不上新数据,下一轮用)。
+    `who` 只写进采集台账的备注,给人看这批是上架推的还是同步推的。
     """
     want = sorted({str(a) for a in asins if a})
     if not want:
@@ -67,7 +68,7 @@ def refresh(asins, *, execute: bool, wait_minutes: int) -> list[str]:
         resp = scraper.submit_batch(name, stale)
         batch_id = resp.get("batch_id")
         scrape_batches.record(name, batch_id, len(stale), "pushed",
-                              f"ebay_list_new 同轮闭环 inserted={resp.get('inserted')}")
+                              f"{who} 同轮闭环 inserted={resp.get('inserted')}")
         jumped = scrape_batches.prioritize(name, batch_id)
         lines.append(f"采集:{scope},已推批次 {name}(入库 {resp.get('inserted')})"
                      + ("" if jumped else ",⚠ 插队没成功(按常规优先级采,可能等不到)"))
@@ -77,9 +78,9 @@ def refresh(asins, *, execute: bool, wait_minutes: int) -> list[str]:
         scrape_batches.prioritize(name, e.batch_id)
         lines.append(f"采集:{scope},批次 {name} 采集侧已有同名(上一次推送其实成功了),接着等它")
     except Exception as e:                              # noqa: BLE001 不阻塞上架,但要说出来
-        logger.warning("eBay 上架推采集失败(不阻塞,没刷到的行按现有数据过闸):%s", e)
+        logger.warning("eBay 推采集失败(%s;不阻塞,没刷到的按现有数据处理):%s", who, e)
         scrape_batches.record(name, None, len(stale), "failed", str(e)[:200])
-        return [f"⚠ 采集:{scope},推采集失败({e});这些行按现有数据过闸"[:400]]
+        return [f"⚠ 采集:{scope},推采集失败({e});没刷到的按现有数据处理"[:400]]
 
     if wait_minutes <= 0:
         lines.append("  只推不等(gap_wait=0):新数据下一轮才用得上")

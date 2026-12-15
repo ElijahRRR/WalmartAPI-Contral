@@ -18,7 +18,8 @@ def listing(asin="B0A", status=ebay.LISTING_PUBLISHED, account="acct_a", **over)
            "status": status, "listing_id": None, "sent_price": None, "published_at": None,
            "last_error": None}
     if status == ebay.LISTING_PUBLISHED:
-        row.update(listing_id="110551913981", sent_price="19.90",
+        row.update(listing_id="110551913981", sent_price="19.90", sent_qty=5,
+                   sent_at=datetime(2026, 12, 12, 1, 5, tzinfo=timezone.utc),
                    published_at=datetime(2026, 12, 10, 18, 30, tzinfo=timezone.utc))
     row.update(over)
     return row
@@ -28,7 +29,7 @@ def listing(asin="B0A", status=ebay.LISTING_PUBLISHED, account="acct_a", **over)
 
 def test_rows_are_read_by_header_name_whatever_the_column_order(monkeypatch):
     header = ["备注", "ASIN", "未上架理由", "店铺", "SKU", "eBay价格", "是否上架", "eBay编号",
-              "上架日期", "eBay类目"]
+              "上架日期", "eBay类目", "最近同步时间", "eBay数量"]
     FakeSheet(monkeypatch, header=header, rows=[
         {"店铺": "acct_a", "ASIN": "B0A", "备注": "运营自己加的列"},
         {},                                                     # 空行跳过
@@ -47,9 +48,9 @@ def test_an_empty_sheet_reads_as_no_rows(monkeypatch):
 
 
 @pytest.mark.parametrize("header", [
-    ["店铺", "ASIN", "SKU", "eBay类目", "eBay价格", "是否上架", "eBay编号", "上架日期"],       # 少一列
-    ["店铺", "ASIN", "SKU", "eBay类目", "eBay价格", "是否上架", "eBay编号", "上架日期",
-     "未上架理由", "SKU"],                                                                  # 重复
+    [h for h in FakeSheet.HEADER if h != "未上架理由"],                # 少一列
+    [h for h in FakeSheet.HEADER if h != "eBay数量"],                  # 少了同步回写的那一列
+    list(FakeSheet.HEADER) + ["SKU"],                                  # 重复
 ])
 def test_a_header_that_does_not_match_refuses_all_reads_and_writes(monkeypatch, header):
     """列认不准就会把值写进别人的列,而且不报错:宁可这一轮不跑。"""
@@ -96,9 +97,22 @@ ROW = {"rownum": 2, "store": "acct_a", "asin": "B0A"}
 
 def test_a_published_listing_shows_yes_with_its_number_date_and_price():
     want = es.desired(ROW, listing(), False, "上一轮留下的原因")
-    assert want == {"sku": "EB0A", "category": "63861", "price": "19.90", "listed": "Yes",
-                    "listing_id": "110551913981", "list_date": "2026-12-11",   # 北京时间的日期
+    assert want == {"sku": "EB0A", "category": "63861", "price": "19.90", "qty": "5",
+                    "listed": "Yes", "listing_id": "110551913981",
+                    "list_date": "2026-12-11",                 # 北京时间的日期
+                    "synced_at": "2026-12-12 09:05",           # eBay 最近一次确认收下的时刻,北京时间
                     "not_listed_reason": ""}
+
+
+def test_the_price_and_quantity_shown_are_the_ones_ebay_last_confirmed():
+    """同步清零成功后登记簿里是 0,表上跟着是 0;同步没确认的值不会出现在表上。"""
+    zeroed = listing(sent_qty=0, sent_price="21.49",
+                     sent_at=datetime(2026, 12, 15, 4, 0, tzinfo=timezone.utc))
+    want = es.desired(ROW, zeroed, False, None)
+    assert (want["qty"], want["price"], want["synced_at"], want["listed"]) == \
+        ("0", "21.49", "2026-12-15 12:00", "Yes")               # 数量 0 仍是已上架:不下架
+    never = listing(status=ebay.LISTING_ITEM_OK)                # 还没建报价:没有确认过的值
+    assert not {"qty", "price", "synced_at"} & set(es.desired(ROW, never, False, None))
 
 
 def test_a_listing_with_an_unsettled_call_shows_unknown():
@@ -135,14 +149,16 @@ def test_a_row_with_no_record_is_left_alone_except_for_this_runs_reason():
 
 
 def test_only_cells_that_differ_are_written_and_a_price_shown_differently_is_not_a_change():
-    rows = [{**ROW, "sku": "EB0A", "category": "63861", "price": "19.9", "listed": "Yes",
-             "listing_id": "110551913981", "list_date": "2026-12-11", "not_listed_reason": ""},
+    rows = [{**ROW, "sku": "EB0A", "category": "63861", "price": "19.9", "qty": "5.0",
+             "listed": "Yes", "listing_id": "110551913981", "list_date": "2026-12-11",
+             "synced_at": "2026-12-12 09:05", "not_listed_reason": ""},
             {"rownum": 3, "store": "acct_a", "asin": "B0B", "sku": "", "category": "", "price": "",
-             "listed": "Unknown", "listing_id": "", "list_date": "", "not_listed_reason": "旧"}]
+             "qty": "", "listed": "Unknown", "listing_id": "", "list_date": "", "synced_at": "",
+             "not_listed_reason": "旧"}]
     got = es.changes(rows, {"B0A": listing("B0A"), "B0B": listing("B0B")}, set(), {})
     assert [g[0] for g in got] == [3]                           # 第 2 行一个格子都没变
-    assert got[0][1] == ["sku", "category", "price", "listing_id", "list_date",
-                         "not_listed_reason", "listed"]         # SKU 最先、是否上架最后
+    assert got[0][1] == ["sku", "category", "price", "qty", "listing_id", "list_date",
+                         "synced_at", "not_listed_reason", "listed"]   # SKU 最先、是否上架最后
 
 
 def test_another_accounts_listing_is_never_projected_onto_this_row():
@@ -157,7 +173,7 @@ def test_another_accounts_listing_is_never_projected_onto_this_row():
 
 def test_writes_land_in_the_right_columns_after_the_owner_reorders_them(monkeypatch):
     header = ["未上架理由", "店铺", "自己加的", "ASIN", "是否上架", "SKU", "eBay价格", "eBay编号",
-              "上架日期", "eBay类目"]
+              "上架日期", "eBay类目", "eBay数量", "最近同步时间"]
     sheet = FakeSheet(monkeypatch, header=header, rows=[
         {"店铺": "acct_a", "ASIN": "B0A", "未上架理由": "旧原因", "自己加的": "别动我"},
         {"店铺": "acct_a", "ASIN": "B0B"}])
@@ -167,7 +183,8 @@ def test_writes_land_in_the_right_columns_after_the_owner_reorders_them(monkeypa
     assert sheet.row(2) == {"未上架理由": "", "店铺": "acct_a", "自己加的": "别动我", "ASIN": "B0A",
                             "是否上架": "Yes", "SKU": "EB0A", "eBay价格": "19.90",
                             "eBay编号": "110551913981", "上架日期": "2026-12-11",
-                            "eBay类目": "63861"}
+                            "eBay类目": "63861", "eBay数量": "5",
+                            "最近同步时间": "2026-12-12 09:05"}
     assert sheet.row(3)["未上架理由"] == "定制品" and sheet.row(3)["SKU"] == ""
 
 

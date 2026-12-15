@@ -440,6 +440,14 @@ ASPECT_OPTIONS_PROMPT_MAX = 60       # 每个属性给 LLM 看的可选值上限
 # 亚马逊最近一次观测超过这么久,就当「这次没读到」:上架不选它,同步不动它。
 # 这是本仓自己的运行参数,不是 eBay 的规定。
 OBSERVATION_MAX_AGE_HOURS = 48
+# 采集结局(catalog.snapshots.outcome)里算「这次读到了」的两个取值:采到了页面、
+# 亚马逊明确说这个商品已下架。其余结局(被拦截、解析失败、超时……)也会落一行快照,
+# 但字段基本是空的 —— 那是**没读到**,不是无货(设计 §7.2)。补列之前的历史行
+# outcome 是空,都是成功采集,按 ok 算(沃尔玛侧 SQL 里的 COALESCE(outcome, 'ok') 同口径)。
+# 沃尔玛侧的写法:services/product_ingest.OUTCOME_OK 与 maintenance_intents.classify 里的
+# 字面量;不在允许调用清单里,这里另登记一份,tests/test_ebay_admission.py 对表。
+SCRAPE_OK = "ok"
+SCRAPE_GONE = "not_found"
 # 一轮最多看上架表里多少行(相对本轮要上的条数的倍数)。过不了闸的行不占名额,所以要
 # 多看一些才凑得够;但也不能为了凑够 `-p limit=10` 把整张表都推去采集一遍。
 # 被看的这些行就是本轮推采集刷新的范围,窗口之外的行本轮不碰(没轮到)。

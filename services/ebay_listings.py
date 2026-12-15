@@ -453,13 +453,17 @@ def call_settle(conn, call_id: int, status: str, *, settled_by: str, close_basis
     `settled_by`:response(当场拿到响应)/ not_sent(请求确定没发出)/
     reconcile(对账反查)/ manual(人工)/ no_response(发出后没拿到这一条的结果,
     只配 `unconfirmed` 用)。
+
+    `unconfirmed` **只落得到改价改库存那一步上**(条件写在 SQL 里):上架三步的结果不明
+    必须保持未落定、等对账;哪段代码误把它们落成「未确认」,这里一行都不会动、返回 False。
     """
     assert status in ebay.CALL_STATUSES and status != ebay.CALL_PENDING, status
     assert from_status in ebay.CALL_OPEN_STATUSES, from_status
+    only_sync = f" AND step = '{ebay.STEP_PRICE_QTY}'" if status == ebay.CALL_UNCONFIRMED else ""
     with conn.cursor() as cur:
         cur.execute(f"UPDATE {ebay.CALLS_TABLE} SET status = %s, finished_at = now(), "
                     "http_status = %s, error_ids = %s, raw = %s, settled_by = %s, close_basis = %s "
-                    "WHERE id = %s AND status = %s",
+                    f"WHERE id = %s AND status = %s{only_sync}",
                     (status, http_status, error_ids,
                      json.dumps(raw, ensure_ascii=False, default=str) if raw is not None else None,
                      settled_by, close_basis, call_id, from_status))

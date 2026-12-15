@@ -18,7 +18,8 @@
     **不下架、不删除**:数量为 0 的刊登在 eBay 上是「缺货」,有货了再改回 5。
   · **价格**:落地价 × 该账号在「eBay 定价表」里的倍率。算不出来(运费没采到、定价表
     有缺口)→ 价格不动,数量照改。
-  · **观测超过 48 小时没更新、或没采到 → 这一条整条不动**,摘要点名。读不到不是无货。
+  · **读不到的整条不动**,摘要点名:观测超过 48 小时没更新、没采到、最近一次采集没成功
+    (被拦截、解析失败)、或页面采到了却看不出有没有货。读不到不是无货,清零要有正面证据。
 
 **只发变化的**:目标值与登记簿里 eBay 最近一次确认收下的值比,不同才发;价格差不足
 1 分不发。一批最多 25 条走批量改价改库存接口:先落流水,逐条读 eBay 的结果,eBay 确认
@@ -30,7 +31,9 @@
     下一轮同步对它不比差异、照目标值再发一次。被拒的也一样;
   · 每条刊登 eBay 每天最多改 250 次;最近 24 小时已发满 200 次的不发,点名;
   · 账号级的问题(授权失效、限流、出口连不上、连续几批整批没成)只停掉那一个账号,
-    摘要首行点名;连不上的账号在全部账号跑完后再补试一遍。
+    摘要首行点名;连不上的账号在全部账号跑完后再补试一遍 —— **只补发第一遍没发出去的
+    那几条**,试过了的(成了、被拒、结果不明)不再碰。
+  · 定价表这一轮读不到:所有账号的价格不动,数量照改(清零不能被一张读不到的表卡住)。
 
 收尾按登记簿的现状回写「eBay 上架表」(「eBay价格」「eBay数量」「最近同步时间」)。
 
@@ -44,6 +47,7 @@
 本工作流不在调度表里,手动跑(设计 D14:频率等跑通后再定)。
 """
 
+import dataclasses
 import logging
 from collections import Counter
 
@@ -60,6 +64,7 @@ NAME = "eBay 同步"
 WORKFLOW = "ebay_sync"
 _SHOW = 5           # 摘要里每类最多列几条明细
 _OBS_CHUNK = 500    # 一次读多少个 ASIN 的观测
+_BANDS_UNREAD = "定价表这一轮没读到"
 
 
 def _named(params: dict, key: str) -> str | None:
@@ -85,6 +90,14 @@ def _number(params: dict, key: str, *, low: int, high: int | None = None) -> int
 def _new_result() -> dict:
     return {"published": 0, "plan": None, "ok": [], "failed": [], "unconfirmed": [],
             "stop": "", "stop_retryable": False, "error": "", "notes": []}
+
+
+def _untried(r: dict) -> list:
+    """计划里要发、却还没试过的(账号中止时排在后面的那些):没有流水、没到过 eBay。"""
+    if r["plan"] is None:
+        return []
+    tried = {d.sku for d in r["ok"]} | {d.sku for d, _why in r["failed"] + r["unconfirmed"]}
+    return [d for d in r["plan"]["send"] if d.sku not in tried]
 
 
 def _stop_text(stop: ebay_submit.AccountStop) -> tuple[str, bool]:
@@ -202,6 +215,9 @@ def _account_rows(name: str, r: dict) -> list[str]:
         rows += [f"⚠ {label}{tail}:{d.text()} —— {why}" for d, why in items[:_SHOW]]
         if len(items) > _SHOW:
             rows.append(f"  …{label}其余 {len(items) - _SHOW} 条从略")
+    untried = _untried(r)
+    if untried:
+        rows.append(f"⚠ {len(untried)} 条要改的没发出去(账号中途停下),下一轮再发(如 {_examples(untried)})")
     if p is not None:
         rows += _plan_rows(p, dry=False)
     rows += [f"  {x}" for x in r["notes"]]
@@ -230,8 +246,16 @@ def run(params: dict) -> str:
             raise RuntimeError(text)        # 点了名却用不了:响亮失败
         return text
 
-    bands, band_problems = ebay_pricing.load_bands()
     names = {a["name"] for a in accounts}
+    bands_read = True
+    try:
+        bands, band_problems = ebay_pricing.load_bands()
+    except Exception as e:                              # noqa: BLE001 价格不动,数量照改
+        # 读不到定价表不许卡住清零:价格这一轮一律不动(读不到 → 保留旧值并点名)。
+        logger.exception("eBay 定价表读取失败")
+        bands, band_problems, bands_read = {}, {}, False
+        warns.append(f"⚠ 定价表没读到({type(e).__name__}:{e}"[:300]
+                     + "):本轮所有账号的**价格不动**,数量照改")
     warns += [f"⚠ 定价表 {n}:{why}(这个账号的价格本轮不动,数量照改)"
               for n, why in sorted(band_problems.items()) if n in names]
     results = {a["name"]: _new_result() for a in accounts}
@@ -257,36 +281,40 @@ def run(params: dict) -> str:
                          + "),没刷到的按现有数据处理"]
 
     # ── 2. 逐账号:算目标值 → 比差异 → 分批提交 ──
-    def attempt(account: dict) -> None:
+    def attempt(account: dict, *, retry: bool = False) -> None:
+        """跑一个账号。`retry=True` 是末尾的补试:**不重新算计划**,只把第一遍没发出去的
+        那几条再发一次。重算的话,第一遍被 eBay 拒绝的会在同一轮里被再发一遍(不当场
+        重试),`limit` 也会被重新数一遍。"""
         name = account["name"]
         r = results[name]
         r.update(stop="", stop_retryable=False)
         try:
-            rows, _notes = _rows(account, close=False)  # 等采集的这段时间里登记簿可能变了,重读
-            r["published"] = len(rows)
-            obs = _observations([row["asin"] for row in rows if not row["in_flight"]])
-            r["plan"] = ebay_sync.plan(rows, obs, bands.get(name), limit)
+            if not retry:
+                rows, _notes = _rows(account, close=False)  # 等采集的这段时间里登记簿可能变了,重读
+                r["published"] = len(rows)
+                obs = _observations([row["asin"] for row in rows if not row["in_flight"]])
+                p = ebay_sync.plan(rows, obs, bands.get(name), limit)
+                if not bands_read:
+                    p["price_gaps"] = [dataclasses.replace(d, price_gap=_BANDS_UNREAD)
+                                       for d in p["price_gaps"]]
+                r["plan"] = p
             if not dry:
-                ebay_sync.push(account, r["plan"]["send"], r, workflow=WORKFLOW, batch_size=batch)
+                ebay_sync.push(account, _untried(r), r, workflow=WORKFLOW, batch_size=batch)
         except ebay_submit.AccountStop as stop:
             r["stop"], r["stop_retryable"] = _stop_text(stop)
             logger.warning("eBay 账号 %s 本轮中止:%s", name, r["stop"])
         except Exception as e:                          # noqa: BLE001 单账号隔离
             r["error"] = f"{type(e).__name__}:{e}"[:500]
             logger.exception("eBay 账号 %s 同步出错中断", name)
-        # 补试那一遍里发成了的,不再留在「失败 / 未确认」里(第一遍没成、第二遍成了)。
-        done = {d.sku for d in r["ok"]}
-        for key in ("failed", "unconfirmed"):
-            r[key] = [(d, why) for d, why in r[key] if d.sku not in done]
 
     todo = [a for a in accounts if not results[a["name"]]["error"]]
     for a in todo:
         attempt(a)
-    # 连不上的账号串行补试一遍:已经确认送达的不会重发(登记簿已更新,差异没了)。
+    # 连不上的账号串行补试一遍:只发第一遍没发出去的。
     retried = [a["name"] for a in todo if results[a["name"]]["stop_retryable"]]
     for a in todo:
         if a["name"] in retried:
-            attempt(a)
+            attempt(a, retry=True)
 
     errored = [n for n, r in results.items() if r["error"]]
     stopped = [n for n, r in results.items() if r["stop"]]
@@ -297,6 +325,8 @@ def run(params: dict) -> str:
         gist.append(f"出错 {len(errored)} 个账号({'、'.join(errored)})")
     if stopped:
         gist.append(f"中止 {len(stopped)} 个账号({'、'.join(stopped)})")
+    if not bands_read:
+        gist.append("定价表没读到、价格没动")
 
     if dry:
         will = _kind_counts([d for p in plans for d in p["send"]])

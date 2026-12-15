@@ -232,6 +232,34 @@ def test_in_stock_without_a_count_is_treated_as_in_stock(monkeypatch):
     assert amz_source.IN_STOCK_QTY >= amz_source.MIN_INVENTORY
 
 
+@pytest.mark.parametrize("over,verdict,why", [
+    ({}, True, ""),
+    ({"stock_count": 4}, False, "亚马逊库存不足"),
+    ({"stock_count": 0, "stock_state": "out_of_stock"}, False, "亚马逊货源现在不能卖"),
+    ({"outcome": "not_found", "stock_count": None, "stock_state": None}, False, "亚马逊已下架"),
+    ({"stock_count": None, "stock_state": None}, None, "亚马逊库存未知"),
+    ({"outcome": "blocked", "stock_count": None, "stock_state": None}, None, "采集没成功(结局 blocked)"),
+    ({"outcome": "parse_failed", "stock_count": 20}, None, "采集没成功(结局 parse_failed)"),
+    ({"outcome": None}, True, ""),                                  # 补列之前的历史行:成功采集
+    ({"outcome": "OK"}, True, ""),
+])
+def test_the_stock_verdict_has_three_answers_and_unreadable_is_not_out_of_stock(over, verdict, why):
+    """能卖 / 不能卖 / 这次没读出来。清零要有正面证据;采集失败的快照、看不出库存的页面
+    都只是「没读出来」(同步遇到它不动,上架遇到它不上)。"""
+    got, text = ebay_source.stock_verdict(obs("B0A", **over))
+    assert got is verdict and why in text
+    assert ebay_source.sellable(obs("B0A", **over)) == (verdict is True, text)
+
+
+def test_the_readable_scrape_outcomes_are_the_walmart_side_literals():
+    """沃尔玛侧没有可引用的常量(不在允许调用清单里);那边改了写法这里会红。"""
+    from services import maintenance_intents, product_ingest
+    assert product_ingest.OUTCOME_OK == ebay.SCRAPE_OK
+    assert f'== "{ebay.SCRAPE_GONE}"' in inspect.getsource(maintenance_intents.classify)
+    assert f"COALESCE(sn.outcome, '{ebay.SCRAPE_OK}') = '{ebay.SCRAPE_OK}'" in \
+        inspect.getsource(maintenance_intents)                      # 空 outcome 按成功采集算
+
+
 def test_sellable_is_the_one_answer_for_listing_and_sync():
     assert ebay_source.sellable(obs("B0A")) == (True, "")
     ok, why = ebay_source.sellable(obs("B0A", stock_count=4))

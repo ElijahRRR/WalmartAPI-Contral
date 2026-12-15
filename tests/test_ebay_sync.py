@@ -103,6 +103,31 @@ def test_a_stale_or_missing_observation_leaves_the_listing_untouched(observation
     assert d.skip == sync.SKIP_STALE and not d.sends
 
 
+@pytest.mark.parametrize("outcome", ["blocked", "parse_failed", "timeout", "captcha", "stale"])
+def test_a_failed_scrape_is_not_an_out_of_stock_reading(outcome):
+    """采集没成功也会落一行快照(字段全空,而且是新鲜的)。把它读成「库存未知 → 清零」,
+    采集侧被亚马逊拦一轮,整个账号就被清零了 —— 而同步自己还会先推一批采集。"""
+    blank = obs(outcome=outcome, price=None, shipping=None, stock_count=None, stock_state=None,
+                stock_status=None, offer_condition=None)
+    d = sync.decide(row(), blank, BANDS)
+    assert not d.sends and d.skip == f"亚马逊最近一次采集没成功(结局 {outcome})"
+    assert sync.decide(row(qty_unconfirmed=True), blank, BANDS).skip        # 也不「重发」
+
+
+def test_stock_that_cannot_be_read_off_a_good_page_leaves_the_listing_alone():
+    """页面采到了,却看不出有没有货:不是无货的证据。保留旧值并点名。"""
+    d = sync.decide(row(), obs(stock_count=None, stock_state=None), BANDS)
+    assert not d.sends and d.skip == "亚马逊库存未知"
+    # 有货但没采到具体数量:按沃尔玛侧同一个保守量算,在售
+    assert not sync.decide(row(), obs(stock_count=None, stock_state="in_stock"), BANDS).skip
+    # 正面证据才清零:明确缺货、明确下架
+    assert sync.decide(row(), obs(**OUT_OF_STOCK), BANDS).qty == 0
+    assert sync.decide(row(), obs(outcome="not_found", stock_count=None, stock_state=None,
+                                  price=None), BANDS).qty == 0
+    # 历史行的 outcome 是空的,都是成功采集
+    assert not sync.decide(row(), obs(outcome=None), BANDS).skip
+
+
 def test_a_rejected_audit_zeroes_the_listing_even_when_the_observation_is_stale():
     """审核结论读的是产品主档,与采集新不新无关(设计 E6)。价格在观测过旧时不动。"""
     d = sync.decide(row(), obs(audit_status=ebay.AUDIT_REJECTED, fresh=False), BANDS)
@@ -165,11 +190,13 @@ def test_a_published_row_without_an_offer_id_is_named_not_guessed():
 def test_the_stock_verdict_comes_from_the_single_shared_source(monkeypatch):
     """「货源能不能卖」只有一个出处:上架和同步问的是同一个函数。"""
     asked = []
-    monkeypatch.setattr(sync.ebay_source, "sellable", lambda o: asked.append(o) or (False, "假的"))
+    monkeypatch.setattr(sync.ebay_source, "stock_verdict",
+                        lambda o: asked.append(o) or (False, "假的"))
     d = sync.decide(row(), obs(), BANDS)
     assert len(asked) == 1 and (d.qty, d.why_zero) == (0, "假的")
     from services import ebay_admission
     assert "ebay_source.sellable(" in inspect.getsource(ebay_admission)
+    assert "stock_verdict(o)" in inspect.getsource(ebay_source.sellable)   # 上架问的是它的二态版
 
 
 # ── 计划:哪些发、哪些不发 ──────────────────────────────────────────
@@ -185,6 +212,18 @@ def test_the_plan_sorts_zeroing_first_and_counts_everything_else():
     assert p["idle"] == 2 and p["in_flight"] == 1 and p["beyond"] == 0
     assert [d.asin for d in p["skipped"]] == ["B0OLD"]
     assert [d.asin for d in p["price_gaps"]] == ["B0GAP"]
+
+
+def test_anything_that_sends_a_zero_goes_first_even_when_it_counts_as_a_resend():
+    """上次回补没得到确认、其实到了;这一轮货源又没货:目标 0 与登记簿相同,归在「重发」里,
+    但 eBay 上正挂着卖不了的货 —— 不能被 limit 挤到后面。"""
+    rows = [row("B0PRICE"), row("B0BACK", sent_qty=0),
+            row("B0LIVE", sent_qty=0, qty_unconfirmed=True)]
+    observations = {"B0PRICE": obs("B0PRICE", price=12.0), "B0BACK": obs("B0BACK"),
+                    "B0LIVE": obs("B0LIVE", **OUT_OF_STOCK)}
+    p = sync.plan(rows, observations, BANDS, limit=1)
+    assert [(d.asin, d.qty, d.kinds) for d in p["send"]] == [("B0LIVE", 0, (sync.RESEND,))]
+    assert p["beyond"] == 2
 
 
 def test_a_listing_with_an_unsettled_call_is_not_even_judged(monkeypatch):
@@ -502,13 +541,26 @@ def test_an_item_counts_as_accepted_only_if_every_result_for_it_is_200(monkeypat
     assert not out["ok"] and len(out["failed"]) == 1 and book.rows["EB0A"]["sent_qty"] == 5
 
 
-def test_a_result_is_matched_by_offer_id_or_by_sku(monkeypatch):
+def test_a_result_naming_the_offer_confirms_it_with_or_without_the_sku(monkeypatch):
     book = Book(monkeypatch, [row("B0A"), row("B0B")])
     book.answer = lambda rs: [{"offerId": "OB0A", "statusCode": 200},            # 只带 offerId
-                              {"sku": "EB0B", "statusCode": "200"}]              # 只带 sku
+                              {"sku": "EB0B", "offerId": "OB0B", "statusCode": "200"}]
     out = push(book, decisions((row("B0A"), obs("B0A", price=12.0)),
                                (row("B0B"), obs("B0B", **OUT_OF_STOCK))))
     assert [d.asin for d in out["ok"]] == ["B0A", "B0B"]
+
+
+def test_an_item_level_result_alone_does_not_confirm_the_offer(monkeypatch):
+    """响应里只有「商品总量已更新」(只带 sku、没有 offerId):说明不了报价上的价格和数量
+    改没改。不记账,记未确认,下一轮再发。"""
+    book = Book(monkeypatch, [row("B0A")])
+    book.answer = lambda rs: [{"sku": "EB0A", "statusCode": 200}]
+    out = push(book, decisions((row("B0A"), obs("B0A", price=12.0))))
+    assert not out["ok"] and not out["failed"]
+    (d, why), = out["unconfirmed"]
+    assert d.asin == "B0A" and "只有商品一级的结果" in why
+    assert book.rows["EB0A"]["sent_price"] == Decimal("20.00")
+    assert book.ledger() == [("EB0A", ebay.CALL_UNCONFIRMED, "no_response")]
 
 
 def test_an_outcome_nobody_can_read_settles_as_unconfirmed_and_stays_out_of_flight(monkeypatch):
@@ -573,6 +625,48 @@ def test_an_account_level_problem_stops_the_account(monkeypatch, err, settled_by
                   workflow="ebay_sync", batch_size=1)
     assert book.ledger() == [("EB0A", "failed", settled_by)]    # 第二批没有再发
     assert len(book.sent_batches) == 1
+
+
+def test_a_batch_ebay_turned_away_at_account_level_is_reported_not_dropped(monkeypatch):
+    """限流、授权失效:请求到了 eBay 被整批挡回。这一批算试过了(已经记进修订次数),
+    要出现在结果里;没到 eBay 的(连不上、本仓配额拦下)不算试过。"""
+    book = Book(monkeypatch, [row("B0A")])
+    book.answer = _client.EbayRateLimited(429, [], "", "acct_a POST /bulk_update_price_quantity")
+    out = new_out()
+    with pytest.raises(ebay_submit.AccountStop):
+        sync.push(ACCT, decisions((row("B0A"), obs("B0A", **OUT_OF_STOCK))), out,
+                  workflow="ebay_sync")
+    (d, why), = out["failed"]
+    assert d.asin == "B0A" and "整批被 eBay 拒绝" in why and "429" in why
+    for unsent in (not_sent(), _client.EbayQuotaError("今天到上限")):
+        book = Book(monkeypatch, [row("B0A")])
+        book.answer = unsent
+        out = new_out()
+        with pytest.raises(ebay_submit.AccountStop):
+            sync.push(ACCT, decisions((row("B0A"), obs("B0A", **OUT_OF_STOCK))), out,
+                      workflow="ebay_sync")
+        assert out == new_out()
+
+
+def test_nothing_is_reported_confirmed_if_the_bookkeeping_transaction_fails(monkeypatch):
+    """落定与记登记簿在一个事务里。中途数据库出错会整批回滚 —— 此前几条不许已经报成「确认」。"""
+    book = Book(monkeypatch, [row("B0A"), row("B0B")])
+    real = book.confirm_sent
+
+    def flaky(conn, sku, price=None, qty=None):
+        if sku == "EB0B":
+            raise RuntimeError("数据库连接断了")
+        return real(conn, sku, price, qty)
+
+    monkeypatch.setattr(ebay_listings, "confirm_sent", flaky)
+    out = new_out()
+    with pytest.raises(RuntimeError, match="数据库连接断了"):
+        sync.push(ACCT, decisions((row("B0A"), obs("B0A", price=12.0)),
+                                  (row("B0B"), obs("B0B", **OUT_OF_STOCK))), out,
+                  workflow="ebay_sync")
+    assert out["ok"] == [] and out["failed"] == []
+    assert [d.asin for d, _why in out["unconfirmed"]] == ["B0A", "B0B"]
+    assert all("没能记账" in why for _d, why in out["unconfirmed"])
 
 
 def test_a_batch_ebay_rejects_as_a_whole_is_named_and_never_split_or_resent(monkeypatch):
@@ -906,6 +1000,62 @@ def test_a_second_failure_on_the_retry_pass_is_final_and_named_first(monkeypatch
     assert len(w.sent_batches) == 2
     assert text.splitlines()[0].startswith("eBay 同步 | sandbox:中止 1 个账号(acct_a)")
     assert "⚠ 本轮中止:网络未达:" in text
+    assert "⚠ 1 条要改的没发出去(账号中途停下),下一轮再发(如 B0A)" in text
+
+
+def test_the_retry_pass_only_sends_what_never_went_out(monkeypatch):
+    """第一遍:A 被 eBay 拒绝,B 没发出去(连不上)。补试只发 B —— 重新算一遍计划的话,
+    A 上次没得到确认,会在同一轮里被再发一次(不当场重试),还会在摘要里出现两回。"""
+    w = World(monkeypatch, [row("B0A"), row("B0B")])
+    w.obs = {a: obs(a, **OUT_OF_STOCK) for a in ("B0A", "B0B")}
+    w.answer = [lambda rs: [refused(rs[0])], not_sent(), lambda rs: [accepted(r) for r in rs]]
+    text = wf.run({"batch": "1"})
+    assert [b[0]["sku"] for b in w.sent_batches] == ["EB0A", "EB0B", "EB0B"]
+    assert "失败 1 条" in text.splitlines()[0] and text.count("⚠ 失败:B0A(EB0A)") == 1
+    assert (w.rows["EB0A"]["sent_qty"], w.rows["EB0B"]["sent_qty"]) == (5, 0)
+
+
+def test_the_retry_pass_does_not_get_a_fresh_limit_or_a_fresh_plan(monkeypatch):
+    """limit=2:A 成了,B 没发出去。补试只补 B,不会顺手把第三条也发了;「不用动」的条数
+    也还是第一遍算的,不把刚改完的 A 算进去。"""
+    w = World(monkeypatch, [row("B0A"), row("B0B"), row("B0C"), row("B0SAME")])
+    w.obs = {**{a: obs(a, **OUT_OF_STOCK) for a in ("B0A", "B0B", "B0C")},
+             "B0SAME": obs("B0SAME")}
+    ok = lambda rs: [accepted(r) for r in rs]                   # noqa: E731
+    w.answer = [ok, not_sent(), ok]
+    text = wf.run({"batch": "1", "limit": "2"})
+    assert [b[0]["sku"] for b in w.sent_batches] == ["EB0A", "EB0B", "EB0B"]
+    assert w.rows["EB0C"]["sent_qty"] == 5
+    assert "清零 2、改价 0、回补 0、重发 0;不用动 1;" in text
+    assert "还有 1 条要改的本轮没轮到(limit)" in text
+
+
+def test_a_rate_limited_batch_shows_up_in_the_summary(monkeypatch):
+    w = World(monkeypatch, [row("B0A"), row("B0B")])
+    w.obs = {a: obs(a, **OUT_OF_STOCK) for a in ("B0A", "B0B")}
+    w.answer = [_client.EbayRateLimited(429, [], "", "acct_a POST /x")]
+    text = wf.run({"batch": "1"})
+    assert len(w.sent_batches) == 1                             # 限流不补试
+    assert "失败 1 条" in text.splitlines()[0]
+    assert "⚠ 失败:B0A(EB0A):数量 5 → 0" in text and "整批被 eBay 拒绝" in text
+    assert "⚠ 1 条要改的没发出去(账号中途停下),下一轮再发(如 B0B)" in text
+
+
+def test_an_unreadable_pricing_table_never_blocks_zeroing(monkeypatch):
+    """定价表读不到:价格一律不动(保留旧值并点名),数量照改。"""
+    w = three_cases(monkeypatch)
+
+    def boom():
+        raise RuntimeError("飞书 500")
+
+    monkeypatch.setattr(wf.ebay_pricing, "load_bands", boom)
+    text = wf.run({})
+    assert [r["sku"] for r in w.sent_batches[0]] == ["EB0ZERO", "EB0BACK"]
+    assert all("price" not in r["offers"][0] for r in w.sent_batches[0])
+    assert "定价表没读到、价格没动" in text.splitlines()[0]
+    assert "⚠ 定价表没读到(RuntimeError:飞书 500):本轮所有账号的**价格不动**,数量照改" in text
+    assert "⚠ 在售但价格没更新 3 条:定价表这一轮没读到" in text
+    assert w.rows["EB0PRICE"]["sent_price"] == Decimal("20.00")
 
 
 def test_an_account_level_refusal_is_not_retried(monkeypatch):
@@ -1189,6 +1339,24 @@ def test_pg_leftover_sent_calls_are_closed_as_unconfirmed_and_listing_steps_are_
     rows = _syncable(pg)
     assert [r["in_flight"] for r in rows] == [False, True, False]
     assert rows[0]["qty_unconfirmed"] is True
+
+
+@needs_pg
+def test_pg_only_a_price_quantity_call_can_be_settled_as_unconfirmed(pg):
+    """上架三步的结果不明必须保持未落定、等对账:谁误把它们落成「未确认」,一行都不动。"""
+    import psycopg
+    s0 = pg["skus"][0]
+    with psycopg.connect(_DSN) as c:
+        ids = [c.execute(f"INSERT INTO {ebay.CALLS_TABLE} (env, account, sku, step, status, "
+                         "post_started_at) VALUES (%s, 'acct_pg', %s, %s, 'pending', now()) "
+                         "RETURNING id", (pg["env"], s0, step)).fetchone()[0]
+               for step in ("offer_publish", "price_qty")]
+        settle = lambda i: ebay_listings.call_settle(                           # noqa: E731
+            c, i, ebay.CALL_UNCONFIRMED, settled_by="no_response", close_basis="测试")
+        assert settle(ids[0]) is False and settle(ids[1]) is True
+    assert sorted(_db(f"SELECT step, status FROM {ebay.CALLS_TABLE} WHERE env = %s", pg["env"])) \
+        == [("offer_publish", "pending"), ("price_qty", "unconfirmed")]
+    assert "CALL_UNCONFIRMED" not in inspect.getsource(ebay_submit)     # 上架与对账的代码不碰这个状态
 
 
 @needs_pg

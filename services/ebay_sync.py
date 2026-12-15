@@ -8,10 +8,11 @@
     (`plan`)→ 一批最多 25 条发出去(`push`):先落流水、逐条读结果、成功才更新登记簿
 
 几条规矩:
-  · **读不到不是无货。** 观测过旧或没采到 → 这条不动、点名;不许因为采集断了就把整个
-    账号清零。
+  · **读不到不是无货。** 观测过旧、没采到、最近一次采集没成功(被拦截、解析失败的快照
+    也会落库,字段是空的)、或页面采到了却看不出有没有货 → 这条不动、点名;不许因为
+    采集断了就把整个账号清零。清零要有正面证据。
   · 数量与价格各算各的:价格算不出来(运费没采到、定价表有缺口)→ 价格不动,数量照改。
-  · 「货源能不能卖」只问 `ebay_source.sellable`,与上架是同一个判据。
+  · 「货源能不能卖」只问 `ebay_source.stock_verdict`,与上架是同一个判据。
   · 提交只走批量改价改库存这一个接口(官方 bulkUpdatePriceQuantity)。失败的点名,
     **不换接口、不拆批、不当场重试**。
   · 这个接口设的是绝对值,所以没得到确认的那一项**不需要对账**:流水落定(被拒 →
@@ -35,7 +36,7 @@ REPRICE = "改价"
 ZERO = "清零"
 RESTOCK = "回补"
 RESEND = "重发"                   # 值没变,但上次发出去没得到 eBay 确认
-#: 也是提交的先后:清零最先(正挂着卖不了的货),重发最后。
+#: 展示的先后。提交的先后见 `_urgency`:凡是要把数量发成 0 的排最前。
 KINDS = (ZERO, REPRICE, RESTOCK, RESEND)
 
 SKIP_STALE = f"亚马逊数据超过 {ebay.OBSERVATION_MAX_AGE_HOURS} 小时没更新或没采过"
@@ -93,7 +94,8 @@ def decide(row: dict, o, bands: list | None) -> Decision:
     顺序:
       1. 审核已否决 → 数量 0(读的是产品主档,与采集新不新无关);
       2. 否则观测过旧或没采到 → 整条不动(`skip`);
-      3. 数量:货源能卖 → 5,不能卖 → 0;
+      3. 数量:货源能卖 → 5,不能卖 → 0;**这次没读出来**(采集没成功、库存未知)→
+         整条不动(`skip`),不清零;
       4. 价格:观测新鲜才重算;算不出来就不动价格。
     然后逐项与登记簿比:不同才发;相同、但上次发出去没得到确认的,也发。
     """
@@ -109,8 +111,10 @@ def decide(row: dict, o, bands: list | None) -> Decision:
     if revoked:
         want_qty, why_zero = 0, WHY_REVOKED
     else:
-        ok, why = ebay_source.sellable(o)
-        want_qty, why_zero = (ebay.LISTING_QTY, "") if ok else (0, why)
+        verdict, why = ebay_source.stock_verdict(o)
+        if verdict is None:
+            return Decision(**base, skip=why)       # 没读出来:不是无货,不动
+        want_qty, why_zero = (ebay.LISTING_QTY, "") if verdict else (0, why)
 
     want_price, price_gap = None, ""
     if fresh:
@@ -138,10 +142,17 @@ def decide(row: dict, o, bands: list | None) -> Decision:
                     why_zero=why_zero if qty == 0 else "", price_gap=price_gap)
 
 
+def _urgency(d: Decision) -> int:
+    """提交的先后(小的先发)。**凡是要把数量发成 0 的排最前**,不管它算「清零」还是
+    「重发」:上次回补没得到确认、其实到了,这一轮货源又没货了 —— 目标 0 与登记簿相同,
+    归在「重发」里,但 eBay 上正挂着卖不了的货,不能排到 limit 之外去。"""
+    return 0 if d.qty == 0 else 1 + KINDS.index(d.kinds[0])
+
+
 def plan(rows: list[dict], observations: dict, bands: list | None,
          limit: int | None = None) -> dict:
     """输入:`syncable` 的行 + {asin: 观测} + 定价区间(+ 本轮最多发几条)→ 输出:
-    {send: [要发的 Decision,按 清零 → 改价 → 回补 → 重发 排],
+    {send: [要发的 Decision,数量发 0 的最先,然后 改价 → 回补 → 重发],
      idle: 不用动的条数, skipped: [整条不动的 Decision], price_gaps: [该在售却算不出价的],
      capped: [到了每日修订上限没发的], beyond: 超出 limit 没轮到的条数,
      in_flight: 有未落定调用、没碰的条数}。
@@ -164,7 +175,7 @@ def plan(rows: list[dict], observations: dict, bands: list | None,
             out["capped"].append(d)
         else:
             out["send"].append(d)
-    out["send"].sort(key=lambda d: KINDS.index(d.kinds[0]))        # 稳定排序:同类保持发布先后
+    out["send"].sort(key=_urgency)                 # 稳定排序:同一档保持发布先后
     if limit is not None and len(out["send"]) > limit:
         out["beyond"] = len(out["send"]) - limit
         out["send"] = out["send"][:limit]
@@ -214,8 +225,10 @@ def _verdict(d: Decision, rows: list[dict]) -> tuple[str, str, dict]:
 
     响应的一项里有 statusCode、offerId、sku(官方规范 PriceQuantityResponse;只改商品
     总量时没有 offerId)。属于这一条的结果按 offerId 或 sku 认;规范写明「完全成功时
-    statusCode 是 200」,所以**每一项都是 200 才算 eBay 确认收下**。响应里找不到这一条 →
-    未确认(不是成功,也不是被拒)。
+    statusCode 是 200」,所以**每一项都是 200**,而且其中**至少有一项点名了这个报价**
+    (带 offerId),才算 eBay 确认收下 —— 我们每条请求改的都是报价上的价格或数量,只有
+    一项「商品总量已更新」的结果说明不了报价改没改。找不到这一条、或只有商品一级的
+    结果 → 未确认(不是成功,也不是被拒)。
     """
     mine = [r for r in rows
             if (r.get("offerId") is not None and str(r.get("offerId")) == str(d.offer_id))
@@ -224,6 +237,10 @@ def _verdict(d: Decision, rows: list[dict]) -> tuple[str, str, dict]:
         return ebay.CALL_UNCONFIRMED, "eBay 的响应里没有这一条的结果", {}
     bad = [r for r in mine if str(r.get("statusCode")) != "200"]
     if not bad:
+        if not any(r.get("offerId") is not None and str(r.get("offerId")) == str(d.offer_id)
+                   for r in mine):
+            return ebay.CALL_UNCONFIRMED, "eBay 的响应里只有商品一级的结果,没有这个报价的", \
+                {"raw": mine}
         return ebay.CALL_SUCCESS, "", {"http_status": 200, "raw": mine}
     errors = [e for r in bad for e in (r.get("errors") or []) if isinstance(e, dict)]
     ids = [str(e.get("errorId")) for e in errors if e.get("errorId") is not None]
@@ -264,28 +281,44 @@ def _push_batch(account: dict, batch: list[Decision], out: dict, workflow: str) 
         unsent = kind == "not_sent" or isinstance(err, _client.EbayQuotaError)
         _settle_all(ids, ebay.CALL_FAILED, settled_by="not_sent" if unsent else "response",
                     basis=str(err), http_status=http, error_ids=error_ids)
+        if not unsent:
+            # 到了 eBay、被它整批挡回来的(限流、授权失效、账号级错误码):这一批算试过了,
+            # 要出现在结果里 —— 它们已经记进修订次数,下一轮也会照目标值再发。
+            out["failed"] += [(d, f"整批被 eBay 拒绝:{err}"[:300]) for d in batch]
         if kind in ("not_sent", "account"):
             raise ebay_submit.AccountStop(str(err)[:300]) from err
-        out["failed"] += [(d, f"整批被 eBay 拒绝:{err}"[:300]) for d in batch]
         return False
 
-    with db.pg_conn() as conn:
-        for d, call_id in zip(batch, ids):
-            status, why, cols = _verdict(d, rows)
-            settled = ebay_listings.call_settle(
-                conn, call_id, status, close_basis=why or "eBay 确认收下",
-                settled_by="no_response" if status == ebay.CALL_UNCONFIRMED else "response", **cols)
-            if status == ebay.CALL_UNCONFIRMED:
-                out["unconfirmed"].append((d, why))
-            elif status == ebay.CALL_FAILED:
-                out["failed"].append((d, why))
-            elif not settled:
-                # 流水被别处抢先落定了(对账把它记成了未确认):不改判、不记登记簿,下一轮再发。
-                out["unconfirmed"].append((d, "eBay 已确认,但流水已被别处落定,没有记账"))
-            elif ebay_listings.confirm_sent(conn, d.sku, price=d.price, qty=d.qty):
-                out["ok"].append(d)
-            else:
-                out["failed"].append((d, "eBay 已确认,但登记行已不是已发布状态,没有记账"))
+    # 落定与记登记簿在一个事务里;**提交成功之后**才把结果交出去 —— 中途数据库出错会
+    # 整批回滚,此前几条若已经报成「确认」,摘要就在说假话。
+    ok, failed, unconfirmed = [], [], []
+    try:
+        with db.pg_conn() as conn:
+            for d, call_id in zip(batch, ids):
+                status, why, cols = _verdict(d, rows)
+                settled = ebay_listings.call_settle(
+                    conn, call_id, status, close_basis=why or "eBay 确认收下",
+                    settled_by="no_response" if status == ebay.CALL_UNCONFIRMED else "response",
+                    **cols)
+                if status == ebay.CALL_UNCONFIRMED:
+                    unconfirmed.append((d, why))
+                elif status == ebay.CALL_FAILED:
+                    failed.append((d, why))
+                elif not settled:
+                    # 流水被别处抢先落定了(对账把它记成了未确认):不改判、不记登记簿,下一轮再发。
+                    unconfirmed.append((d, "eBay 已确认,但流水已被别处落定,没有记账"))
+                elif ebay_listings.confirm_sent(conn, d.sku, price=d.price, qty=d.qty):
+                    ok.append(d)
+                else:
+                    failed.append((d, "eBay 已确认,但登记行已不是已发布状态,没有记账"))
+    except Exception:
+        # 账没落上:流水还停在「发出去了、没落定」,下一轮开头会收口成未确认、照目标值再发。
+        out["unconfirmed"] += [(d, "eBay 的结果没能记账(数据库出错),下一轮照目标值再发")
+                               for d in batch]
+        raise
+    out["ok"] += ok
+    out["failed"] += failed
+    out["unconfirmed"] += unconfirmed
     return True
 
 

@@ -164,8 +164,11 @@ def bulk_update_price_quantity(ctx: dict, requests: list[dict]) -> list[dict]:
     offers[{offerId, availableQuantity, price{value, currency}}]})→ 输出:逐条结果
     [{sku, offerId, statusCode, errors, warnings}]。
 
-    成功码 200,部分成功是 207:**两种都要逐条看 statusCode**。一次最多几条规范
-    两处说法不一(「一个商品的 25 个报价」与「最多 25 个商品」),调用方按
+    成功码 200(响应体 BulkPriceQuantityResponse)与 207 Multi-Status。⚠ 规范给 207 标的
+    响应体是通用的 `Error`,不是逐条结果 —— 207 实际回什么形状要真账号上看(设计 §十一
+    第 10 项)。本函数对两种码一视同仁:**有 `responses` 就原样交出去由上层逐条看
+    statusCode;没有就按读不懂处理**(上层记成未确认、下一轮再发),不猜。
+    一次最多几条规范两处说法不一(「一个商品的 25 个报价」与「最多 25 个商品」),调用方按
     registry.ebay.BULK_MAX 切片,本函数超了直接拒。设的是绝对值,重放无害。
     """
     if not requests or len(requests) > ebay.BULK_MAX:

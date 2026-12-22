@@ -63,12 +63,16 @@ def _channel(v) -> tuple[str | None, str]:
 
 
 def load_targets() -> dict[str, dict]:
-    """输入:无 → 输出:{店铺: {gmv/orders/max_online/channel/channel_raw/categories}}。
+    """输入:无 → 输出:{店铺: {gmv/orders/max_online/channel/channel_raw/categories/
+    lead_limit/setup_limit/daily_list/daily_retire}}。
 
     `categories` 是**准入大类集合**(类目1/2/3 三列非空值去重);
     **空集合 = 该店不限制类目**(所有者定稿 2026-08-15),调用方用
     `allowed(cfg_row, cat)` 判定,别自己写 `if not categories: pass`
     ——那句话正着写反着写都像对的,判定只留一处。
+
+    `setup_limit`(商品上限)是**原始值**:空 = None、0 = 0,给「任一为 0 或空 = 不分配」
+    那条判断用;要"没填就回落 5000"的口径走 `store_limits.setup_limits()`。
 
     表未登记(.env 缺 FEISHU_LIMITS_*)时抛 LookupError,由调用方决定
     是降级还是停——分配引擎必须停(没有容量上限与渠道就没法过硬闸),
@@ -79,6 +83,7 @@ def load_targets() -> dict[str, dict]:
     recs = feishu.list_records(t, field_names=[
         f.store, f.target_gmv_daily, f.target_orders_daily,
         f.max_online, f.channel_limit, f.lead_limit,
+        f.item_setup_limit, f.max_daily_list, f.max_daily_retire,
         f.category1, f.category2, f.category3])
     out: dict[str, dict] = {}
     for rec in recs:
@@ -99,6 +104,9 @@ def load_targets() -> dict[str, dict]:
             "channel": channel,
             "channel_raw": channel_raw,
             "lead_limit": _num(fields.get(f.lead_limit)),
+            "setup_limit": _num(fields.get(f.item_setup_limit)),
+            "daily_list": _num(fields.get(f.max_daily_list)),
+            "daily_retire": _num(fields.get(f.max_daily_retire)),
             "categories": cats,
         }
     return out

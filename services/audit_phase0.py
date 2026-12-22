@@ -7,12 +7,13 @@ Made in USA / 品牌,外加一条软证据(品牌黑名单文案扫描)。
 设计原则(旧仓 phase0.py:3-13 原文):Phase0 的**硬拒**只处理"100% 确定不能上"
 的情况,不做文本级启发式 —— 判据要么是库里的等值查表,要么是字面声明的正则。
 
-**六硬一软,双输出**(2026-09-03 C 批,规格 §4.1;旧形态是"四条硬规则串行短路"):
+**七硬一软,双输出**(2026-09-03 C 批,规格 §4.1;旧形态是"四条硬规则串行短路"):
 
   硬拒(penalty -100,串行短路,任一命中即整条流水线终止、`blocked=True`):
     1. 黑名单三表(卖家 / ASIN / 亚马逊类目)  2. 商标符号 ®/™/℠/©
     3. 文案自述专利                          4. Made in USA 声明(原 L2 R10)
     5. 品牌字段精确等值黑名单                6. PFAS 类「不含」宣称(2026-12-22)
+    7. 粗口明写或打码(2026-12-22)
   软证据(penalty 0,**全部硬规则未命中才跑**,落 `Phase0Result.evidence`):
     · 品牌黑名单**文案**扫描(原 L2 R4)—— 命中不终止,随产品进 L3 由 LLM 判
       "提到 ≠ 卖的就是"(R6 误伤率 90% 的教训)。
@@ -45,7 +46,7 @@ import threading
 from typing import Any
 
 from registry import resources
-from services import category_blacklist, pfas_claims, policy_names
+from services import category_blacklist, pfas_claims, policy_names, profanity
 from services.audit_models import Phase0Result, ProductInfo, RuleHit
 
 # 品牌文案扫描的自动机锁(product_audit workers>1 共享同一个 ctx;
@@ -408,6 +409,39 @@ def _check_pfas_claim(product: ProductInfo) -> Phase0Result:
 
 
 # =============================================================
+# 规则 3.8 —— 粗口明写或打码(2026-12-22)
+# =============================================================
+
+#: 书与影音不走这条:政策允许 "Books/media that contain profanity",要看整体,交 L3
+_MEDIA_TOPS = frozenset({"books", "kindle store", "movies & tv", "cds & vinyl",
+                         "digital music", "magazine subscriptions",
+                         "audible books & originals"})
+
+
+def _check_profanity(product: ProductInfo) -> Phase0Result:
+    """输入:产品 → 输出:Phase0Result(文案里有谁看都是粗口的词,含打码写法即 blocked)。
+
+    政策第 25 节 Prohibited 列:「Items containing profanity or recognizably vulgar
+    language」。只收四个词族,谐音 / 缩写 / 有正经词义的(bitch、bastard)交 L3。
+    判据与误伤实测见 `services/profanity`。扫描面同 PFAS:标题 + 全部五点 + 长描述。
+    """
+    top = (product.amazon_category_path or "").split(">")[0].strip(" -").lower()
+    if top in _MEDIA_TOPS:
+        return Phase0Result(blocked=False)
+    hits = profanity.scan({"title": product.title,
+                           "bullet": list(product.bullet_points or []),
+                           "description": product.long_description})
+    if not hits:
+        return Phase0Result(blocked=False)
+    where, phrase = hits[0]
+    return Phase0Result(blocked=True, hits=[RuleHit(
+        stage="L0", rule_code="phase0_profanity", penalty=-100,
+        detail={"matched": phrase, "field": where, "n_hits": len(hits),
+                "category": resources.AUDIT_OFFENSIVE_POLICY,  # 规则自报类别(§二)
+                "note": "沃尔玛禁止商品或文案带粗口;打星号、省字母照样会被下架"})])
+
+
+# =============================================================
 # 规则 4 —— 品牌精准黑名单(brand 字段等值,不扫 title)
 # =============================================================
 
@@ -611,11 +645,11 @@ def _scan_brand_mentions(product: ProductInfo, ctx: Any) -> list[RuleHit]:
 
 
 def check(product: ProductInfo, ctx: Any) -> Phase0Result:
-    """输入:产品 + 上下文 → 输出:Phase0Result(六硬规则短路,或软证据继续)。
+    """输入:产品 + 上下文 → 输出:Phase0Result(七硬规则短路,或软证据继续)。
 
     硬拒顺序(串行短路,命中即 blocked=True 返回,最多 1 条 hit):
     类目/卖家/ASIN 黑名单(规则 1,类目三种匹配已并入)→ 商标符号 →
-    专利声明 → Made in USA → 品牌字段精确等值 → PFAS 类「不含」宣称。
+    专利声明 → Made in USA → 品牌字段精确等值 → PFAS 类「不含」宣称 → 粗口。
 
     **全部硬规则未命中**才跑软规则(品牌文案扫描),命中进 `evidence`、
     `blocked=False`,判定继续往 L1 走 —— 软证据**不终止流水线**
@@ -649,12 +683,17 @@ def check(product: ProductInfo, ctx: Any) -> Phase0Result:
     if r_brand.blocked:
         return r_brand
 
-    # 3.5 PFAS 类「不含」宣称 (2026-12-22)。排在硬规则**最后**:在架扫描对它只报数
+    # 3.5 PFAS 类「不含」宣称 (2026-12-22)。这条与下一条排在硬规则**最后**:在架扫描对它只报数
     #     (product_audit._LISTED_REPORT_ONLY),放前面会把本该由别的规则拒掉的品
     #     也变成"只报数"
     r_pfas = _check_pfas_claim(product)
     if r_pfas.blocked:
         return r_pfas
+
+    # 3.6 粗口明写或打码 (2026-12-22)。同样只报在架、排最后,理由同上
+    r_prof = _check_profanity(product)
+    if r_prof.blocked:
+        return r_prof
 
     # 4. 软证据:品牌黑名单文案扫描 (0 分,不终止;送 L3 判"提到还是卖的就是")
     return Phase0Result(blocked=False,

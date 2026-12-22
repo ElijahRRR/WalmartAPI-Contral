@@ -37,6 +37,7 @@
                                                     # 的由紧随其后的 problem_scan 建删除建议
   python cli.py product_audit -p l3=off                    # 关 L3 语义层(省 LLM 配额)
   python cli.py product_audit -p l4=on                     # 开 L4 视觉(默认关,批复 #2)
+  python cli.py product_audit -p l4=risk                   # 只看容易在图上出事的约两成
   python cli.py product_audit -p from_sheet=1              # 上架表驱动:审真待审的 + 回填审核六列
   python cli.py product_audit -p from_sheet=1 -p force=1   # 同上,但审核结果为空的**一律重判**
                                                     # (库里已有结论的也重判,不是回填);
@@ -157,9 +158,10 @@ _PERSIST_BATCH = 200
 # 文案一变 product_ingest 就把 approved 翻回 pending,当晚 audit_sheet 领走;同一
 # ASIN 又贴给另一家店、手动 mode=stale / pass 也一样。只护 mode=online 的话,它们
 # 照样判拒、次日被删。
-# 不在架的品照常判拒。在架品又要上到别的店时,由 list_new 的 PFAS 闸拦。
+# 不在架的品照常判拒。在架品又要上到别的店时,由 list_new 的 PFAS 闸拦(粗口没有
+# 对应的上架闸:4,238 件在架商品全文实测 0 命中,不值得再加一道)。
 # 所有者定了要清存量 ⇒ 把码从这里删掉,下一轮 13:00 自动生效。
-_LISTED_REPORT_ONLY = frozenset({"phase0_pfas_claim"})
+_LISTED_REPORT_ONLY = frozenset({"phase0_pfas_claim", "phase0_profanity"})
 
 # 「此刻还挂在沃尔玛上」的唯一写法(p = catalog.products),mode=online 的候选与
 # 上面那道豁免共用。口径与两条腿的理由见 `_pick_where` 的 online 段。
@@ -1683,6 +1685,7 @@ class Opts:
     only_l0: bool
     workers: int
     conn_note: str = ""       # 连接余量钳制的说明(_cap_by_connections 回填)
+    l4_risk: bool = False     # l4=risk:只看 audit_l4.needs_vision 挑出来的那部分
 
 
 def _parse_opts(params: dict) -> Opts:
@@ -1717,7 +1720,10 @@ def _parse_opts(params: dict) -> Opts:
                          "(它采用的是 audit_runs 里的历史结论)")
     # L3 默认开(旧仓 run_l3 默认 True);L4 默认关(批复 #2,显式 l4=on)
     run_l3 = str(params.get("l3", "")).strip().lower() != "off"
-    run_l4 = str(params.get("l4", "")).strip().lower() == "on"
+    l4 = str(params.get("l4", "")).strip().lower()
+    if l4 not in ("", "off", "on", "risk"):
+        raise ValueError(f"l4 只支持 on / risk / off(收到 {l4!r})")
+    run_l4, l4_risk = l4 in ("on", "risk"), l4 == "risk"
     # stages=L0:只跑 Phase0,纯查库零 LLM(所有者 2026-08-18)。
     # 命中 → 正常 reject 落库;未命中 → 不落结论不盖版本(见 audit_one)。
     # 值域先只放 L0 —— L1 起每一层都可能要 LLM,"指定到哪层"再扩时
@@ -1749,7 +1755,8 @@ def _parse_opts(params: dict) -> Opts:
                        "侧承受力定,不是本机核数)", want_workers, workers)
     return Opts(execute=execute, limit=limit, backfill=backfill,
                 adopt_only=adopt_only, run_l3=run_l3,
-                run_l4=run_l4, only_l0=only_l0, workers=workers)
+                run_l4=run_l4, only_l0=only_l0, workers=workers,
+                l4_risk=l4_risk)
 
 
 @dataclass
@@ -1802,7 +1809,7 @@ def _summary(opts: Opts, counts: Counts, stage_stats: dict, l1s: dict,
               f"{',补刷' if opts.backfill else ''}"
               f"{',只跑L0' if opts.only_l0 else ''}"
               f"{',L3关' if not opts.run_l3 and not opts.only_l0 else ''}"
-              f"{',L4开' if opts.run_l4 else ''}):"
+              f"{(',L4只看高风险' if opts.l4_risk else ',L4开') if opts.run_l4 else ''}):"
               f"候选 {counts.cand_n},判定 {judged}"
               f"(过 {counts.verdicts['pass']}/拒 {counts.verdicts['reject']}"
               f"/待定 {counts.verdicts['pending']})"]
@@ -2134,6 +2141,7 @@ def run(params: dict) -> str:
                 try:
                     return audit_rules.audit_one(product, ctx, c,
                                                  run_l3=run_l3, run_l4=run_l4,
+                                                 l4_risk=opts.l4_risk,
                                                  only_l0=only_l0)
                 finally:
                     pool.put(c)

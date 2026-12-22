@@ -1052,7 +1052,21 @@ def llm_price_tier(dt) -> str:
 # 2026-09-02 提版两次(政策表官方同步 v1 + 第三步 B1 批),2026-09-03 第三步
 # C 批 + 人工验收回改提示词各提一次,验收跑完补修品牌段、再按所有者反馈
 # 调品牌判定顺序与 L0 扫描面,各提一次。提版即触发 mode=stale 版本重审。
-AUDIT_RULES_VERSION = "c.2026-12-22.2"
+AUDIT_RULES_VERSION = "c.2026-12-22.3"
+# c.2026-12-22.3  **拿 1,235 件真实违规逐件归因的结果改审核**(规格 §8.16)。四处:
+#                 ① L0 加第 7 条硬拒 `phase0_profanity`:四个词族的明写、打码、省字母
+#                 (`services/profanity`;拆字、谐音、只留首字母归 L3);书与影音类目
+#                 跳过,在架命中只报数;
+#                 ② `audit_l3._S1` 加 E 类「拿别人的名字或形象当卖点」(片名、歌手、
+#                 球队、只写主角名或台词),给了不算的几种(适配、泛称、同形词);
+#                 ③ `_S1` 改 A/B/D:A 类自加免责不改变本体、只说 restricted 没写条件的不算;
+#                 B 类战术装具与儿童年龄段写明两头;D 类撤掉「打码可放行」「俗语可
+#                 放行」对强脏字的豁免,补体型调侃、打人打趣、含蓄性暗示、枪形与血手印;
+#                 ④ `audit_l4` 提示词重写判据:粗口与手势、反对政治人物、角色按「认不
+#                 认得出」判、本体与道具分开、新增第 8 类 `prohibited_use`,并先抄
+#                 图上的字(`visible_text`);输出上限 1024 → 2048。
+#                 L3 system prompt 变了,旧 llm_cache 全部不命中,首轮按全价计费。
+#                 L4 仍默认关;`-p l4=risk` 只看 `audit_l4.needs_vision` 挑中的。
 # c.2026-12-22.2  **L3 提示词加 D 类:写的话、印的字本身违禁**(所有者拍板,规格 §8.15)。
 #                 A/B/C 判的都是商品本体,而有一批政策禁的是内容(粗口、辱骂、治病
 #                 宣称、仇恨符号):木质门牌 B0D8HZNG29 本体合规、牌面印粗口,L3 放行,
@@ -1360,6 +1374,14 @@ AUDIT_PRODUCT_CLAIMS_POLICY = "Product claims"
 # PFAS 类「不含」宣称硬拒(2026-12-22)判的政策类别:官方第 27 节
 # (`refdata/policy_pages/en/27-pfas-chemicals.md`)。同上一道装配期对表。
 AUDIT_PFAS_POLICY = "PFAS Chemicals"
+
+# 粗口字面硬拒(2026-12-22,`services/profanity`)判的政策类别:官方第 25 节
+# (`refdata/policy_pages/en/25-offensive-content.md`)。同上一道装配期对表。
+AUDIT_OFFENSIVE_POLICY = "Offensive Content"
+
+# 固定考卷(`audit_replay -p set=labeled`):逐件看过图文、写明原因的真实下架品
+# + 同期在架没出过事的对照品。文件在 `refdata/audit/`,表头见 audit_replay
+AUDIT_LABELED_SET = "labeled_2026q4.tsv"
 
 # 内容族两页(2026-09-02 A 批随政策表进库,id 43/44)。沃尔玛下架原因里的
 # CONTENT 码(`content policy` / `authenticity claims` / 图片不合标准)指的

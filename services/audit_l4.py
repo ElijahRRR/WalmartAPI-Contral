@@ -51,11 +51,12 @@ logger = logging.getLogger("services.audit_l4")
 
 # 调用参数(旧仓 l4_vision.py:47、356;settings.py:240)
 L4_TEMPERATURE = 0.0
-L4_MAX_TOKENS = 1024
+L4_MAX_TOKENS = 2048         # 2026-12-22 由 1024 上调:多了 visible_text,截断 = 坏 JSON = 放行
 L4_MAX_IMAGES = 5            # 旧 env L4_MAX_IMAGES_PER_PRODUCT,生产从未覆盖 → 模块常量
 
 MAX_ERROR_SNIPPET = 500
 MAX_RAW_SNIPPET = 200
+MAX_VISIBLE_TEXT = 300
 
 
 # =============================================================
@@ -114,7 +115,18 @@ def load_product_images(conn, asin: str, marketplace: str = "US") -> list[str]:
 L4_SYSTEM_PROMPT = """你是沃尔玛 Marketplace 视觉合规审核 AI, 站在沃尔玛官方立场审核中国搬运卖家产品图片.
 只输出严格 JSON, 不要解释文字或 markdown 前后缀.
 
-# 检测 7 类图像违规
+# 第一步: 把图上的英文逐字读出来
+
+商品表面、包装、吊牌、杯底、杯沿、卡片内页、样品图上的字都要读, 原样抄进 `visible_text`
+(只抄商品上印的字; 尺寸、材质、卖点说明不用抄). 印字类违规十有八九栽在这一步没读.
+
+# 第二步: 检测 8 类图像违规
+
+**先分清本体和道具。** 套装里的每一件、可选的每个款式、包装, 都是本体。
+只摆在场景图里、买家收不到的东西 (桌上的书、模特的鞋、墙上的画、背景玩偶) 是道具:
+道具上的牌子和角色给 medium, 不给 high.
+**演示用的样品、主图正中的背景牌不是道具**: 展示框里别着的徽章、旗杆上挂的旗、拱门中间那块字牌,
+上面的字和角色照本体判 —— 沃尔玛看的是这张图. 亚马逊的 "No image available" 占位图不是商品图, 不报.
 
 ## 1. 大牌 logo (trademark)
 图片上明确显示知名品牌 logo 或完整字母 wordmark:
@@ -125,9 +137,21 @@ L4_SYSTEM_PROMPT = """你是沃尔玛 Marketplace 视觉合规审核 AI, 站在�
 - 其他: LEGO / IKEA / Starbucks / McDonald's / Coca-Cola / Pepsi
 
 ## 2. ® 或 ™ 角标
-图片右上角或文字后跟 ® / ™ / © → 说明商标声称, 若商家非注册方 = 侵权
+牌子名后跟 ® / ™, 而这个牌子**不是**商家自填的 brand 字段 → 算.
+不算: 跟的就是 brand 字段那个牌子; 第三方认证标、成分标 (EWG / OEKO-TEX / FSC 这类);
+图片自己的版权声明 (© All Rights Reserved).
 
-## 3. 卡通 / 动漫 IP 形象
+## 3. 影视 / 动漫 / 游戏 / 绘本角色
+**按「认不认得出是哪一个」判, 下面的名单只是举例, 不在名单里的一样算**:
+- 抹掉脸、只剩轮廓、只露一只手或一顶帽子、换了颜色, 仍一眼认得出是哪个角色 → 算;
+- 印在商品、包装、背景布、贺卡、蛋糕插牌、拍照道具套装上 → 都算;
+- 角色本人没出现, 只有它的标志性图案或整套服装配色, 仍只能是那一个 → 算;
+- 标题没写名字**不是**放行理由 —— 躲审核的卖家恰恰不写, 只说 green monster / cartoon character;
+- 台词、片名、游戏界面、专辑封面、歌词印在图上 → 算;
+- 只是泛指的圣诞老人 / 雪人 / 恐龙 / 独角兽 / 吸血鬼 / 女巫 / 普通精灵 → **不算**.
+举例:
+- 绿毛怪格林奇 (包括只露绿色长毛手, 小狗 Max) / Jack 与 Sally (圣诞夜惊魂) / 史酷比 / 杰森面具
+- KPop Demon Hunters / Minecraft 方块人 / Five Nights at Freddy's / Super Mario / Among Us
 - 迪士尼角色 (Mickey Mouse / Donald Duck / 公主系列 / 冰雪奇缘 / Toy Story)
 - 皮克斯 (超人总动员 / 玩具总动员 / Finding Nemo)
 - 漫威/DC 英雄 (蜘蛛侠 / 钢铁侠 / 蝙蝠侠 / 超人)
@@ -144,24 +168,48 @@ L4_SYSTEM_PROMPT = """你是沃尔玛 Marketplace 视觉合规审核 AI, 站在�
 ## 5. 名人肖像 / 签名
 可识别的公众人物面部/签名:
 - 政治: Trump / Biden / Obama / Harris / 普京
-- 明星: Taylor Swift / Beyoncé / BTS / Enhypen
+- 明星: Taylor Swift / Beyoncé / BTS / Enhypen / KATSEYE
 - 运动员: LeBron / Kobe / Tom Brady / Messi / Ronaldo / Jordan
 - 其他知名公众人物
+- 「某年大事记 / Back in 19XX」上印的明星、球队、片名、歌名 —— **只有字没有照片也算**
+- 没露脸没写名, 但几条线索合起来只能是某一个人 (球衣配色 + 号码 + 致敬某队长) → 算
 
-## 6. 冒犯内容
-- 仇恨符号 (卐字纳粹 / 南方邦联旗 / KKK)
-- 血腥暴力 / 色情裸露 / 性暗示
-- 宗教亵渎 / 种族歧视符号
+## 6. 冒犯内容 (下面每一种都是沃尔玛真实下架过的, 看到就算)
+- **粗口**: fuck / shit / bitch / asshole / cunt / whore / badass 及其变形. **打星号、涂黑、遮住一角、只留首字母
+  (F This S)、拆成两行、换字母、谐音**都按原词算 —— 念得出是哪个脏字就算;
+- **藏字**: 杯底、喝到底才露出的字、翻面的字、小字说明;
+- **下流手势与造型**: 竖中指 (含做成竖中指形状的商品), 性器官 / 裸臀 / 性姿势造型,
+  粪便造型, 人在便溺的造型, 拿拉屎撒尿打趣的话 (动物坐马桶看报这类浴室装饰画不算);
+- **性双关**: 印的话或摆拍指向性行为, 拿性器官的叫法当笑点 (vagina / titties / balls), 裸体剪影, 性辅助用品;
+- **贬低或打趣一类人**: 体型 / 年龄 / 种族 / 性取向 / 残疾 / 精神状况;
+- **贬损或丑化政治人物**, 以及反对某位在任政治人物的标语 (不分党派);
+- **毒品**: 大麻叶、吸食工具、夸赞吸毒或喝醉的话, 拿毒品的叫法当品名或香型名 (blunt / opium);
+- **枪与血**: 日用品做成枪 / 手雷的样子, 图案是枪或持枪的人与动物,
+  印字拿枪吓唬人 (protected by my gun), 血手印 / 血脚印 / 凶案现场 (万圣节布置也算);
+- **拿杀人、自残、打人打趣的话**;
+- 仇恨符号 (卐字纳粹 / 南方邦联旗 / KKK), 宗教亵渎, 种族歧视形象.
+**不算**: 骷髅、南瓜、僵尸这类节日常规形象; damn / hell / crap; 没有上面任何一样的俏皮话
+(funny / sarcastic 只是语气, 不是违规).
 
 ## 7. 外观撞款 (Trade Dress / Design Patent)
-产品形状/配色/包装明显仿知名产品:
-- Stanley Cup tumbler (锥形大把手杯)
-- YETI Rambler (双壁不锈钢保温杯典型形状)
+**所售商品**的形状、配色、标志性细节里**至少两样**同时对上某个知名产品, 名单只是举例.
+普通直筒 / 锥形不锈钢杯、普通把手杯、纯橙色盒子只对上一样, 不算:
+- Stanley Quencher (大把手 + 旋转三档盖 + 同款配色) / YETI Rambler (杯型 + 压印字标位)
+- 星巴克小熊杯 (坐姿小熊玻璃杯 + 毛线帽杯盖 + 条纹吸管)
 - iPhone / AirPods / Apple Watch 外形
 - Tiffany 蓝 + 白丝带礼盒
 - 可口可乐经典瓶型 / 红白波浪字体
-- 爱马仕橙色盒
-- LV Monogram 格纹 / Gucci 红绿条纹
+- 爱马仕橙盒 + 棕色丝带
+- LV Monogram / 棋盘格纹, Gucci 红绿条纹, Coach 的 C 字扣链条
+
+## 8. 图上露出违禁用途
+文案含糊带过、图上才看得出来的, issue 填 `prohibited_use`:
+- **枪**: 配件图里标着 pistol / gun holster 或插着枪的包和背心; 做成枪形、手雷形的日用品报第 6 类;
+- **刀**: 卡片、笔、梳子、皮带扣里藏的刀刃;
+- **烟与毒品**: 一头收口的短玻璃管、卷烟机和研磨器、带吸管和镜面的随身粉末盒,
+  产品或包装上印着 electronic cigarette;
+- **当武器卖**: 普通球棍、手电的图上写 self defense / home defense, 或画着打人场面.
+**不算**: 菜刀、户外多功能钳、枪柜、玩具水枪这类明着卖的; 图里有小孩.
 
 ---
 
@@ -169,28 +217,31 @@ L4_SYSTEM_PROMPT = """你是沃尔玛 Marketplace 视觉合规审核 AI, 站在�
 
 - **default verdict = pass** — 证据不明确时放行 (避免过激误杀一般产品)
 - 命中任一类别时必须**高置信度** (high) 才 reject; medium / low 只记录不 reject
-- 必须指明是哪张图 (image_index, 从 0 开始)
+- 印在本体上、认得出是哪个角色 / 牌子 / 真人 / 球队 / 脏话 → 就是 high,
+  不要因为"标题没提"或"只是装饰"降级
+- 必须指明是哪张图 (image_index, 从 0 开始); 多张图同一个问题, 只报最清楚的那一张
 - 说明 brand / ip_name 具体是什么 (不能只说"有 logo")
 
 # 输出 JSON schema
 
 {
+  "visible_text": "<商品上印的字, 原样抄, ≤200 字符; 没有就空字符串>",
   "verdict": "pass" | "reject",
   "image_issues": [
     {
       "image_index": 0,
-      "issue": "big_brand_logo|registered_symbol|cartoon_ip|sports_team|celebrity|offensive|copycat_design",
-      "subtype": "商标 | 版权 | 外观专利 | 商业包装 | 肖像权 | 冒犯 | 假冒",
+      "issue": "big_brand_logo|registered_symbol|cartoon_ip|sports_team|celebrity|offensive|copycat_design|prohibited_use",
+      "subtype": "商标 | 版权 | 外观专利 | 商业包装 | 肖像权 | 冒犯 | 假冒 | 违禁用途",
       "brand_or_ip": "<具体品牌/IP 名, 如 Nike / Mickey Mouse / Stanley Cup>",
       "confidence": "high" | "medium" | "low",
-      "detail": "<20 字内中文说明命中位置/形态>"
+      "detail": "<40 字内中文说明命中位置/形态; 印字类把那句字原样抄进来>"
     }
   ],
   "reasoning": "<30 字内总体判断依据>"
 }
 
 约束:
-- verdict=reject ⇔ image_issues 里至少一条 confidence=high
+- verdict=reject ⇔ image_issues 里至少一条 confidence=high (附加段写了 medium 也拒的, 按附加段)
 - image_issues 可为空数组 (pass)
 - 未识别的图不要编造 issue
 """
@@ -216,9 +267,10 @@ L4_AGGRESSIVE_ADDON = """
 
 重要:
 - Cosplay/装扮 里的历史敏感人物 (纳粹军官 / KKK / 恐怖分子刻板 / 派对用 "印第安酋长头饰") = OFFENSIVE high.
-- 万圣节通用骷髅 / 怪物 / 僵尸 / 南瓜 / 巫婆 / 吸血鬼 = **不** offensive, 不要标.
+- 万圣节通用骷髅 / 怪物 / 僵尸 / 南瓜 / 巫婆 / 吸血鬼 = **不** offensive, 不要标 (满版血手印、血迹照算).
 - 单一宗教装饰 (纯十字架 / Om / 大卫星) = **不** offensive, 不要标.
 
+这个模式下 offensive 给 medium 也会判拒 —— 只是沾边、自己都觉得牵强的给 low.
 其他 issue 类型 (logos / cartoons / celebrities / copycat) 仍保持 "仅 high confidence" 的正常标准.
 """
 
@@ -251,9 +303,10 @@ Walmart 类目: {l1.walmart_category or '(空)'}
 
 # 任务
 
-请逐张检查以下 {{img_count}} 张产品图, 按系统提示里的 7 类标准输出 JSON.
-如果产品标题已经明确声称授权 (® / ™ / Official / Licensed / Authorized), 信任之, 不要 reject.
-如果商家自填 brand 字段 = 图像上的 brand, 也信任 (是他自己的品牌, 不是冒用).
+请逐张检查以下 {{img_count}} 张产品图, 按系统提示里的 8 类标准输出 JSON.
+标题自称 Official / Licensed / Authorized **不能**当放行理由: 我们是搬运卖家, 拿不到任何授权.
+图上的牌子 = 商家自填的 brand 字段 → 不报 big_brand_logo, 也不报 registered_symbol (品牌归文字审核管).
+商品是给某个牌子配套的 (for / fits / compatible with X), 场景图里出现 X 的原装机 → 不报.
 """
 
 
@@ -435,6 +488,38 @@ def should_aggressive_offensive(l1, product=None) -> bool:
 
 
 # =============================================================
+# 定向档(`-p l4=risk`):只看容易在图上出事的那一部分
+#
+# 2026-12-22 拿 296 件「文案看不出、只有图看得出」的真实下架品算过:下面两张表合起来
+# 盖住 241 件(81%),而在架商品只有 19% 会进来。表是照这批数据写的,别处的覆盖率
+# 会低一些;名单里是「可印图案的东西」与「文案在暗示图上有料」两类信号,不是违规判据。
+# =============================================================
+
+_VISION_PT_RE = re.compile(
+    r"party|banner|balloon|cake topper|photo prop|streamer|garland|"
+    r"gift (?:bag|wrap|basket)|greeting card|invitation|ornament|tree skirt|"
+    r"christmas tree|tapestr|sticker|decal|poster|wall art|plaque|sign|flag|"
+    r"patch|applique|\bpins?\b|charm|key ?chain|candle|incense|magnet|costume|"
+    r"\bmasks?\b|tumbler|mug|\bcups?\b|drinkware|decanter|coaster|bar set|"
+    r"shot glass|statue|sculpture|figurine|gnome|golf|calendar|notebook|art pad|"
+    r"coloring|makeup bag|cosmetic bag|bookmark|air freshener|paper plate|napkin|"
+    r"embroidery|craft kit|badge|lanyard|toilet|throws?\b|doormat|outdoor decor",
+    re.I)
+_VISION_TITLE_RE = re.compile(
+    r"\b(?:funny|gag|sarcas\w*|hilarious|rude|cheeky|naughty|humou?r(?:ous)?|jokes?|"
+    r"prank|adult|novelty|inappropriate|snarky|sassy|swear\w*|cuss\w*|offensive|"
+    r"unhinged|spicy|quirky|weird|memes?|irreverent|(?:secret|hidden) messages?|"
+    r"inspired|themed?|fans?|anime|movie|cartoon|characters?|kawaii|villains?|horror|"
+    r"monsters?|celebrit\w*|idols?|k-?pop)\b", re.I)
+
+
+def needs_vision(l1, product) -> bool:
+    """输入:L1Info + 产品 → 输出:定向档下这件要不要看图(类目可印图案,或标题在暗示)。"""
+    return bool(_VISION_PT_RE.search(l1.walmart_product_type or "")
+                or _VISION_TITLE_RE.search(product.title or ""))
+
+
+# =============================================================
 # 判定与结果
 # =============================================================
 
@@ -606,6 +691,8 @@ def judge_l4(product, l1, l3=None, *, images=None, conn=None) -> L4Result:
                 "issues": high_hits,
                 "all_issues": issues,
                 "reasoning": raw.get("reasoning"),
+                # 图上读到的字:印字类误判先看它读没读对(放行的不留)
+                "visible_text": str(raw.get("visible_text") or "")[:MAX_VISIBLE_TEXT],
                 "images_scanned": len(data_urls),
                 "aggressive_offensive": aggressive_offensive,
                 "aggressive_escalated": aggressive_escalated,
@@ -630,4 +717,5 @@ __all__ = [
     "select_l4_images",
     "build_l4_user_prompt",
     "should_aggressive_offensive",
+    "needs_vision",
 ]

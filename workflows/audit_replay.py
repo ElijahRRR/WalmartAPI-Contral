@@ -8,6 +8,16 @@
   python cli.py audit_replay -p tag=改提示词前         # 首次:抽样 + 落库
   python cli.py audit_replay -p tag=改提示词前         # 再跑:**重放同一批 asin**,原地覆盖
   python cli.py audit_replay -p limit_per_category=30 # 每个期望类别的封顶
+  python cli.py audit_replay -p set=labeled           # 考**逐件标注过的固定考卷**(下一段)
+  python cli.py audit_replay -p set=labeled -p l4=on  # 连看图审核一起考(按图计费)
+
+**固定考卷**(`set=labeled`,2026-12-22):`refdata/audit/labeled_2026q4.tsv`,每一条
+违规都由 AI 逐件看过全文和图片(不是人工标的,抽过一批盲评;PFAS 那组按字面匹配),
+写明具体原因与「光看文案能不能拦」;看不出原因的、像沃尔玛误判的**不在里面**。
+⚠ 正例里剔掉过新版判拒且认定是漏网真违规的几件,拿它比新旧两版略偏向新版。
+与随机抽样互补:随机抽样回答「整体准不准」,但里面混着误判和看不出的,召回天然上不去;
+固定考卷回答「**该拦的这几百件,现在拦得住几件**」。
+每次都是同一批,报告按分组报召回(「文案」组归 L0/L3 管,「只有图」组不开 L4 恒为 0)。
 
 **它回答一个问题**:换了判据之后,这条链对"沃尔玛已经裁决过的商品"判得对不对,
 以及**有没有比旧链更爱误伤在售品**(所有者定稿 §六.5 的底线:正例误伤率不高于旧链)。
@@ -52,6 +62,7 @@
 换一批就换 tag。
 """
 
+import csv
 import logging
 import random
 import time
@@ -74,7 +85,7 @@ logger = logging.getLogger("workflows.audit_replay")
 
 # ── 参数 ─────────────────────────────────────────────────────────────────────
 _KNOWN_PARAMS = {"neg", "pos", "seed", "tag", "workers", "limit_per_category",
-                 "pos_days"}
+                 "pos_days", "set", "l4"}
 # cli 自己塞的键(与 product_audit 同款白名单:每加一个 cli 级开关都会重演
 # 2026-08-16 那次「--dry-run 让工作流起不来」)
 _CLI_INJECTED = {"execute", "dry_run"}
@@ -295,6 +306,8 @@ class Opts:
     pos_days: int               # 正例最少在线天数(沃尔玛的沉默要够久才算证据)
     dry_run: bool
     conn_note: str = ""         # 连接余量钳制说明(db_guard 回填)
+    labeled: bool = False       # set=labeled:考固定考卷,不抽样
+    l4: str = ""                # '' / 'on' / 'risk'(同 product_audit 的 l4)
 
 
 @dataclass
@@ -344,7 +357,14 @@ def _parse_params(params: dict) -> Opts:
     workers = min(workers, resources.AUDIT_WORKERS_MAX)
     tag = str(params.get("tag", "")).strip() or (
         f"{datetime.now().strftime('%Y%m%d')}-{resources.AUDIT_RULES_VERSION}")
-    return Opts(neg=neg, pos=pos, seed=_int("seed", _DEFAULT_SEED), tag=tag,
+    which = str(params.get("set", "")).strip().lower()
+    if which not in ("", "labeled"):
+        raise ValueError(f"set 只支持 labeled(收到 {which!r});不给就是随机抽样")
+    l4 = str(params.get("l4", "")).strip().lower()
+    if l4 not in ("", "off", "on", "risk"):
+        raise ValueError(f"l4 只支持 on / risk / off(收到 {l4!r})")
+    return Opts(labeled=which == "labeled", l4="" if l4 == "off" else l4,
+                neg=neg, pos=pos, seed=_int("seed", _DEFAULT_SEED), tag=tag,
                 workers=workers, cap=cap,
                 pos_days=_int("pos_days", _DEFAULT_POS_DAYS),
                 dry_run=bool(params.get("dry_run")))
@@ -669,6 +689,29 @@ def _stored_samples(conn, tag: str) -> list:
     return out
 
 
+def labeled_samples(path, policy_names) -> list:
+    """输入:固定考卷 TSV + 政策表名 → 输出:Sample 列表(类别不在政策表里直接抛)。
+
+    分层键 = 「从哪看得出·哪一类」(如「文案·知识产权」),报告按它报召回。
+    """
+    known = set(policy_names)
+    out = []
+    with open(path, encoding="utf-8", newline="") as f:
+        for r in csv.DictReader(f, delimiter="\t"):
+            reject = r["expected"] == "reject"
+            cat = None
+            if r["policy"]:
+                cat = resolve_policy(r["policy"], known)
+                if not cat:
+                    raise RuntimeError(f"固定考卷里的类别 {r['policy']!r} 不在政策表里"
+                                       f"(asin={r['asin']});改了表名要同步改考卷")
+            out.append(Sample(
+                asin=r["asin"], expected_verdict=r["expected"], expected_category=cat,
+                stratum=(f"{r['visible_in']}·{r['group']}" if reject else "正例"),
+                source="neg" if reject else "pos", reason=r["why"]))
+    return out
+
+
 def _load_products(conn, asins: list) -> dict:
     """输入:连接 + asin → 输出:{asin: ProductInfo}(行的形状与生产候选同源)。"""
     if not asins:
@@ -713,10 +756,10 @@ def pending_kind(outcome) -> str:
 
 
 def _judge_all(conn, ctx, samples: list, products: dict,
-               workers: int) -> dict:
+               workers: int, l4: str = "") -> dict:
     """输入:连接 + ctx + 样本 + 产品 → 输出:{asin: AuditOutcome or 异常}。
 
-    与生产同一条链:`audit_one(run_l3=True, run_l4=False)`(L4 默认关,批复 #2),
+    与生产同一条链:`audit_one(run_l3=True)`,L4 默认关(批复 #2)、`-p l4=` 才开,
     **不落 runs/hits、不写结论** —— 判完就把 AuditOutcome 留在内存里。
     并发形态照 `product_audit`:每个 worker 一条 autocommit 连接(判定期间
     连接被握着),首条串行预热省一批前缀缓存 miss(`services/audit_pool`)。
@@ -741,7 +784,8 @@ def _judge_all(conn, ctx, samples: list, products: dict,
             c = pool.get()
             try:
                 return audit_rules.audit_one(product, ctx, c,
-                                             run_l3=True, run_l4=False)
+                                             run_l3=True, run_l4=bool(l4),
+                                             l4_risk=l4 == "risk")
             finally:
                 pool.put(c)
 
@@ -911,7 +955,9 @@ def report(rows: list, meta: dict, limit: int = 15) -> tuple[list, list]:
     pos = [r for r in rows if r["source"] == "pos"]
     labelled = [r for r in neg if r["expected_category"]]
     judged = [r for r in rows if r["got_verdict"]]
-    origin = ("样本取自 run_tag 既有行(**未重新抽样**,与上一次同 tag 的报告"
+    origin = (f"**固定考卷** {meta['labeled']} 条(库里没有的 {meta.get('absent', 0)} 条"
+              f"不参加);L4 看图 {meta.get('l4') or '没开'}" if meta.get("labeled")
+              else "样本取自 run_tag 既有行(**未重新抽样**,与上一次同 tag 的报告"
               "逐条可比)" if meta.get("reused")
               else f"样本本轮抽样(seed={meta['seed']};每类封顶 {meta['cap']})")
     head = [
@@ -996,6 +1042,13 @@ def report(rows: list, meta: dict, limit: int = 15) -> tuple[list, list]:
         body.append(f"  **判据召回**(只算 L3 政策判据的 {len(judged_neg)} 条反例):"
                     f"{_pct(len(judged_rec), len(judged_neg))}"
                     f" ← **要看判据行不行,只能看这个数**")
+
+    if meta.get("labeled"):
+        body.append("  固定考卷分组召回(「文案」= 光看文字就该拦;「只有图」= 不开 "
+                    "L4 看图就拦不住,没开时是 0 属正常):")
+        for k in sorted(strata):
+            grp = [r for r in neg if r["stratum"] == k]
+            body.append(f"    {k}:{_pct(sum(r['got_verdict'] == 'reject' for r in grp), len(grp))}")
 
     # ② 类别准确率 + 混淆表
     # ⚠ 两个分母都要给:只报端到端(分母 = 全部带类别反例)会把"没判拒"的
@@ -1135,7 +1188,10 @@ def run(params: dict) -> str:
         # seed 只保证"同一份候选面上抽同一批",而候选面 `catalog.walmart_items`
         # 每天被 catalog_sync 重写 —— 隔天同 seed 就不是同一批了,而两份报告
         # 长得一模一样。想换样本就换 tag。
-        stored = _stored_samples(conn, opts.tag)
+        # 固定考卷每次都从文件读:它本来就不变,不必靠 tag 锁样本
+        fixed = (labeled_samples(paths.audit_seed_file(resources.AUDIT_LABELED_SET),
+                                 policy_names) if opts.labeled else [])
+        stored = fixed or _stored_samples(conn, opts.tag)
         neg_stats: dict = {}
         pos_stats: dict = {}
         cap = opts.cap or 0
@@ -1162,6 +1218,7 @@ def run(params: dict) -> str:
                                        expected_category=None, stratum="正例",
                                        source="pos") for a in pos_asins]
         products = _load_products(conn, [s.asin for s in samples])
+        absent = len(samples) - len([s for s in samples if s.asin in products])
         samples = [s for s in samples if s.asin in products]
         if not samples:
             # 一条样本都没有:空报告只会让人以为"跑过了"。把两条漏斗打出来 ——
@@ -1205,6 +1262,11 @@ def run(params: dict) -> str:
                 cost_head,
             ]
             lines += pos_scope_lines(pos_stats)      # 与 report() 同一份
+            if opts.labeled:
+                lines.append(f"固定考卷 {len(fixed)} 条,其中 {absent} 条"
+                             f"在 catalog.products 里没有(或没标题),不参加本轮")
+            if opts.l4:
+                lines.append(f"L4 看图:{opts.l4}(⚠ 上面的预估成本**不含**看图费用)")
             if opts.conn_note:
                 lines.append(opts.conn_note)
             by = Counter(s.stratum for s in picked)
@@ -1225,7 +1287,7 @@ def run(params: dict) -> str:
         _llm.reset_usage_stats()
         audit_l3.reset_stats()
         audit_reason.reset_stats()
-        outcomes = _judge_all(conn, ctx, samples, products, opts.workers)
+        outcomes = _judge_all(conn, ctx, samples, products, opts.workers, opts.l4)
         old = _old_runs(conn, [s.asin for s in samples])
         rows = _result_rows(samples, outcomes, old)
         written = _write_results(conn, opts.tag, rows)
@@ -1237,6 +1299,7 @@ def run(params: dict) -> str:
     meta = {"tag": opts.tag, "seed": opts.seed, "cap": cap,
             "elapsed": elapsed, "neg_stats": neg_stats, "pos_stats": pos_stats,
             "cost_lines": cost_lines, "reused": bool(stored),
+            "labeled": len(fixed), "absent": absent, "l4": opts.l4,
             "pos_wanted": opts.pos}          # 要了却没抽到 → 首行点名
     summary, full = report(rows, meta)
     paths.reports_dir().mkdir(parents=True, exist_ok=True)

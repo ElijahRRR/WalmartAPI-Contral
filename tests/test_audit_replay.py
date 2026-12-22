@@ -74,7 +74,8 @@ def test_it_does_not_even_import_the_writing_channels():
     # audit_store 只准用来渲染"具体内容"那一格,不准落库
     assert "audit_store.conclusion_detail(" in src
     assert "write_conclusion" not in src and "persist_run" not in src
-    assert "run_l4=False" in src            # L4 默认关(批复 #2)
+    assert "run_l4=bool(l4)" in src         # L4 默认关(批复 #2),`-p l4=` 才开
+    assert ar._parse_params({}).l4 == ""
 
 
 def test_the_docstring_discloses_the_llm_cache_write():
@@ -926,13 +927,16 @@ def test_content_family_names_are_guarded_against_the_policy_table():
     # 2026-09-03 C 批:L0 的 Made in USA 也自报一个写死的政策名,同一道闸
     assert resources.AUDIT_PRODUCT_CLAIMS_POLICY in names
     assert resources.AUDIT_PFAS_POLICY in names      # 2026-12-22 PFAS 宣称硬拒
+    assert resources.AUDIT_OFFENSIVE_POLICY in names     # 2026-12-22 粗口硬拒
     ok = frozenset({resources.AUDIT_IP_POLICY,
+                    resources.AUDIT_OFFENSIVE_POLICY,
                     resources.AUDIT_PRODUCT_CLAIMS_POLICY,
                     resources.AUDIT_PFAS_POLICY,
                     *resources.AUDIT_CONTENT_POLICIES})
     ru.check_rule_policies(ok)                       # 对得上:不抛
     # 43 那一页在表里被改成了别的拼写 → 装配即炸,并点名该改哪个常量
     drifted = frozenset({resources.AUDIT_IP_POLICY,
+                         resources.AUDIT_OFFENSIVE_POLICY,
                          resources.AUDIT_PRODUCT_CLAIMS_POLICY,
                          resources.AUDIT_PFAS_POLICY,
                          "Content standards overview (renamed)",

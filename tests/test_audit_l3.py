@@ -338,7 +338,7 @@ def test_S1_人工验收回改的三件事都在():
             "**带某个部件 ≠ 是那类设备;提到某个东西 ≠ 是那个东西",
             "面向谁做的,就是本体的一部分",
             # ② 第三类命中
-            "# 判定的四类命中",             # 2026-12-22 加 D 类后由三变四
+            "# 判定的五类命中",             # 2026-12-22 加 D、E 后由三变五
             "## C. 附条件允许",
             "Allowed with restriction",
             "must be certified",
@@ -978,7 +978,12 @@ def _class_c(s1: str) -> str:
 
 def _class_d(s1: str) -> str:
     """输入:S1 → 输出:只含 D 类的那一节。"""
-    return s1[s1.index("## D. "):s1.index("# 输出的五段")]
+    return s1[s1.index("## D. "):s1.index("## E. ")]
+
+
+def _class_e(s1: str) -> str:
+    """输入:S1 → 输出:只含 E 类的那一节。"""
+    return s1[s1.index("## E. "):s1.index("# 输出的五段")]
 
 
 def _flat(text: str) -> str:
@@ -1017,7 +1022,7 @@ def test_S1_缺证即禁_写在Prohibited列的那一半也要判():
         assert must in s1, must
     # 两条老护栏不许被这一节吃掉(D 类那节不许复述这两句,否则这里删了也不红)
     assert "拿不准不拒" in _class_c(s1) and "按类目名连坐整类" in _class_c(s1)
-    # 顺序:先定本体 → 四类命中(C 类要引用本体的结论)
+    # 顺序:先定本体 → 五类命中(C 类要引用本体的结论)
     assert s1.index("# 先定") < s1.index("## C. 附条件允许")
 
 
@@ -1038,16 +1043,16 @@ def test_S1_写的话印的字本身违禁_本体那一节给了出口():
     D 类里的话,模型定完本体就已经判 pass 了(「定了又不用」,规格 §8.11)。
     """
     s1 = audit_l3._S1
-    body = s1[s1.index("# 先定"):s1.index("# 判定的四类命中")]
+    body = s1[s1.index("# 先定"):s1.index("# 判定的五类命中")]
     assert "图案装饰" in body                          # 老护栏还在
-    assert "只有一种情况不看本体" in body
-    assert "→ 走 D 类,本体再合规也不算过关" in body
-    # 顺序:本体 < C < D < 输出五段 < 品牌段
-    marks = ["# 先定", "## C. 附条件允许", "## D. ", "# 输出的五段",
+    assert "**只有两种情况不看本体**,本体再合规也不算过关" in body
+    assert "→ 走 D 类" in body and "→ 走 E 类" in body
+    # 顺序:本体 < C < D < E < 输出五段 < 品牌段
+    marks = ["# 先定", "## C. 附条件允许", "## D. ", "## E. ", "# 输出的五段",
              "# 品牌证据怎么判"]
     assert [s1.index(m) for m in marks] == sorted(s1.index(m) for m in marks)
-    # 输出里要有 D 可填,否则判到 D 只能硬标成 A,假理由进飞书和申诉
-    assert "属 A/B/C/D" in s1
+    # 输出里要有 D/E 可填,否则判到只能硬标成 A,假理由进飞书和申诉
+    assert "属 A/B/C/D/E" in _flat(s1)
 
 
 def test_S1_D类的刹车一条都不许少():
@@ -1080,7 +1085,8 @@ def test_S1_D类的刹车一条都不许少():
             "否定句与免责句(`not intended to treat …`)、讲功能的(removes X)→ 也不是",
             "讲材质的(contains X)不是宣称,那是物料,回 A 类看政策禁不禁这种物料",
             "**同一节**的 Allowed 与 Allowed with restriction 读完,落进去就放行",
-            "脏字本来就长在那句俗语里、整句又不是在骂人 → 放行",
+            "弱脏字本来就长在那句俗语里、整句又不是在骂人 → 放行",
+            "强脏字(含打码和谐音)不走这条",                  # 不写明,FTS 会走俗语放行
             "去掉它,话的意思一点没变)→ 不是俗语,不放行",
             "光看文案证伪不了 → 不算,也别拿「我们没证书」去补这个洞",
             "两句原话互相打架(如实写明来源的不叫打架)",      # viscose from bamboo
@@ -1090,7 +1096,13 @@ def test_S1_D类的刹车一条都不许少():
             "不覆盖听着像的另一件事(PFAS-Free 不等于 BPA-Free)",
             "没说禁什么,不许拿来当 `policy_quote`",          # 兜底句
             "**内容标准两页不算**",                          # 全大写、促销词、年份
-            "→ 不归 D 类,原来怎么判就怎么判",                # 知产照旧,别引去品牌词表
+            "→ 不归 D 类,看 E 类和「品牌证据怎么判」",
+            # 照实际执行判的几处:都有真实下架撑着(规格 §8.16),每处两头都钉
+            "普通人听得出是哪个脏字,就算",
+            "**实际照样成批下架,这一句不许拿来放行**",        # Allowed 列那句打码豁免
+            "damn / hell / crap 这类弱脏字 → 不算",
+            "写成参数的(承重 500 lbs、big and tall)、过生日的人拿自己变老自夸的 → 不算",
+            "没引出那句话 → 手里没有原文 → 不算",             # 只说 funny / gag 的
             "**把这句话从商品和文案里拿掉,商品是不是就能卖了?**"):
         assert must in d, must
     # ⚠ 不许出现「受限 = 不算禁止」一类的话:化妆品、保健品那几篇写的正是
@@ -1110,3 +1122,35 @@ def test_S1_加D类时顺带改的三句():
     assert "商品上印了字的,把那句话原样放进括号" in s1
     # D 类条款多是「父句 + 子项」,只许抄一句的话会被当成「抄不出 = pass」
     assert "条款是「父句 + 子项」的,抄父句接那一条子项" in s1
+
+
+def test_S1_E类_两样都要_刹车一条都不许少():
+    """2026-12-22 逐件看过 456 件知产下架:一百多件是影视动漫、名人、球队周边,文案里
+    就看得出是谁,而旧提示词没有任何一节讲「上游没给品牌证据时,角色周边怎么判」。
+    放行的那几条同样要钉:掉了哪条,适配配件和节日用品就会成片误拒。"""
+    e = _flat(_class_e(audit_l3._S1))
+    for must in (
+            "**每件商品都要**把标题、五点、描述再读一遍",
+            "① **点得出是谁**", "② **那个名字是卖点**",
+            "**拆开塞进别的词**",                             # Star Themed Wars 这种躲法
+            "还有别的合理解释 → 不算",
+            "写了 unofficial / inspired / not affiliated 不减轻",
+            # 放行的五条
+            "把那个名字换成一个尺寸或型号,**东西还是同一件** → 适配,不算",
+            "**谁都能用的题材**", "圣诞老人、雪人、恐龙",
+            "**没有具体名字的风格**:anime、K-pop、retro game、princess、football fan → 不算",
+            "**碰巧同形**",
+            "**这件商品自己的牌子**(品牌栏、标题开头那个)→ 归下面「品牌证据怎么判」"):
+        assert must in e, must
+
+
+def test_S1_战术与文案自加的用途_两头都写了():
+    """`marketed as tactical` 是通知原话,政策页上没有,模型自己引不出来。
+    同词没出事的在架品比出事的多一倍(橡皮筋、牵引绳、迷彩饭盒),放行那半句不能掉。"""
+    s1 = _flat(audit_l3._S1)
+    b = s1[s1.index("## B. "):s1.index("## C. ")]
+    assert "`Walmart's policy prohibits the sale of items marketed as tactical.`" in b
+    assert "带 MOLLE,或整条文案围着 tactical / police 讲 → 算" in b
+    assert "拿它形容绳子扣子结实,`military grade`,军绿与迷彩花纹" in b and "→ 不算" in b
+    assert "自称能当儿童座椅(child seat)" in b
+    assert "成人通用品标题里顺手带一个 Kids / Girls" in b

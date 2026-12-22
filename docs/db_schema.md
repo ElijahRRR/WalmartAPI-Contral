@@ -499,6 +499,10 @@ CREATE TABLE catalog.product_events (
 -- (`services/blacklist._judge_events` → 该不该拉黑)只读码、不再拿原文重判:
 --   category / name        新 16 码与中文名(写入方 problem_scan;存量由
 --                          `error_reclass -p scope=events` 回填)
+--   feed_id                **只有上架回执那一类有**(2026-12-22 起
+--                          `feed_track.record_rejects` 写,source='feed_poll');
+--                          在线报错那类没有。problem_scan._SQL_LAST_CAT 靠它把
+--                          上架拒排除在"上次归类"之外
 --   taxonomy_term          OTHER 是混装桶,`is_permanent` 靠这个显式词条
 --   taxonomy_version       增量谓词(同 audit_runs.audit_version 的套路)
 --   taxonomy_src           这一行的码是拿哪一级原文判的:records / items /

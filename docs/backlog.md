@@ -521,3 +521,55 @@ https://developer.walmart.com/us-marketplace/reference/post_v3-feeds-feedtype-pr
 
 纪律:**显式切换,不做自动兜底**(旧通道失败就换新通道重发 = 换方法重试,铁律禁止)。
 切换 = 一次代码改动 + 所有者点头,不是运行时开关。先用一个店、一小批做首跑核验载荷。
+
+## 十六、审核「文案本身就违禁」这一类没有名分(2026-12-22 所有者报的 5 个案例带出来的)
+
+所有者报的 5 个品,L3 当时全部放行。PFAS 那一类已用字面硬拒补上
+(`services/pfas_claims`,见 `docs/audit_pipeline.md` §2 第 6 条),下面是**没做**的。
+
+### 16.1 L3 提示词缺「D 类」(**待所有者拍板**,没改)
+
+`audit_l3._S1` 的三类命中 A 品类 / B 特征 / C 缺证,判的都是**商品本体**,开头还写明
+「不适用于图案装饰」。而有一批政策禁的就是**印的字、写的话**:粗口、药效宣称、
+「PFAS-Free」。这类品本体永远合规,三类都接不住,缺省又是 pass。
+
+⚠ 这是读提示词得出的推断,**没有用真模型重放证实**。按 `docs/audit_step3_spec.md`
+§8.8 的纪律,动提示词之前先从 `audit.replay_results` 导出「走到判据却判 pass」的
+反例逐条看。
+
+建议文案(接在 C 类之后):
+
+> ## D. 文字本身就是违禁对象(政策禁的是写的话、印的字,不问商品是什么)
+> 两条**同时**成立才算:① 政策 Prohibited 那一句自己点名对象是文字或图案
+> (`contain … claim` / `in the product title` / `profanity` / `makes claims of`);
+> ② 产品原文里有逐字对应的那句话。
+> 两条都有 → reject,本体合规也一样;「不适用于图案装饰」在这一类里不成立。
+> 不算 D 类:讲功能的(removes PFAS)、讲材质的(PTFE tape)、否定句、打码的粗口、
+> 需要外部证据才能证伪的宣称。Content standards 两页不单独作为拒绝依据。
+
+同批要改:`# 先定"本体"` 一节补一句「**做来给人吃的,就是本体的一部分**」(B0DJYBLK5L
+食用粉笔判成了普通粉笔);`detail` 的「属 A/B/C 哪一类」加 D;`tests/test_audit_l3.py`
+里钉三类标题与区段切片的几条;`AUDIT_RULES_VERSION` 递增。
+
+代价:L3 缓存全部失效重付。验收:§8.1 那 8 条必须仍然全对,再用 `audit_replay` 同 tag
+看误伤,不高于改前。
+
+### 16.2 还能做成字面硬拒的(**待所有者拍板**,一条没加)
+
+加任何一条之前先量在架命中数:L0 命中的在架品当天就会建删除建议并执行。
+
+- **不打码的强粗口**(B0D8HZNG29 门牌)。政策允许打码写法,俗语与书/媒体另有放行余地,
+  所以硬拒是从严取舍,不是政策原话。
+- **Made in USA 扩词**:现行正则漏掉政策点名 5 种写法里的 4 种(Made in America、
+  Grown in the USA、Assembled in America、Built in America),`Made in the U.S.` 也不命中。
+  我方载荷原产地恒写 China,带这类宣称必然自相矛盾。扩动词要同步扩否定式
+  (`_MADE_IN_USA_NEGATION`),并防「Made in Central America」。
+- **skin whitening / lightening**:政策逐字点名。
+
+### 16.3 文字判据够不着的
+
+- **图片上印的宣称**:PFAS 政策连商品图片一起禁,而图片原样取自亚马逊,L4 视觉缺省关、
+  提示词的 7 类里也没有 PFAS。
+- **图案版权**(B09TKSY7B1 花形饼干模具):文字里没有依据,只能靠沃尔玛的拒绝反哺黑名单
+  (2026-12-22 已接,见 `docs/error_taxonomy.md` §3.6)。
+- **PFAS 的同族词**:fluorine-free、PFA、GenX 政策没点名,`pfas_claims` 故意不收。

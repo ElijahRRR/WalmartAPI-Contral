@@ -46,7 +46,7 @@
   python cli.py product_audit -p from_sheet=1 -p gap_wait=45   # 缺数据等采集最多 45 分钟
   python cli.py product_audit -p from_sheet=1 -p gap_wait=0    # 缺数据只推采集不等(采集侧病了时)
 
-链路(2026-09-03 C 批瘦身后):领 catalog.products 待审行 → L0(五条硬拒
+链路(2026-09-03 C 批瘦身后):领 catalog.products 待审行 → L0(六条硬拒
 短路 + 一条 0 分软证据「品牌黑名单扫文案」,软的不终止)→
 L1(实证→报错实证→哨兵→映射表→候选+rerank)→ L2(只剩 R1 类目准入)→
 [L3 语义 → L4 视觉] → 类别映射 → 落 audit.audit_runs/audit_hits;真跑才写
@@ -109,7 +109,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from api import scraper
@@ -148,6 +148,29 @@ _MAX_WORKERS = resources.AUDIT_WORKERS_MAX
 # 新瓶颈,改成攒一批 executemany(见 audit_store.persist_runs)。
 # 批太大则一次失败要退回逐行的代价也大,200 是速度与隔离代价的折中。
 _PERSIST_BATCH = 200
+
+# **此刻在架**的品命中这些规则码时只报数、不落结论。落结论的后果是连锁的:
+# 在架品判拒 → problem_scan 建删除建议 → problem_product_cleanup 当天真删。新加
+# 一条硬拒规则等于一次性清掉全部存量命中,这件事由所有者看过数再定,不随规则
+# 上线自动发生。
+# ⚠ 判据是「这个品在不在架」,**不是「哪个 mode」**:在架品从别的路也会被重判 ——
+# 文案一变 product_ingest 就把 approved 翻回 pending,当晚 audit_sheet 领走;同一
+# ASIN 又贴给另一家店、手动 mode=stale / pass 也一样。只护 mode=online 的话,它们
+# 照样判拒、次日被删。
+# 不在架的品照常判拒。在架品又要上到别的店时,由 list_new 的 PFAS 闸拦。
+# 所有者定了要清存量 ⇒ 把码从这里删掉,下一轮 13:00 自动生效。
+_LISTED_REPORT_ONLY = frozenset({"phase0_pfas_claim"})
+
+# 「此刻还挂在沃尔玛上」的唯一写法(p = catalog.products),mode=online 的候选与
+# 上面那道豁免共用。口径与两条腿的理由见 `_pick_where` 的 online 段。
+_LISTED_SQL = ("(EXISTS ("
+               "SELECT 1 FROM catalog.walmart_items w "
+               "WHERE w.sku = p.asin AND w.missing_since IS NULL) OR EXISTS ("
+               "SELECT 1 FROM catalog.listing_sources ls "
+               "JOIN catalog.walmart_items w "
+               "ON w.store = ls.store AND w.sku = ls.sku "
+               "WHERE ls.source_type = 'amz' AND ls.source_key = p.asin "
+               "AND w.missing_since IS NULL))")
 
 # ⚠ 行的**形状**(SELECT 列表 + 买盒卖家 LATERAL)在
 # `services/audit_rules.PRODUCT_ROW_COLUMNS/_FROM` —— 回放工作流
@@ -506,14 +529,7 @@ def _pick_where(params: dict) -> tuple[str, dict]:
         # 第一条腿逐字保留今天的语义(走 walmart_items_sku_idx),第二条腿经
         # 登记簿(走 listing_sources_key_idx)**只覆盖新码** —— 存量 amz 行
         # source_key = sku,是第一条腿的子集,切换后才开始起作用。
-        return ("p.audit_status IS DISTINCT FROM 'rejected' AND (EXISTS ("
-                "SELECT 1 FROM catalog.walmart_items w "
-                "WHERE w.sku = p.asin AND w.missing_since IS NULL) OR EXISTS ("
-                "SELECT 1 FROM catalog.listing_sources ls "
-                "JOIN catalog.walmart_items w "
-                "ON w.store = ls.store AND w.sku = ls.sku "
-                "WHERE ls.source_type = 'amz' AND ls.source_key = p.asin "
-                "AND w.missing_since IS NULL))", {})
+        return f"p.audit_status IS DISTINCT FROM 'rejected' AND {_LISTED_SQL}", {}
     # 默认:新品 + pending 重试(退避 1 天:批次 B 的 pending 多为 PT 解不出,
     # 每小时重判只会无界追加 audit_runs,评审 P1-3)
     return _DEFAULT_CANDIDATE, {"cand_ver": resources.AUDIT_RULES_VERSION}
@@ -1755,6 +1771,21 @@ class Counts:
     tro_expo: int = 0       # 波及行数(逐店一行)
     tro_unjudged: int = 0   # 嫌疑但拿不到 L3 判定的品牌数
     tro_errors: int = 0     # 接线本身失败的次数(兜底触发必须见人)
+    # 在架品「只报数不落结论」的 (规则码, ASIN),见 _LISTED_REPORT_ONLY
+    listed_report: list = field(default_factory=list)
+
+
+def _report_only(conn, asin: str, outcome) -> str | None:
+    """输入:连接 + ASIN + 判定结果 → 输出:只该报数的规则码(该落结论返回 None)。
+
+    命中了 `_LISTED_REPORT_ONLY` 才查库,其余行零开销。
+    """
+    codes = [h.rule_code for h in outcome.all_hits]
+    if not codes or codes[0] not in _LISTED_REPORT_ONLY:
+        return None
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT {_LISTED_SQL} FROM (SELECT %s::text AS asin) p", (asin,))
+        return codes[0] if cur.fetchone()[0] else None
 
 
 def _summary(opts: Opts, counts: Counts, stage_stats: dict, l1s: dict,
@@ -1780,6 +1811,16 @@ def _summary(opts: Opts, counts: Counts, stage_stats: dict, l1s: dict,
             f"stages=L0:Phase0 未命中 {counts.l0_untouched} 个**保持原状态**"
             f"(approved 仍 approved、pending/未审仍无结论;不落 runs、不盖版本,"
             f"仍在候选集 —— 要终局请补全链重审)")
+    if counts.listed_report:
+        # 逐规则报数 + 点名几个,给所有者定"存量要不要清";每轮都报 = 没清就一直在
+        by: dict[str, list[str]] = {}
+        for code, asin in counts.listed_report:
+            by.setdefault(code, []).append(asin)
+        for code, asins in sorted(by.items()):
+            lines.append(
+                f"⚠ 在架命中「{audit_reason.explain_hit(code, {})}」{len(asins)} 个,"
+                f"**只报数、未判拒、不会删除**(新规则,存量由所有者定):"
+                f"{','.join(asins[:10])}{'…' if len(asins) > 10 else ''}")
     if l1s.get("llm_called", 0) or l1s.get("no_candidate", 0):
         lines.append(f"L1 rerank:调用 {l1s['llm_called']}"
                      f"(失败 {l1s.get('llm_failed', 0)}/坏 JSON {l1s.get('bad_json', 0)}),"
@@ -2040,6 +2081,7 @@ def run(params: dict) -> str:
                "new": 0, "expo": 0, "errors": 0}
         row_errors, consec_errors = 0, 0
         l0_untouched = 0
+        listed_report: list[tuple[str, str]] = []
         warmup_n = 0                 # 首条串行预热(整轮最多一次,见 audit_pool)
         done_n = 0
         cand_n = 0                   # 累计取到的候选行数(摘要报它,取代 len(rows))
@@ -2169,6 +2211,10 @@ def run(params: dict) -> str:
                                 l0_untouched += 1
                                 consec_errors = 0
                                 continue
+                            if (code := _report_only(conn, asin, outcome)):
+                                listed_report.append((code, asin))
+                                consec_errors = 0
+                                continue
                             buf.append(outcome)
                             bad = _flush()
                             if bad:
@@ -2265,7 +2311,8 @@ def run(params: dict) -> str:
     stage_stats["L3_bad_policy"] = audit_l3.STATS.get("llm_bad_policy", 0)
     stage_stats["reason_missing"] = audit_reason.STATS.get("reason_missing", 0)
     tally = Counts(verdicts=counts, cand_n=cand_n, todo_n=todo_n,
-                   l0_untouched=l0_untouched, adopted_n=adopted_n,
+                   l0_untouched=l0_untouched, listed_report=listed_report,
+                   adopted_n=adopted_n,
                    warmup_n=warmup_n,
                    no_title=no_title, seller_missing=seller_missing,
                    row_errors=row_errors,

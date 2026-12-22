@@ -7,12 +7,12 @@ Made in USA / 品牌,外加一条软证据(品牌黑名单文案扫描)。
 设计原则(旧仓 phase0.py:3-13 原文):Phase0 的**硬拒**只处理"100% 确定不能上"
 的情况,不做文本级启发式 —— 判据要么是库里的等值查表,要么是字面声明的正则。
 
-**五硬一软,双输出**(2026-09-03 C 批,规格 §4.1;旧形态是"四条硬规则串行短路"):
+**六硬一软,双输出**(2026-09-03 C 批,规格 §4.1;旧形态是"四条硬规则串行短路"):
 
   硬拒(penalty -100,串行短路,任一命中即整条流水线终止、`blocked=True`):
     1. 黑名单三表(卖家 / ASIN / 亚马逊类目)  2. 商标符号 ®/™/℠/©
     3. 文案自述专利                          4. Made in USA 声明(原 L2 R10)
-    5. 品牌字段精确等值黑名单
+    5. 品牌字段精确等值黑名单                6. PFAS 类「不含」宣称(2026-12-22)
   软证据(penalty 0,**全部硬规则未命中才跑**,落 `Phase0Result.evidence`):
     · 品牌黑名单**文案**扫描(原 L2 R4)—— 命中不终止,随产品进 L3 由 LLM 判
       "提到 ≠ 卖的就是"(R6 误伤率 90% 的教训)。
@@ -45,7 +45,7 @@ import threading
 from typing import Any
 
 from registry import resources
-from services import category_blacklist, policy_names
+from services import category_blacklist, pfas_claims, policy_names
 from services.audit_models import Phase0Result, ProductInfo, RuleHit
 
 # 品牌文案扫描的自动机锁(product_audit workers>1 共享同一个 ctx;
@@ -381,6 +381,33 @@ def _check_made_in_usa(product: ProductInfo) -> Phase0Result:
 
 
 # =============================================================
+# 规则 3.7 —— PFAS 类「不含」宣称(2026-12-22)
+# =============================================================
+
+def _check_pfas_claim(product: ProductInfo) -> Phase0Result:
+    """输入:产品 → 输出:Phase0Result(文案宣称不含 PFAS/PFOA/PFOS/PTFE 即 blocked)。
+
+    政策第 27 节 Prohibited 列逐字禁的是**这句话**("PFAS-Free … or other similar
+    claim"),与商品是什么、是否真不含都无关;同页另有一条带厂商证书可放行的
+    "Free of Intentionally Added PFAS",搬运模式拿不出证书,一并拦。
+    扫描面 = 标题 + 全部五点 + 全部长描述(同 Made in USA),**逐字段**扫。
+    判据唯一出处 `services/pfas_claims`,上架载荷出口用的是同一个函数。
+    """
+    hits = pfas_claims.scan({"title": product.title,
+                             "bullet": list(product.bullet_points or []),
+                             "description": product.long_description})
+    if not hits:
+        return Phase0Result(blocked=False)
+    where, phrase = hits[0]
+    return Phase0Result(blocked=True, hits=[RuleHit(
+        stage="L0", rule_code="phase0_pfas_claim", penalty=-100,
+        detail={"matched": phrase, "field": where, "n_claims": len(hits),
+                "category": resources.AUDIT_PFAS_POLICY,    # 规则自报类别(§二)
+                "note": "沃尔玛禁止在标题/描述/图片里宣称不含 PFAS、PFOA、PFOS、"
+                        "PTFE,写了就禁售,与商品是否真的不含无关"})])
+
+
+# =============================================================
 # 规则 4 —— 品牌精准黑名单(brand 字段等值,不扫 title)
 # =============================================================
 
@@ -419,6 +446,15 @@ def _normalize_brand(raw: str) -> str:
     return " ".join(raw.lower().split())
 
 
+def brand_gate_key(raw) -> str | None:
+    """输入:品牌原文 → 输出:拿去比对品牌黑名单的键(空 / 占位符返回 None = 不比对)。
+
+    "这个品牌进了黑名单会牵连哪些在架"也用它算,两处不同键就会虚报或漏报。
+    """
+    norm = _normalize_brand(str(raw or "").strip())
+    return norm if norm and norm not in _NON_BRAND_PLACEHOLDERS else None
+
+
 def _check_brand(product: ProductInfo, ctx: Any) -> Phase0Result:
     """输入:产品 + 上下文 → 输出:Phase0Result(brand 规整后等值命中黑名单即 blocked)。
 
@@ -431,9 +467,8 @@ def _check_brand(product: ProductInfo, ctx: Any) -> Phase0Result:
     文案提到只当 0 分证据送 L3。
     黑名单含 PRS/Wen/Wilson 等通用词,误伤是现状不是 bug,双跑校准会看到。
     """
-    brand_raw = (product.brand or "").strip()
-    norm = _normalize_brand(brand_raw) if brand_raw else ""
-    if not norm or norm in _NON_BRAND_PLACEHOLDERS:
+    norm = brand_gate_key(product.brand)
+    if not norm:
         return Phase0Result(blocked=False)
 
     matched = ctx.brand_blacklist.get(norm)
@@ -576,11 +611,11 @@ def _scan_brand_mentions(product: ProductInfo, ctx: Any) -> list[RuleHit]:
 
 
 def check(product: ProductInfo, ctx: Any) -> Phase0Result:
-    """输入:产品 + 上下文 → 输出:Phase0Result(五硬规则短路,或软证据继续)。
+    """输入:产品 + 上下文 → 输出:Phase0Result(六硬规则短路,或软证据继续)。
 
     硬拒顺序(串行短路,命中即 blocked=True 返回,最多 1 条 hit):
     类目/卖家/ASIN 黑名单(规则 1,类目三种匹配已并入)→ 商标符号 →
-    专利声明 → Made in USA → 品牌字段精确等值。
+    专利声明 → Made in USA → 品牌字段精确等值 → PFAS 类「不含」宣称。
 
     **全部硬规则未命中**才跑软规则(品牌文案扫描),命中进 `evidence`、
     `blocked=False`,判定继续往 L1 走 —— 软证据**不终止流水线**
@@ -614,9 +649,16 @@ def check(product: ProductInfo, ctx: Any) -> Phase0Result:
     if r_brand.blocked:
         return r_brand
 
+    # 3.5 PFAS 类「不含」宣称 (2026-12-22)。排在硬规则**最后**:在架扫描对它只报数
+    #     (product_audit._LISTED_REPORT_ONLY),放前面会把本该由别的规则拒掉的品
+    #     也变成"只报数"
+    r_pfas = _check_pfas_claim(product)
+    if r_pfas.blocked:
+        return r_pfas
+
     # 4. 软证据:品牌黑名单文案扫描 (0 分,不终止;送 L3 判"提到还是卖的就是")
     return Phase0Result(blocked=False,
                         evidence=_scan_brand_mentions(product, ctx))
 
 
-__all__ = ["check", "normalize_amazon_category"]
+__all__ = ["brand_gate_key", "check", "normalize_amazon_category"]

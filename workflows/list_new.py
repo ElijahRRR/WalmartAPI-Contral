@@ -57,7 +57,9 @@ UPC 重发同一 SKU 也会失败(legacy_survey.md:1667),不是永久放弃。
   ⑥ 数据过滤:亚马逊库存 <5 淘汰(理由「亚马逊库存不足5」,数字随门槛
     常量);过了门槛,上架数量 = min(亚马逊库存, 限额表本店「最大库存」N),
     没设 N 就是亚马逊原数(所有者定稿 2026-09-25,换算唯一实现
-    store_limits.stock_for);配送超时不上架;品牌/制造商黑名单
+    store_limits.stock_for);配送超时不上架;
+    **PFAS 类「不含」宣称不上架**(2026-12-22:标题/五点/描述/变体值四处扫,
+    一致化之后再扫一次整份载荷,判据唯一实现 services/pfas_claims);品牌/制造商黑名单
     (两字段都查,brand=Generic 真品牌在 manufacturer 是常态);
     **店铺渠道闸**(限额表「配送限制」:标了 fba/fbm 就只上该渠道的货,
     **没标=不限制**;判定走 services/store_targets.channel_conflict 唯一谓词。
@@ -114,7 +116,8 @@ from api import feeds, feishu, llm, scraper, settings as settings_api
 from registry import db, paths, resources
 from services import amz_source, blacklist, \
     db_guard, kpi, listing_sheet, listing_sources, llm_cache, mp_conform, \
-    mp_mapper, notify_fmt as nf, pricing, product_events, product_ingest, \
+    mp_mapper, notify_fmt as nf, pfas_claims, pricing, product_events, \
+    product_ingest, \
     pt_spec, risk_gate, scrape_batches, sku_codec, store_limits, \
     store_targets, stores as stores_svc, upc_pool, variant_group, \
     variant_remap, variant_title
@@ -655,7 +658,20 @@ def _map_llm(conn, pt: str, spec, product: dict,
     visible = mp_mapper.finalize_visible(pt, raw_v, spec,
                                          images=product.get("images"),
                                          product=product)
-    return visible, raw_o
+    return visible, pfas_claims.drop_claims(raw_o)[0]
+
+
+def _payload_claims(visible: dict, orderable: dict) -> str | None:
+    """输入:一致化之后的整份载荷 → 输出:PFAS 类宣称的拒绝理由(没有返回 None)。
+
+    最后一道,正常不该命中:源文案在 `_gate_by_row` 拦过、LLM 属性在
+    `mp_mapper` 清过。它命中说明又多了一条没人知道的进文案的路 ——
+    所以整份逐字段扫,并把字段名写进理由。
+    """
+    hits = pfas_claims.scan({**(visible or {}), **(orderable or {})})
+    if not hits:
+        return None
+    return f"载荷含 PFAS 类宣称,沃尔玛禁售:{hits[0][0]} = {hits[0][1][:80]}"
 
 
 # 预备期占位 UPC(_spec_precheck 的生产验证方案):出参与 spec 一致化都不依赖
@@ -776,6 +792,9 @@ def _prep_rows(ready: list[dict], partners: dict[str, str], workers: int
         if missing:
             _dump_llm_debug(r["asin"], visible, orderable, missing, notes)
             return ("invalid", r, f"必填缺失:{','.join(missing[:6])}", None)
+        claims = _payload_claims(visible, orderable)
+        if claims:
+            return ("pfas", r, claims, None)
         return ("ok", r, None, (visible, orderable))
 
     with ExitStack() as stack:
@@ -798,7 +817,7 @@ def _prep_rows(ready: list[dict], partners: dict[str, str], workers: int
         with ThreadPoolExecutor(max_workers=workers) as ex:
             results = list(ex.map(_judge, ready))
 
-    cnt = {"invalid": 0, "title_short": 0, "llm_failed": 0}
+    cnt = {"invalid": 0, "title_short": 0, "llm_failed": 0, "pfas": 0}
     # 必填缺失**按店**再留一份(店铺事件账本要每店一条):全局那个数回答
     # "这一轮坏了多少行",答不了"是哪家店的货一直组不出合规载荷"
     by_store: dict[str, int] = {}
@@ -1471,7 +1490,10 @@ def _spec_precheck(ready: list[dict]) -> str:
             _v, _o, notes, missing = mp_conform.conform(
                 spec, pt_spec.orderable_spec(), visible, orderable,
                 sku=ph, variant=vp)
-            if missing:
+            claims = _payload_claims(_v, _o)
+            if claims:
+                lines.append(f"    ✗ {r['asin']} {claims}")
+            elif missing:
                 lines.append(f"    ✗ {r['asin']} 必填缺失 {len(missing)}:"
                              f"{','.join(missing[:8])}")
             else:
@@ -1720,6 +1742,15 @@ def _gate_by_row(cands: list[dict], products: dict, ctx: _GateCtx) -> _RowGate:
             counts["custom"] += 1
             reasons.append((r["rownum"], "定制品不上架"))
             continue
+        # PFAS 类「不含」宣称(2026-12-22):审核 L0 已有同一判据,这里再扫一次是
+        # 因为审核结论可能早于这条规则、也可能早于本轮刚刷新的文案
+        # (结论在推采集刷新**之前**读,刷新之后不再重读)
+        claims = mp_mapper.source_claims(p)
+        if claims:
+            counts["pfas"] += 1
+            reasons.append((r["rownum"], f"文案宣称不含 PFAS 类物质,沃尔玛禁售:"
+                                         f"{claims[0][:80]}"))
+            continue
         # ⚠ 库存三态,**绝不能 or 0 兜底**(契约 3b:None=没采到,0=确实缺货):
         #   有真值 → 走门槛与本店最大库存(换算唯一实现 store_limits.stock_for)
         #   无真值 + in_stock → 亚马逊高库存不显示具体数,按保守常量铺货
@@ -1881,6 +1912,11 @@ def run(params: dict) -> str:
     for r in open_rows:
         st = (verdicts.get(r["asin"]) or (None, None))[0]
         if st == AUDIT_OK:
+            if r["list_result"] == "FAILED":
+                # 「是否上架=No、无 feedid、上架结果=FAILED」的行(自愈 / 提交被拒
+                # 留下的)一律交给 _retry_rows 计次。此前从这里直接当新行收,
+                # 三次上限对它们不生效 —— 被拒多少次都会接着提交
+                continue
             fresh.append(_with_pt(r, verdicts))
         elif st in ("rejected",):
             n_rejected += 1
@@ -1892,10 +1928,9 @@ def run(params: dict) -> str:
     retry, exhausted = _retry_rows(
         rows, verdicts,
         requeue_invalid_field=str(params.get("requeue_invalid_field", "")) in ("1", "true"))
-    # open_rows 与 _retry_rows 在「是否上架=No、无 feedid、上架结果=FAILED」的行上
-    # 重叠(heal_unknown 的 FAILED 分支、提交被拒都会留下这种行):两边各收一份 ⇒
-    # 同一 SKU 在同一个 MP_ITEM feed 里发两遍、可能领两个 UPC(2026-10-24 对抗
-    # 审查实证)。保留 fresh 那份,下游不读 listed/feed_id/list_result。
+    # 两边各收一份 ⇒ 同一 SKU 在同一个 MP_ITEM feed 里发两遍、可能领两个 UPC
+    # (2026-10-24 对抗审查实证)。2026-12-22 起 FAILED 行只从 _retry_rows 进(否则
+    # 绕过三次上限),两边已不重叠,这里留作保险;真撞上时保留 fresh 那份。
     retry = _drop_dup_retry(fresh, retry)
     n_requeued = sum(1 for r in retry if r.get("_requeued"))
     pending = fresh + retry
@@ -1941,6 +1976,7 @@ def run(params: dict) -> str:
          "blacklist": 0, "no_data": 0, "filtered": 0,
          "no_upc": 0, "stock_assumed": 0, "invalid": 0,
          "lead_days": 0, "no_material": 0, "channel": 0, "custom": 0,
+         "pfas": 0,
          "stock_capped": 0,
          # 重量兜底按**归因**分桶(键 = "wt_" + mp_mapper 的归因词);
          # 只报非零的那几桶,口径见 gate_line 里的重量段
@@ -2029,7 +2065,8 @@ def run(params: dict) -> str:
         ("cooldown", "退役冷却中"), ("blacklist", "黑名单"),
         ("no_data", "待数据源"), ("filtered", "数据过滤"),
         ("lead_days", "配送超时"), ("no_material", "素材不足"),
-        ("channel", "渠道不符本店"), ("custom", "定制品")) if n[key]]
+        ("channel", "渠道不符本店"), ("custom", "定制品"),
+        ("pfas", "PFAS 宣称")) if n[key]]
     gate_line = ("闸门:" + ",".join(f"{lab} {v}" for lab, v in blocked)
                  if blocked else "闸门:一条都没拦")
     if n["stock_assumed"]:
@@ -2138,6 +2175,7 @@ def run(params: dict) -> str:
         prep_post = [(lab, v) for lab, v in (
             ("必填缺失", pc["invalid"]),
             ("标题不足10字符", pc["title_short"]),
+            ("载荷含 PFAS 宣称", pc["pfas"]),
             ("出参失败", pc["llm_failed"])) if v]
         lines.append(f"预备期(出参+一致化,并发 {workers}):"
                      f"通过 {len(prep_ok)}/{len(prep_in)}"

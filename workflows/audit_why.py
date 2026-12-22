@@ -166,6 +166,8 @@ _RULE_SOURCE = {
     "phase0_brand_mention":         "catalog.brand_blacklist(扫标题/五点/描述,"
                                     "0 分软证据 → 送 L3 判)",
     "phase0_made_in_usa":           "正则扫标题/全部五点/描述(声明即硬拒)",
+    "phase0_pfas_claim":            "services/pfas_claims 扫标题/全部五点/描述"
+                                    "(宣称即硬拒)",
     "phase0_trademark_symbol":      "正则扫标题/bullets/描述",
     # 存量老行的判据出处(规则本身已下线,2026-09-03 C 批;渲染保留兼容)
     "title_desc_blacklist":         "catalog.brand_blacklist(扫标题/描述;"

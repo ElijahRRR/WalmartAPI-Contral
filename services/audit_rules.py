@@ -1,6 +1,6 @@
 """审核规则引擎门面(批次 B:零 LLM 纯规则层;全案 docs/audit_migration_plan.md)。
 
-组装三块积木:audit_phase0(五硬一软的双输出)→ PT 解析(本文件,批次 B 版
+组装三块积木:audit_phase0(六硬一软的双输出)→ PT 解析(本文件,批次 B 版
 三级的前两级)→ audit_l2(只剩 R1 类目准入)→ audit_reason(类别映射)。
 
 PT 解析(架构 10.3 的批次 B 裁剪版,批次 C 接 LLM rerank 前只有两级):
@@ -148,6 +148,7 @@ _UNMAPPED_SENTINEL = audit_l1_llm.UNMAPPED_SENTINEL   # 单一出处
 #:     并一路落库、进飞书 G 列、进申诉口径;
 #:   · `AUDIT_PRODUCT_CLAIMS_POLICY` —— L0 的 Made in USA 硬拒(2026-09-03 C 批
 #:     自 L2 R10 迁入)自报的类别,同样直接落库进飞书;
+#:   · `AUDIT_PFAS_POLICY` —— L0 的 PFAS 类「不含」宣称硬拒(2026-12-22);
 #:   · `AUDIT_CONTENT_POLICIES` —— 内容族两页(2026-09-02 B2 补进本闸):回放
 #:     评估拿它当 CONTENT 反例的期望类别。**同样是写死的拼写**,漂了的表现是
 #:     "内容族那一类的类别准确率一夜归零",而没有任何东西会红。
@@ -155,6 +156,7 @@ _UNMAPPED_SENTINEL = audit_l1_llm.UNMAPPED_SENTINEL   # 单一出处
 RULE_POLICIES = ((resources.AUDIT_IP_POLICY, "AUDIT_IP_POLICY"),
                  (resources.AUDIT_PRODUCT_CLAIMS_POLICY,
                   "AUDIT_PRODUCT_CLAIMS_POLICY"),
+                 (resources.AUDIT_PFAS_POLICY, "AUDIT_PFAS_POLICY"),
                  *((n, "AUDIT_CONTENT_POLICIES")
                    for n in resources.AUDIT_CONTENT_POLICIES))
 

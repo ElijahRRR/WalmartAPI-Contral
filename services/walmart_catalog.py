@@ -6,7 +6,7 @@
 
 import logging
 
-from services import listing_sources, product_events
+from services import listing_sources, product_events, sku_asin
 
 logger = logging.getLogger("services.walmart_catalog")
 
@@ -323,3 +323,54 @@ def set_item_ids(conn, store_name: str, mapping: dict[str, str]) -> int:
         affected = cur.rowcount
     # 返回数据库实际更新行数;与提交数不一致说明 (store, sku) 没对上,要暴露不要吞
     return affected if affected and affected >= 0 else len(mapping)
+
+
+_ON_SALE_SQL = """
+SELECT count(*), count(DISTINCT w.store)
+FROM catalog.walmart_items w
+LEFT JOIN catalog.listing_sources ls
+       ON ls.store = w.store AND ls.sku = w.sku AND ls.source_type = 'amz'
+WHERE w.missing_since IS NULL AND w.published_status = 'PUBLISHED'
+  AND coalesce(ls.source_key, w.sku) = ANY(%s)
+"""
+
+_BRAND_ON_SALE_SQL = r"""
+SELECT count(*), count(DISTINCT w.store)
+FROM catalog.walmart_items w
+LEFT JOIN catalog.listing_sources ls
+       ON ls.store = w.store AND ls.sku = w.sku AND ls.source_type = 'amz'
+JOIN catalog.products p
+       ON p.marketplace = 'US' AND p.asin = coalesce(ls.source_key, w.sku)
+WHERE w.missing_since IS NULL AND w.published_status = 'PUBLISHED'
+  AND regexp_replace(lower(btrim(p.brand)), '\s+', ' ', 'g') = ANY(%s)
+"""
+
+
+def count_on_sale(conn, pairs: list[tuple[str, str]]) -> tuple[int, int, int]:
+    """输入:连接 + [(店铺, SKU)] → 输出:(折成几个 ASIN, 这些 ASIN 此刻真在卖的
+    行数(含别的店), 涉及几家店)。
+
+    给"准备把一批 ASIN 拉黑"的空跑报波及面用:黑名单里的 ASIN 第二天会被在架扫描
+    判拒并建删除建议,动手之前要看得见有多少条在卖。
+    """
+    asins = sorted({a for a in sku_asin.resolve_many(conn, pairs).values() if a})
+    if not asins:
+        return 0, 0, 0
+    with conn.cursor() as cur:
+        cur.execute(_ON_SALE_SQL, (asins,))
+        n, stores = cur.fetchone()
+    return len(asins), n, stores
+
+
+def count_brand_on_sale(conn, keys: list[str]) -> tuple[int, int]:
+    """输入:连接 + 品牌键(`audit_phase0.brand_gate_key`)→ 输出:(这些品牌此刻
+    真在卖的行数, 涉及几家店)。
+
+    品牌进否决闸同样会牵连在架:审核 L0 按品牌等值硬拒,同品牌**没被点名**的
+    商品也会被判拒并建删除建议,规模往往比被拒的那几个 ASIN 大得多。
+    """
+    if not keys:
+        return 0, 0
+    with conn.cursor() as cur:
+        cur.execute(_BRAND_ON_SALE_SQL, (list(keys),))
+        return cur.fetchone()

@@ -21,7 +21,9 @@ maintenance_submitted、problem_categorized 发了大半个月都没登记)。
                          仅此来源入病历,见 receipt_in_ledger;"反补满 2 次
                          转删"的计数就数它,漏发 = 过期商品被无限反补)
   problem_categorized    problem_product_cleanup 的问题归类快照(13 类之一,
-                         detail 含 category/name/reason;类别未变不重复记)
+                         detail 含 category/name/reason;类别未变不重复记)。
+                         2026-12-22 起上架被拒且理由明确的也写它
+                         (feed_track.record_rejects,detail 多一个 feed_id)
   match_submitted        match_listing 提交跟卖 MP_ITEM_MATCH(上架类=生死事件;
                          注意跟卖商品无 amz 侧身份,sku≠asin 是此类行的例外)
   list_submitted         list_new 提交上架 MP_ITEM(L2d 接线;回执

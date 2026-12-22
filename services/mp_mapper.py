@@ -27,6 +27,8 @@ import logging
 import re
 from datetime import datetime, timezone
 
+from services import pfas_claims
+
 logger = logging.getLogger("services.mp_mapper")
 
 SITE_END_DATE = "2028-12-31T00:00:00Z"      # 旧值;必须含时间
@@ -50,6 +52,9 @@ DANGEROUS_DOC_FIELDS = ("warrantyText", "warrantyURL", "prop65WarningText",
                         "nrtl_information", "assemblyInstructions",
                         "suggested_number_of_people_for_assembly")
 _DOC_SUFFIX = "_document_reference_id"
+# 州法要求的化学品披露 / 警告。官方字段说明:没有要披露的就填 "None" ——
+# 它不是给"本品不含某某"写宣传语的地方
+DISCLOSURE_FIELD = "state_chemical_disclosure"
 # 强制值不在 enum 时的降级顺序(旧 mapper 四档,"None" 2026-08-12 旧仓对照
 # 补回:PT enum 只有 None 而无前三者时旧选 None,漏这档会掉到 enum[0]——
 # has_written_warranty 之类 enum[0] 常是 'Yes - Warranty Text',一填就触发
@@ -324,6 +329,26 @@ def _force_value(enum: list | None, wanted: str):
     return enum[0] if enum else None
 
 
+def _type_of_prop(spec: dict | None, name: str) -> str | None:
+    """输入:PT spec + 字段名 → 输出:该字段的 type(查无 / 联合类型取第一个)。"""
+    t = (((spec or {}).get("properties") or {}).get(name) or {}).get("type")
+    return t[0] if isinstance(t, list) and t else t
+
+
+def source_claims(product: dict) -> list[str]:
+    """输入:产品数据 → 输出:亚马逊原文里的 PFAS 类「不含」宣称(空 = 没有)。
+
+    标题 / 五点 / 描述 / 变体维度值都原样进载荷(`force_amazon_copy` 与
+    `mp_conform` 的变体写入),命中就不上架。**不删句子照上**:政策连图片一起禁,
+    正文写了的,图片和包装上多半也写着,只洗文字拦不干净。
+    """
+    a = (product or {}).get("attrs") or {}
+    return [phrase for _path, phrase in pfas_claims.scan([
+        product.get("title") or a.get("title"), a.get("bullet_points"),
+        a.get("description"), a.get("long_description"),
+        a.get("product_description"), product.get("variant_attributes")])]
+
+
 def finalize_visible(pt: str, llm_attrs: dict, spec: dict | None,
                      images: list | None = None,
                      product: dict | None = None) -> dict:
@@ -332,7 +357,16 @@ def finalize_visible(pt: str, llm_attrs: dict, spec: dict | None,
     LLM 产出不可信,红线全在这里执行(见模块 docstring 清单);
     文案与图片是**系统的地盘**——LLM 写了也一律覆盖/删除。
     """
-    attrs = dict(llm_attrs or {})
+    attrs, said = pfas_claims.drop_claims(llm_attrs)
+    if said:
+        # 源文案一个字没提、LLM 自己编一句 "PFAS-free" 是实证过的(2026-11 玻璃
+        # 保鲜盒的 state_chemical_disclosure)。清在出参侧:旧缓存里已经编好的那些
+        # 也一并治住,只改提示词治不了
+        logger.info("%s LLM 属性里写了 PFAS 类宣称,已去掉:%s",
+                    (product or {}).get("asin") or pt, ",".join(said))
+        if (DISCLOSURE_FIELD in said
+                and _type_of_prop(spec, DISCLOSURE_FIELD) == "string"):
+            attrs[DISCLOSURE_FIELD] = "None"
 
     # 文档引用字段清理(先删再强制,防 LLM 瞎填)
     for k in list(attrs):

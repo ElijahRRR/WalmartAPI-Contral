@@ -1233,7 +1233,12 @@ def test_归类事件存全文_不许再截200():
     from workflows import problem_scan
     src = inspect.getsource(problem_scan)
     assert '(it["reasons"] or "")[:200]' not in src
-    assert '"reason": it["reasons"] or None' in src
+    # 形状唯一出处 error_taxonomy.event_detail(上架回执也写同一种事件)
+    assert 'error_taxonomy.event_detail(res, it["reasons"])' in src
+    from services import error_taxonomy
+    long = "x" * 900
+    got = error_taxonomy.event_detail(error_taxonomy.classify_reasons([long]), long)
+    assert got["reason"] == long
 
 
 def test_审核冲突视图的仍在架必须是真在卖():

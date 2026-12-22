@@ -279,10 +279,12 @@ def test_poll_all_summary_and_pending_reconcile(monkeypatch):
          "feed_type": "RETIRE_ITEM", "workflow": "product_clear", "created_at": "t"},
     ])
     monkeypatch.setattr(feed_track, "poll_feed",
-                        lambda store, fid, **_: ({"feedStatus": "PROCESSED"},
+                        lambda store, fid, **_: ({"feedStatus": "PROCESSED",
+                                                  feed_track.REJECT_NOTE: "理由明确 2 个"},
                                             {"A": ("success", "")}))
     monkeypatch.setattr(feed_track.runlock, "is_held", lambda name: False)
     out = feed_track.poll_all({"T1": STORE})
+    assert "⚠ 理由明确 2 个" in out          # 政策拒要进通知,不能只躺在日志里
     assert "落定 1" in out and "凭证缺失跳过 1" in out
     assert "pending 对账 1:仍待 1" in out.splitlines()[0]
     assert "T1 删除(-) F1:已落定 PROCESSED,成功 1,失败 0" in out
@@ -438,13 +440,15 @@ def test_prohibited_receipt_flows_into_blacklist(monkeypatch):
                         lambda c, items, src="scan":
                             (got.extend(items), srcs.append(src), len(items))[2])
 
+    monkeypatch.setattr(feed_track.blacklist, "collect_brands",
+                        lambda c, items: {"brand_new": 0, "gate_new": []})
+
     feed_track.poll_feed(STORE, "F9")
     assert len(got) == 1 and got[0]["sku"] == "B0BAD01"
     assert srcs == ["feed"]                 # 上架回执进口要自报身份(taxonomy_src)
     assert got[0]["category"] == "POLICY"   # 换轨前是旧码 B(禁售);
     # 两者都在 PERMANENT 里 ⇒ 拦截行为一字不变,变的只是码名统一到新表
-    assert "61020366035308" in got[0]["reasons"]
-    assert "General Prohibited" in got[0]["reasons"]
+    assert got[0]["reasons"] == "General Prohibited Product"   # 原文照存,不截不加前缀
 
 
 def test_poll_all_is_cross_store_concurrent_and_in_store_serial(monkeypatch):

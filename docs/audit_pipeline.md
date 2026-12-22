@@ -123,6 +123,7 @@ slow_hash 一变、库里 approved 翻回 pending,表上仍是 pass,审核不领
 | 3 | 文案自述专利 | `phase0_patent_claim` | -100 | 正则 | "patented / 专利保护"等;漆皮(patent leather)豁免 |
 | **4** | **Made in USA 声明**(C 批自 L2 R10 迁入) | `phase0_made_in_usa` | **-100** | 正则 | 扫**标题 + 全部五点 + 长描述**;`not made in` 否定式排除;`usa` 必须独立成词 |
 | 5 | 品牌黑名单 | `phase0_brand_blacklist` | -100 | `catalog.brand_blacklist` | `brand` 字段**精确等值**(不是子串) |
+| **6** | **PFAS 类「不含」宣称**(2026-12-22) | `phase0_pfas_claim` | **-100** | `services/pfas_claims` | 官方第 27 节逐字禁 "PFAS-Free / PFOA-Free / PFOS-Free / PTFE-Free or other similar claim" **这句话本身**,与商品是什么无关。扫**标题 + 全部五点 + 全部长描述**,认宣称句式不认裸词(生料带、"Removes PFAS"、"not PFAS-free" 不命中;说水不含的 "drinking water free of PFAS" 照拦)。⚠ **此刻在架的品命中它只报数不落结论**,不管从哪个 mode 判到(`product_audit._LISTED_REPORT_ONLY`),存量清不清由所有者定。同一判据在上架侧再把两道:源文案(`list_new._gate_by_row`)与一致化之后的整份载荷(LLM 会自己编 "PFAS-free",审核时还不存在) |
 | **软** | **品牌黑名单扫文案**(C 批自 L2 R4 迁入) | `phase0_brand_mention` | **0** | `catalog.brand_blacklist`(Aho-Corasick) | **只扫 `title`**(2026-09-03 `c.2026-09-03.4` 收窄,原来是 title + 全部五点 + 长描述):词表 4.2 万条里混着 corner / life / wooden 这类通用词,扫描述等于把送进 L3 的品牌词清单(**≤10 个**)灌满噪声,真正长在品牌位上的词反而挤不进去。代价:只在描述/五点里出现的品牌从此不进证据。⚠ 商标符号那条**不动**(照旧 title + 五点前 5 + 描述前 1000 字符),两条规则的扫描面故意不同;命中后手动查词边界;自品牌**精确等值**豁免;同一品牌只报第一次 |
 
 规则 5 与软规则是**同一份数据的两种判法**(所有者定稿 §10:黑名单能力只在
@@ -139,6 +140,7 @@ L0 一处实现、一份数据):`brand` 字段等值 = 硬拒;文案里提到 = 
 每条硬拒规则在 `hit.detail["category"]` 里**自报类别**(2026-09-02 B1,§7.2):
 黑名单三码 = `内部黑名单`(类目那条若行内 `walmart_policy` 能对到政策表则用
 该政策)、商标符号 / 专利自述 / 品牌黑名单 = `Intellectual Property`、
+PFAS 类「不含」宣称 = `PFAS Chemicals`、
 Made in USA = `Product claims`(官方第 29 节的 Made in the USA 专段;
 旧 R10 写死的 `Made in USA claims` 是自造名,政策表里没有那一行)。
 
@@ -554,12 +556,13 @@ pass → 类别 NULL;pending → 类别 NULL(待定原因写在**具体内容**�
 | `phase0_lark_blacklist_amazon_cat` / `phase0_forbidden_category` | 黑名单行的 `walmart_policy` 能 `policy_names.resolve` 到政策表 → 该政策;否则 `内部黑名单` |
 | `phase0_brand_blacklist` / `phase0_trademark_symbol` / `phase0_patent_claim` | `Intellectual Property` |
 | `phase0_made_in_usa`(C 批自 L2 R10 迁入) | `Product claims` |
+| `phase0_pfas_claim`(2026-12-22) | `PFAS Chemicals` |
 | `publication_pt_forbidden`(L1) | `类目准入` |
 | `cat_access_blocked` / `cat_zh_blocked`(L2 R1) | `类目准入` |
 | L3 reject | LLM 输出的 `policy`(解析层已对枚举校验) |
 
-规则代码里写死的政策名只有两个(`registry.resources.AUDIT_IP_POLICY` 与
-`AUDIT_PRODUCT_CLAIMS_POLICY`;回放评估另有 `AUDIT_CONTENT_POLICIES` 两条走
+规则代码里写死的政策名只有三个(`registry.resources.AUDIT_IP_POLICY`、
+`AUDIT_PRODUCT_CLAIMS_POLICY` 与 `AUDIT_PFAS_POLICY`;回放评估另有 `AUDIT_CONTENT_POLICIES` 两条走
 同一道闸),`audit_rules.load_context` 装配时对表解析一次:解析不到、或与表内
 拼写不同,**启动即 RuntimeError**(表改名而代码没跟上时,静默的后果是那几条
 硬拒一直往库里写一个表里不存在的类别名,而三处口径对不上都不会红)。
@@ -673,8 +676,9 @@ L3 的 system prompt**(§5.1),由 LLM 拿产品正文与原文条款逐条核对
 不再由 L2 的 `_infer_walmart_policy` 用类目关键词推一个政策标签当上下文
 (那张表已于 2026-09-03 C 批随 R3/R5/R7/R8 一起删除)。
 
-**代码里现在只写死两个政策名**:`Intellectual Property`(品牌/商标/专利三条
-硬拒 + L3 品牌翻拒)与 `Product claims`(L0 的 Made in USA)。两个都在装配期
+**代码里现在只写死三个政策名**:`Intellectual Property`(品牌/商标/专利三条
+硬拒 + L3 品牌翻拒)、`Product claims`(L0 的 Made in USA)与 `PFAS Chemicals`
+(L0 的 PFAS 类「不含」宣称)。三个都在装配期
 对表(§7.2),其余一律来自政策表实时集合或 LLM 的结构化输出。
 
 ---
@@ -722,7 +726,7 @@ python cli.py audit_why -p asins=B0XXXXXXXX
 瘦身后的链路:
 
 ```
-L0  库黑名单精确拦截(卖家/ASIN/亚马逊类目/品牌)+ 商标符号 + 专利自述 + Made in USA → 硬拒即终止
+L0  库黑名单精确拦截(卖家/ASIN/亚马逊类目/品牌)+ 商标符号 + 专利自述 + Made in USA + PFAS 类「不含」宣称 → 硬拒即终止
     + 品牌黑名单文案扫描 → 0 分证据,不终止
 L1  定 PT(是什么;LLM 只在候选 rerank 出场)
 L2  = R1 白名单准入(能不能;代码查表,确定性)

@@ -15,7 +15,8 @@
 政策表字典由调用方注入。码表与主码序从 `registry.resources` 取(铁律 3)。
 
 公开面:`split_reasons / normalize_atom / extract_policy / classify_atom /
-classify_reasons / classify_feed_error / RULES`;另有报告侧消费的
+classify_reasons / classify_feed_error / classify_feed_errors / event_detail /
+RULES`;另有报告侧消费的
 `policy_join`(只做政策表 join,不参与判定;2026-09-03 C 批随改名落地删掉了
 它背后的旧名别名表 —— 词形对不上就是缺口,不做语义合并)。
 """
@@ -518,7 +519,15 @@ def classify_reasons(atoms: Iterable[str] | None,
     policy_name 取值** —— 语料钉死抽出什么保留什么(`Auto and Motor Vehicles`
     不许被别名改写成 `Auto & Motor Vehicles`)。
     """
-    results = [_classify(a, RULES) for a in (atoms or []) if (a or "").strip()]
+    return _merge([_classify(a, RULES) for a in (atoms or []) if (a or "").strip()])
+
+
+def _merge(results: list[AtomResult]) -> Result:
+    """输入:逐原子结果 → 输出:记录级 Result(主码按 `ERROR_CATEGORY_SEVERITY` 取)。
+
+    在线报错(`classify_reasons`)与上架回执(`classify_feed_errors`)共用这一处:
+    两边各合一次,迟早一边改了主码序、另一边没改。
+    """
     if not results:
         return Result("OTHER", resources.ERROR_CATEGORY_CODES["OTHER"],
                       None, None, False, (), (), ())
@@ -553,30 +562,113 @@ def is_recoverable_only(result: Result) -> bool:
     return bool(codes) and codes <= set(RECOVERABLE_CODES)
 
 
+def event_detail(result: Result, reason: str | None) -> dict:
+    """输入:记录级 Result + 报错全文 → 输出:`problem_categorized` 事件的 detail。
+
+    **形状唯一出处**:在线报错(problem_scan)与上架回执(feed_track)写的是同一种
+    事件,读侧(黑名单重建 / error_reclass / 病历查询)按键取值,两边各拼一份的
+    表现是某一边少一个键而不报错。
+    ⚠ `reason` 存全文不截(2026-09-04 定稿:沃尔玛的判据串常在句尾,截断 = 判反)。
+    """
+    out = {"category": result.code, "name": result.name,
+           "reason": reason or None,
+           "atoms": [{"code": c, "policy_name": pn, "text": tx}
+                     for c, pn, tx in result.atoms],
+           "recoverable": is_recoverable_only(result)}
+    if result.unlisted_term:
+        # OTHER 只有带着词条才够格永久拉黑(`is_permanent`),而黑名单重建读的是
+        # 事件里的这个键 —— 不写的话,那一行重建一次就丢一次
+        out["taxonomy_term"] = result.unlisted_term
+    return out
+
+
+#: **只凭正文**就能认定是政策拒的整句锚(field 不在 `WALMART_ERR_FIELD_POLICY`
+#: 里时用;在规范化后的小写副本上跑)。field 锚是 2026-08-31 那批语料归纳出来的
+#: 两个名字,沃尔玛换个 field 名就整批漏,而漏的表现是 FAILED 重试三次、别的店照上。
+#: ⚠ **不许拿序 1-15 的整张规则表扫正文**:那是给在线报错写的,判据串很短 ——
+#:   「`Safety Warnings` is a required attribute」会命中 RECALL、「`Copyright Year`
+#:   is a required attribute」会命中 IP,两者都在永久拉黑集合里。这里只收
+#:   **处罚句**:说的是「这个产品不许卖」,不是「这个字段没填好」。
+#: ⚠ **光提到政策名不算**:校验报错尾巴上常挂一句「For more information see
+#:   Walmart's … Policy」,审查通知也会提。必须是「item … (prohibited|unpublished)
+#:   … 政策」整句在说这个品。
+#: ⚠ 「you must request approval」(GATED)故意不收:它挂在 specProductType 上,
+#:   多半是我方 PT 选错,凭正文就永久拉黑等于把修法当禁令。
+_FIELD_POLICY_FOLD = frozenset(
+    f.casefold() for f in resources.WALMART_ERR_FIELD_POLICY)
+_PENALTY_RE = re.compile(
+    r"\bitem (?:is|was|has been) (?:prohibited|unpublished)\b[^.;]{0,80}"
+    r"(?:prohibited products? polic|intellectual property"
+    r"|trust & safety polic|walmart business decision)"
+    r"|not eligible for appeal"
+    r"|not authorized to list this brand"
+    r"|flagged by our internal team"
+    r"|this item is prohibited due to a walmart polic"   # BIZ-CN / select brands
+    r"|identified as subject to a cpsc recall")
+
+
 def classify_feed_error(code: str | None, field: str | None,
                         description: str | None,
                         status: str | None) -> FeedResult:
     """输入:feed 报错四元组 → 输出:FeedResult(通道 + 码 + 政策名)。
 
-    通道次序照方案 §3.6:
+    通道次序(方案 §3.6;2 的后两条腿是 2026-12-22 接生产时补的):
       1 code ∈ WALMART_ERR_CONTENT 或正文含 AI 尾句 → content_ai
         (**code 锚必须保留**:生产明细的 description 常被截断,AI 尾句可能不在截断内)
-      2 field ∈ WALMART_ERR_FIELD_POLICY 且 status=='failed' → policy(正文过序 1-15)
+      2 status=='failed' 且三条腿命中其一 → policy(正文过序 1-15):
+          · field ∈ WALMART_ERR_FIELD_POLICY(去首尾空白、不分大小写);
+          · 正文是处罚句(`_PENALTY_RE`,field 为空 / 不在册时靠它;code 已登记为
+            审查中的不看这条);
+          · code ∈ WALMART_ERR_PROHIBITED(旧系统抢救的三个码,正文可能为空)
+            —— 正文判不出时按 POLICY 记。
       3 code ∈ WALMART_ERR_ASYNC_REVIEW → async(审查中,不是报错)
       4 其余 → operational,原样带回 (code, field);已结构化,不强行进 16 码表
 
     ⚠ `status=='failed'` 这道闸是硬的:生产契约里 SUCCESS 回执可以同时带
-    ingestionErrors(带警告的成功),field 锚不许把它们判成政策拒。
-    本步只被对照报告消费,**不接 listing_sheet.classify_receipt**。
+    ingestionErrors(带警告的成功),不许把它们判成政策拒。
+    ⚠ **error_code 不能当判据**:沃尔玛对同一条政策每次给不同的码(生产实证:
+    Offensive 171 次散在 35 个互不相同的码上),码表永远补不齐。
     """
+    code = (code or "").strip()                 # 尾部 \t 实证
     fold = normalize_atom(description).fold
     if (code and code in resources.WALMART_ERR_CONTENT) or _AI_TAIL in fold:
         return FeedResult("content_ai", "CONTENT", None, None, True, code, field)
-    if (field in resources.WALMART_ERR_FIELD_POLICY
-            and (status or "").strip().casefold() == "failed"):
+    if (status or "").strip().casefold() == "failed":
         atom = _classify(description, _POLICY_CHANNEL_RULES)
-        return FeedResult("policy", atom.code, atom.policy_name, atom.policy_sub,
-                          False, code, field)
+        known = code in resources.WALMART_ERR_PROHIBITED
+        if (known or (field or "").strip().casefold() in _FIELD_POLICY_FOLD
+                or (code not in resources.WALMART_ERR_ASYNC_REVIEW
+                    and _PENALTY_RE.search(fold))):
+            cat = "POLICY" if known and atom.code == "OTHER" else atom.code
+            return FeedResult("policy", cat, atom.policy_name, atom.policy_sub,
+                              False, code, field)
     if code and code in resources.WALMART_ERR_ASYNC_REVIEW:
         return FeedResult("async", None, None, None, False, code, field)
     return FeedResult("operational", None, None, None, False, code, field)
+
+
+def classify_feed_errors(errs: Iterable[dict] | None,
+                         status: str | None) -> tuple[str, Result | None]:
+    """输入:一个 SKU 的**全部** ingestionError + 该 SKU 终态 → 输出:(通道, Result)。
+
+    一条回执常带好几条报错(政策拒 + 字段校验 + 审查中),**只看第一条会漏**:
+    `ops.feed_items.error_code` 存的就是第一条,政策那条排第二就看不见。
+    通道取最该先处理的那个:policy > content_ai > async > operational。
+    Result 只在前两个通道给(由**属于该通道的**报错合成,字段校验不掺进来),
+    形状与在线报错的 `classify_reasons` 相同,下游(事件 / 黑名单)一视同仁。
+    `errs` 的键 = 沃尔玛 ingestionError 原字段(code / field / description|message)。
+    """
+    picked: dict[str, list[AtomResult]] = {}
+    for e in errs or ():
+        desc = str(e.get("description") or e.get("message") or "")
+        fr = classify_feed_error(str(e.get("code") or ""), e.get("field"),
+                                 desc, status)
+        atom = _classify(desc, RULES)
+        if fr.code and fr.code != atom.code:
+            # 码以通道判定为准(码锚 / AI 尾句),原文照留
+            atom = atom._replace(code=fr.code, unlisted_term=None, rule_order=-1)
+        picked.setdefault(fr.channel, []).append(atom)
+    for channel in ("policy", "content_ai"):
+        if picked.get(channel):
+            return channel, _merge(picked[channel])
+    return ("async" if "async" in picked else "operational"), None

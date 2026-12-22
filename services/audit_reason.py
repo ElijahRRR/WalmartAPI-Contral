@@ -146,6 +146,7 @@ _RULE_CN = {
     "phase0_trademark_symbol":        "标题含 ®/™ 商标符号",
     "phase0_patent_claim":            "文案自述专利保护",
     "phase0_made_in_usa":             "文案声明 Made in USA(无法实证)",
+    "phase0_pfas_claim":              "文案宣称不含 PFAS/PFOA/PFOS/PTFE(这句话本身禁售)",
     "phase0_brand_mention":           "标题/描述提到黑名单品牌",
     "phase0_lark_blacklist_asin":     "ASIN 在黑名单中心",
     "phase0_lark_blacklist_seller":   "卖家在黑名单中心",

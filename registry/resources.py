@@ -1050,7 +1050,16 @@ def llm_price_tier(dt) -> str:
 # 2026-09-02 提版两次(政策表官方同步 v1 + 第三步 B1 批),2026-09-03 第三步
 # C 批 + 人工验收回改提示词各提一次,验收跑完补修品牌段、再按所有者反馈
 # 调品牌判定顺序与 L0 扫描面,各提一次。提版即触发 mode=stale 版本重审。
-AUDIT_RULES_VERSION = "c.2026-09-03.6"
+AUDIT_RULES_VERSION = "c.2026-12-22.1"
+# c.2026-12-22.1  **L0 加一条硬拒:PFAS 类「不含」宣称**(`phase0_pfas_claim`,
+#                 判据 `services/pfas_claims`)。政策 27 号页 Prohibited 列逐字禁的是
+#                 "PFAS-Free / PFOA-Free / PFOS-Free / PTFE-Free or other similar
+#                 claim" 这句话本身,与商品是什么无关,L3 的判法(先定本体再套政策)
+#                 判不出来。排在硬规则最后:别的理由先认走。
+#                 ⚠ **此刻在架的品**命中它只报数不落结论,不管从哪个 mode 判到
+#                 (`product_audit._LISTED_REPORT_ONLY`):落了就等于给存量建删除
+#                 建议,要不要清存量由所有者定。
+#                 **缓存**:system prompt 与 L3 输入一字未动,LLM 缓存不受影响。
 # c.2026-09-03.5  **修品牌误伤:命中的是「词」,不是「品牌」**(所有者点破,
 #                 规格 §八.9)。`.4` 之后回放实测**正例误伤 4.0% > 旧链 2.8%**,
 #                 底线不达标;逐条看全是品牌翻拒,而且多数是**别人名字里碰巧
@@ -1332,6 +1341,10 @@ AUDIT_IP_POLICY = "Intellectual Property"
 # `Made in USA claims` 是**自造名**,政策表里没有这一行,拿它当类别落库就是
 # 全链唯一键上多出一个谁也 join 不上的串。同 AUDIT_IP_POLICY 一道装配期对表。
 AUDIT_PRODUCT_CLAIMS_POLICY = "Product claims"
+
+# PFAS 类「不含」宣称硬拒(2026-12-22)判的政策类别:官方第 27 节
+# (`refdata/policy_pages/en/27-pfas-chemicals.md`)。同上一道装配期对表。
+AUDIT_PFAS_POLICY = "PFAS Chemicals"
 
 # 内容族两页(2026-09-02 A 批随政策表进库,id 43/44)。沃尔玛下架原因里的
 # CONTENT 码(`content policy` / `authenticity claims` / 图片不合标准)指的

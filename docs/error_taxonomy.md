@@ -18,7 +18,8 @@
 
 **不做**(第二步之后、且需所有者过完对照报告才动):
 - **不改** `services/problem_products.categorize()`(生产归类照旧跑);
-- **不改** `listing_sheet.classify_receipt` / `list_new` / 黑名单 / 事件 / 任何 feed 行为;
+- **不改** `listing_sheet.classify_receipt` / `list_new` / 黑名单 / 事件 / 任何 feed 行为
+  (⚠ 这条只管当时那一步;feed 侧 2026-12-22 已接生产,见 §3.6 末);
 - **不建**处置映射、不动 `PERMANENT`、不动调度表(不跑 skill_export)。
 
 **双轨说明**(conventions 双轨禁止的对表):过渡期内新引擎的**唯一消费者是对照报告
@@ -170,7 +171,8 @@ Result = namedtuple("Result",
                                       → channel="content_ai"(码 CONTENT, via_ai)
                                         (code 锚必须保留:生产明细的 description 常被
                                         截断,AI 尾句可能不在截断内)
-  2 field ∈ WALMART_ERR_FIELD_POLICY 且 status == "failed"
+  2 status == "failed" 且三者其一(后两条 2026-12-22 加,见本节末):
+      field ∈ WALMART_ERR_FIELD_POLICY / 正文是处罚句 / code ∈ WALMART_ERR_PROHIBITED
                                       → channel="policy":正文过 §3.3 序 1-15
                                         (通常落 POLICY/IP,policy_name 照抽)
   3 code ∈ registry 既有 WALMART_ERR_ASYNC_REVIEW → channel="async"(审查中,非报错)
@@ -183,7 +185,21 @@ ingestionErrors(带警告的成功),field 锚不许把它们判成政策拒。
 `ops.feed_item_errors` 本身**没有 status 列** —— SKU 级终态权威在
 `ops.feed_items.status`,报告用 `(feed_id, sku)` LEFT JOIN 供数;JOIN 不上按
 非 failed 处理(判不准就不判成政策拒,方向保守)。
-本步 `classify_feed_error` 只被对照报告消费,**不接 `classify_receipt`**。
+~~本步 `classify_feed_error` 只被对照报告消费,**不接 `classify_receipt`**。~~
+
+**2026-12-22 接生产**(所有者:「被拒绝原因没有进入产品事件,这个地方的逻辑需要调整」)。
+此前引擎写好而上架链没换轨,仍认 `WALMART_ERR_PROHIBITED` 三个码,其余政策拒当普通失败
+重试(门牌实证:同一理由被拒两次,第三次仍提交)。变化三处:
+- 通道 2 加两条腿:正文是**处罚句**(`_PENALTY_RE`,field 为空或不在册时靠它;必须整句在说
+  「item … prohibited/unpublished … 政策」,光提到政策名不算;code 已登记为审查中的不看这条)、
+  code ∈ `WALMART_ERR_PROHIBITED`(正文判不出时按 POLICY)。field 比对去空白、不分大小写。
+  ⚠ 不许拿序 1-15 整张表扫任意回执正文:「`Safety Warnings` is a required attribute」
+  会命中 RECALL 而被永久拉黑;
+- 新增 `classify_feed_errors(errs, status)`:看该 SKU **全部**报错,
+  policy > content_ai > async > operational;
+- 消费者:`feed_track.record_rejects`(事件 + 黑名单)与 `feed_track.item_verdicts`
+  → `listing_sheet.classify_receipt`(上架表终态)。
+事件形状唯一出处 = `error_taxonomy.event_detail`(problem_scan 同用)。
 
 ## 四、模块与接口
 

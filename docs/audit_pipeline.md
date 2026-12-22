@@ -256,7 +256,7 @@ R1 共用一道闸:**上游已判死**(任一 L1 hit `penalty<0`,如出版物硬
 | R3 类目需证书(硬/软) | `cat_requires_cert_hard` / `_soft` | **删**。本 PT 的 `requirements` 一行随产品进 L3(§5.2,B1 已落地),由 LLM 判"这个**具体产品**要不要这张证" |
 | R4 品牌黑名单扫文案 | `title_desc_blacklist` | **迁 L0** 软证据 `phase0_brand_mention`(§2) |
 | R5 USPTO 在效商标 | `trademark_live` | **删**。默认关、覆盖率 2.6 万/1400 万;`_R5_SQL` / `load_nice_mapping` / `refdata/audit/pt_nice_class.yaml` 一并删,`registry/db.uspto_conn` 留着等"按新流程重建" |
-| R7 促销宣称 | `content_promotional` | **删**。判据属沃尔玛 Content Standards,官方全文 2026-09-02 已整段进 L3 前缀 |
+| R7 促销宣称 | `content_promotional` | **删**。判据属沃尔玛 Content Standards,官方全文 2026-09-02 已整段进 L3 前缀。⚠ 那两页管的是文案怎么写,2026-12-22 起提示词写明不作 D 类依据:促销词不会单独让商品被拒 |
 | R8 敏感/严格合规 | `walmart_strict_sensitive` | **删**。Offensive Content 政策全文(第 25 节)+ 武器族已进政策表 |
 | R10 Made in USA | `made_in_usa_claim` | **迁 L0** 硬拒 `phase0_made_in_usa`(§2) |
 | `_infer_walmart_policy` 四张字面量表 | — | **删**。政策名是全链唯一键,只许规则自报或 L3 输出,不许由类目/PT 名/认证词推断(§7.1 零推断) |
@@ -367,7 +367,7 @@ R3 是分两步走完的,记在这里是因为**它是"代码判确定性、语�
 
 | 段 | 内容 | 来源 |
 |---|---|---|
-| S1 | 指令:判据只认末尾原文、`policy` 逐字抄枚举、`detail` 的写法、品牌证据怎么判、本 PT 准入要求怎么判、严格 JSON | 代码字面量(`_S1`) |
+| S1 | 指令:判据只认末尾原文、先定本体再判四类命中(A 品类 / B 特征 / C 缺证判的是本体,D 判写的话与印的字,规格 §8.15)、`policy` 逐字抄枚举、`detail` 的写法、品牌证据怎么判、本 PT 准入要求怎么判、严格 JSON | 代码字面量(`_S1`) |
 | S2 | 候选类别清单 | `SELECT category_en … ORDER BY category_en` + `registry.resources.AUDIT_NONPOLICY_CATEGORIES` + `none` |
 | S3 | 分隔段(自称的篇数 = S4 实际渲染出的篇数) | 代码字面量(`_S3`) |
 | S4 | **44 篇官方英文全文**,每篇 `## 类别名` + 喂入版正文 | `SELECT id, category_en, full_policy … WHERE full_policy IS NOT NULL ORDER BY id`,经 `services/policy_feed.render_feed_text` 渲染 |
@@ -384,7 +384,7 @@ R3 是分两步走完的,记在这里是因为**它是"代码判确定性、语�
   不加锁就是每个线程各渲染一遍 44 篇全文)。
 - **篇数按真正渲染出来的段数填**,不是政策表行数,也不能数 `## ` ——
   官方正文自己带 `## Overview` 一类小标题(实测 251 个),数出来的是假数。
-- 体量:S1+S3 约 2.6K 字符,S4 约 21 万字符 ⇒ 整段 system prompt ≈ 6 万 token。
+- 体量:S1+S3 约 8.6K 字符(2026-12-22),S4 约 21 万字符 ⇒ 整段 system prompt ≈ 6 万 token。
 
 **prompt 前缀缓存契约**:messages 恒为 `[system, user]`,system prompt 对**同一轮
 的所有产品**逐字节相同,进程内只构造一次。任何把产品信息拼进 system 的写法都会

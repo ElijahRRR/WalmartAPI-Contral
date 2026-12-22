@@ -6,7 +6,7 @@
 
 import logging
 
-from services import listing_sources, product_events
+from services import listing_sources, product_events, sku_asin
 
 logger = logging.getLogger("services.walmart_catalog")
 
@@ -215,6 +215,32 @@ def projection_rows(conn) -> list[list]:
     with conn.cursor() as cur:
         cur.execute(_PROJECTION_SQL)
         return [[_cell(v) for v in row] for row in cur.fetchall()]
+
+
+# 身份键经登记簿 amz 行,存量下 source_key = sku。在售 = 没缺席、且 PUBLISHED
+_SHELF_SQL = """
+SELECT w.store, w.sku, ls.source_key
+FROM catalog.walmart_items w
+LEFT JOIN catalog.listing_sources ls
+  ON ls.store = w.store AND ls.sku = w.sku AND ls.source_type = 'amz'
+WHERE w.missing_since IS NULL AND w.published_status = 'PUBLISHED'
+"""
+
+
+def shelf(conn, stores) -> dict[str, set[str]]:
+    """输入:连接 + 要看的店 → 输出:{在售 ASIN: {在哪几家店在售}}。
+
+    「这个 ASIN 现在在哪家店在架」的取数口:分配引擎剔已在架(`alloc_plan`)、店铺分析的找回清单和
+    补货候选(`store_review`)都用它,看哪些店由调用方定。身份键登记簿优先,模式提取只兜存量。
+    """
+    want, out = set(stores), {}
+    with conn.cursor() as cur:
+        cur.execute(_SHELF_SQL)
+        for store, sku, key in cur.fetchall():
+            asin = sku_asin.pick_asin(key, sku) if store in want else None
+            if asin:
+                out.setdefault(asin, set()).add(store)
+    return out
 
 
 def skus_missing_item_id(conn, store_name: str) -> set[str]:

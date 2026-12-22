@@ -73,6 +73,8 @@ SHAPE_RANGE = (0.05, 0.4)
 WAYS = ((0.6, "不再补"), (1.0, "少补"), (1.5, "照常"), (math.inf, "多补"))
 GOOD, POOR = ("照常", "多补"), ("不再补", "少补")
 THIN = "数据太少"
+#: 补货方向回测没过的那一周,产出表里的方向一律写成它:谁也不算高产格子
+OFF = "本周不用"
 CELL_LISTINGS, CELL_ORDERS = 100, 5
 
 
@@ -273,17 +275,20 @@ def gaps(pairs) -> tuple[float, float]:
 def new_yield(rows) -> tuple[Rate, Rate]:
     """输入:在架明细 → 输出:(高产格子里的新款, 其余新款)近 30 天的实测。
 
-    格子高不高产用另一半 ASIN 定(两折交叉),不让新款自己给自己打分。窗口和 `lookback()` 一样是
-    近 30 天:节后单量往下掉的时候,一边看 30 天一边看 60 天,会把好好的款也判成低产。
+    格子高不高产用另一半 ASIN 定(两折交叉),不让新款自己给自己打分;另一半一单都没有的,都算其余。
+    窗口和 `lookback()` 一样是近 30 天:节后单量往下掉的时候,一边看 30 天一边看 60 天,会把好好的款也判成低产。
     """
     good, rest = Rate(), Rate()
     for h in (0, 1):
-        train = [r for r in rows if _half(r) != h]
-        t = fit(train)
-        way = directions([r for r in train if r["online"]], t)
+        train, way = [r for r in rows if _half(r) != h], {}
+        try:
+            t = fit(train)
+            way = directions([r for r in train if r["online"]], t)
+        except ValueError:
+            pass
         for r in rows:
             if _half(r) == h and is_new(r):
-                c = way.get(t.cell(r))
+                c = way and way.get(t.cell(r))
                 (good if c and c.way in GOOD else rest).add(r["gmv30"], r["d30"], r["o30"])
     return good, rest
 
@@ -463,23 +468,26 @@ WEAK = 0.85
 MISMATCH = 0.1
 #: 近 30 天的货位有一半以上给了上架不满这么多天的款 = 刚补满的店。新款头几周卖得少,不能算店弱
 SETTLE_AGE, SETTLE_SHARE = 45, 0.5
+#: 近 15 天的单数和该有的差这么多倍误差才说在涨、在掉;照公司走势本该不到这么多单的不下结论
+TREND_Z, TREND_MIN = 2.0, 5
 
 
 def diagnose(s: dict, avg_yield: float) -> dict:
     """输入:一家店的计量 + 全公司每货位月销售额 → 输出:达成率拆成的五个数、主要短板、其余短板。
 
-    `s` 要有:target(日目标,没填 = None)、cap(有效目标在架数)、gmv30(近 30 天销售额,含已不在架的款)、
-    slots(近 30 天的货位月数 = 每款可卖天数 ÷ 30 加起来,含已不在架的款)、sell30(近 30 天可卖天数)、
+    `s` 要有:target(日目标,没填 = None)、cap(有效目标在架数)、online(现在在架几款)、gmv30(近 30 天销售额,
+    含已不在架的款)、slots(近 30 天的货位月数 = 每款可卖天数 ÷ 30 加起来,含已不在架的款)、sell30(近 30 天可卖天数)、
     mix(本店货的预计产出 ÷ 全公司平均)、spread(店铺系数的误差,按**预计**销售额算:照实际单量算,
-    几乎没单的店会显得毫无误差)、young(近 30 天的货位里新上架的占几成)、blocked(名额被不可售的款占着)。
-    上满率用 30 天的平均在架数:刚补满的新店不会被说成「店铺自身偏弱」。
+    几乎没单的店会显得毫无误差)、young(近 30 天的货位里新上架的占几成)、blocked(名额被不可售的款占着)、
+    before(上一个 30 天的店铺系数,算不出 = None)。
+    上满率用 30 天的平均在架数:刚补满的新店不会被说成「店铺自身偏弱」。30 天一直停售的店看现在在架几款,不算短板。
 
     恒等式:达成率 = 上满率 × 可卖天数率 × 结构系数 × 店铺系数 × 公司产出 ÷ 目标所需产出。
     最后一项对所有店都一样小的时候,问题不在某一家店。没填目标的店,达成率和最后一项留空,其余照算。
     """
     need = s["target"] * 30 / s["cap"] if s["target"] else None
     days = s["sell30"] / 30
-    full = s["slots"] / days / s["cap"] if days else 0.0
+    full = s["slots"] / days / s["cap"] if days else s["online"] / s["cap"]
     slot = s["gmv30"] / s["slots"] if s["slots"] else 0.0
     own = slot / (avg_yield * s["mix"]) if avg_yield * s["mix"] else 0.0
     out = {"达成率": s["gmv30"] / 30 / s["target"] if need else None, "目标所需每货位": need, "实际每货位": slot,
@@ -487,14 +495,30 @@ def diagnose(s: dict, avg_yield: float) -> dict:
            "公司产出÷所需": avg_yield / need if need else None}
     if need and avg_yield / need < MISMATCH:
         return {**out, "主要短板": "目标与上限不匹配", "其余短板": ""}
-    weak, unsure = {"停售过": days, "名额被不可售的款占着" if s["blocked"] else "没上满": full}, False
+    weak, unsure = {"停售过": days}, False
+    if days:
+        weak["名额被不可售的款占着" if s["blocked"] else "没上满"] = full
     if s["slots"]:                                       # 近 30 天一款都没在架的店,谈不上货和店的好坏
         weak["货的结构偏低"] = s["mix"]
         sure = own + 2 * s["spread"] < 1 and s["young"] <= SETTLE_SHARE      # 误差范围内的、刚补满的不下结论
-        if sure:
-            weak["店铺自身偏弱"] = own
+        if sure:                                         # 两个月都弱才说是店的事:一个月的会随停售、旺季来回变
+            weak["店铺自身偏弱" if s["before"] is not None and s["before"] < WEAK else "店铺近 30 天偏弱"] = own
         unsure = own < WEAK and not sure
     short = [name for name, v in sorted(weak.items(), key=lambda kv: kv[1]) if v < WEAK]
     if unsure:
         short.append("店铺可能偏弱,单太少或刚补满,还不能确定")
     return {**out, "主要短板": short[0] if short else "没有单店短板", "其余短板": "、".join(short[1:])}
+
+
+def trend(near: int, before: int, share: float) -> str:
+    """输入:一家店近 15 天的单数 + 之前 45 天的单数 + 照全公司的走势近 15 天该占几成 → 输出:走势一句话。
+
+    跟全公司比,不跟自己以前比:节后大家一起往下掉,不是这家店的事。
+    """
+    n = near + before
+    want = n * share
+    if want < TREND_MIN or share >= 1:
+        return "单太少,看不出"
+    z = (near - want) / math.sqrt(want * (1 - share))
+    word = "在涨" if z >= TREND_Z else "在掉" if z <= -TREND_Z else "跟公司一样"
+    return word if word == "跟公司一样" else f"{word}(近 15 天 {near} 单,跟公司一样的话是 {want:.0f} 单)"

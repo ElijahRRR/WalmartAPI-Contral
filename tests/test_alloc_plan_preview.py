@@ -373,3 +373,76 @@ def test_keep_previous_is_pure_and_checks_every_gate():
     assert (r["stores"]["A"]["quota"], r["stores"]["A"]["room"]) == (0, 0)
     assert r["stores"]["B"]["quota"] == 9 and stores["A"]["quota"] == 2   # 入参不被改
     assert r["owner"] == {"x": "A"} and r["by_store"] == {"A": 2}
+
+
+# ── yield_csv:高产货先占位置(2026-12-22)──────────────────────────────────
+
+_YIELD = "亚马逊类目,采购价(美元),每货位月销售额(美元),补货方向\nOffice Products,整个类目,1.3,多补\nHome & Kitchen,整个类目,0.4,不再补\n"
+
+
+def _early(first, **kw):
+    return {"first": first, "way": "多补" if first else "不再补", "value": 1.3 if first else 0.4, "sold": 0, "season": "", **kw}
+
+
+def test_yield_csv_puts_high_yield_goods_first(monkeypatch, tmp_path):
+    """高产货整体排在前面,前后两截里仍按产品分;逐款表写明为什么先排。不给 yield_csv 时一切照旧。"""
+    pool = [_c(f"B0AAAA{i:04d}", f"brand{i}", 90.0 - i) for i in range(20)]
+    seen, asked = {}, []
+    _wire(monkeypatch, tmp_path, pool, seen)
+
+    def ahead(conn, asins, look, today):
+        asked.append((list(asins), look("#9 in Office Products", 8.0), today))
+        return {a: _early(int(a[-4:]) >= 15, sold=2 if a.endswith("0019") else 0, season="圣诞" if a.endswith("0003") else "")
+                for a in asins}
+    monkeypatch.setattr(wf.store_review, "ahead", ahead)
+    p = _csv(tmp_path, "pool.csv", "ASIN\n" + "\n".join(c["asin"] for c in pool) + "\n")
+    q = _csv(tmp_path, "quota.csv", "店铺,配额\nA,4\nB,4\n")
+    y = _csv(tmp_path, "yield.csv", _YIELD)
+
+    def placed():
+        rows = _pool_table(tmp_path)
+        return {int(a[-4:]) for a, r in rows.items() if r["结局"] == "已分配"}, {a[-4:]: r for a, r in rows.items()}
+    wf.run({"pool_csv": p, "quota_csv": q, "execute": False})
+    got, by = placed()
+    assert got == set(range(8)) and not asked and by["0000"]["先排"] == by["0000"]["补货方向"] == ""
+    out = wf.run({"pool_csv": p, "quota_csv": q, "yield_csv": y, "as_of": "2026-12-20", "execute": False})
+    got, by = placed()
+    assert got == {15, 16, 17, 18, 19, 0, 1, 2}
+    assert asked[0][1] == ("多补", 1.3) and str(asked[0][2]) == "2026-12-20" and len(asked[0][0]) == 20
+    assert "高产货先排(yield_csv):池里 5 款(其中近 180 天卖过的 1),分到 5;没分到的:无" in out and "圣诞 1" in out
+    assert [by["0019"][k] for k in ("先排", "补货方向", "每货位月销售额(美元)", "近180天单数", "过季")] == ["是", "多补", "1.3", "2", ""]
+    assert by["0003"]["过季"] == "圣诞" and by["0003"]["先排"] == ""
+
+
+def test_kept_rows_also_give_way_to_high_yield_goods(monkeypatch):
+    """沿用上版时按同一个次序占配额:配额减少了,留下的是高产货。"""
+    st = {"A": {"quota": 1, "room": 1, "categories": ["Home"], "channel": "FBA", "lead_limit": None}}
+    prods = [_c("B0AAAA0001", "x", 90.0), {**_c("B0AAAA0002", "y", 20.0), "first": True}]
+    assert wf.ae.keep_previous(prods, st, {c["asin"]: "A" for c in prods})["kept"] == {"B0AAAA0002": "A"}
+
+
+def test_yield_csv_needs_pool_and_a_table_it_recognises(monkeypatch, tmp_path):
+    seen = {}
+    _wire(monkeypatch, tmp_path, [], seen)
+    p = _csv(tmp_path, "pool.csv", "ASIN\nB0AAAA0001\n")
+    y = _csv(tmp_path, "yield.csv", _YIELD)
+    for params, want in (({"yield_csv": y}, "只能与 -p pool_csv"), ({"pool_csv": p, "yield_csv": ""}, "空值"),
+                         ({"pool_csv": p, "yield_csv": p}, "货位产出表必须有")):
+        with pytest.raises(ValueError, match=want):
+            wf.run({**params, "execute": False})
+    for bad, want in ((_YIELD.replace("0.4", "很低"), "第 3 行.*不是数字"), (_YIELD.replace("多补", "加补"), "第 2 行补货方向不认识")):
+        with pytest.raises(ValueError, match=want):
+            alloc_sheet.read_yield_table(_csv(tmp_path, "bad.csv", bad))
+    assert "asins" not in seen
+
+
+def test_a_limited_pool_is_searched_to_the_bottom_for_the_last_few_places(monkeypatch, tmp_path):
+    """只剩一家店差 1 款、合适的那款排在最后:每轮只翻 1 件,缺省 20 轮翻不到它。"""
+    pool = [_c(f"B0AAAA{i:04d}", f"brand{i}", 90.0 - i, ch="FBM") for i in range(40)] + [_c("B0ZZZZ0001", "last", 1.0)]
+    seen = {}
+    _wire(monkeypatch, tmp_path, pool, seen)
+    monkeypatch.setattr(wf, "_in_reach", lambda cands, reach: (cands, []))          # 让不合适的也进牌堆
+    p = _csv(tmp_path, "pool.csv", "ASIN\n" + "\n".join(c["asin"] for c in pool) + "\n")
+    q = _csv(tmp_path, "quota.csv", "店铺,配额\nA,1\nB,0\n")
+    out = wf.run({"pool_csv": p, "quota_csv": q, "execute": False})
+    assert "实发 1 个货位" in out and "撞到轮次护栏" not in out

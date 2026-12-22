@@ -464,8 +464,8 @@ UPC 标已用;`failed`(4xx 拒)→ 理由回填、UPC 回收;`unknown` → K=Unk
 | `alloc_audit` | | 动工前的存量审计 + 数据探针(只读) |
 | `alloc_products` | | 产品分体检 |
 | `alloc_stores` | | 店铺经营水平体检 |
-| `store_review` | | 每周一次:确认数据 → 诊断每家店差在哪 → 估每个货位的产出 → 出补货方向和下架计划(`retire_plan.csv`)。只读,口径与阈值见 `docs/store_review.md` |
-| `alloc_plan` | 危 | 产品分配方案。`-p from_sheet=1` 点名分配(产品分配表);`-p from_csv=<店铺,ASIN 清单>` 定向清单只落占用、不写上架表(先 `--dry-run`;不过闸一次报全、整批拒绝);`-p pool_csv=<ASIN 清单> -p quota_csv=<店铺,配额>` 限定池 + 覆盖配额,**只出预览**(标准选品流程用) |
+| `store_review` | | 每周一次:确认数据 → 诊断每家店差在哪 → 估每个货位的产出 → 数手里的高产货 → 出补货方向和下架计划(`retire_plan.csv`)。只读,口径与阈值见 `docs/store_review.md` |
+| `alloc_plan` | 危 | 产品分配方案。`-p from_sheet=1` 点名分配(产品分配表);`-p from_csv=<店铺,ASIN 清单>` 定向清单只落占用、不写上架表(先 `--dry-run`;不过闸一次报全、整批拒绝);`-p pool_csv=<ASIN 清单> -p quota_csv=<店铺,配额>` 限定池 + 覆盖配额,**只出预览**(标准选品流程用),再加 `-p yield_csv=<货位产出表.csv>` 高产货先占位置 |
 | `alloc_push` | 危 | 已落占用 → 追加进飞书上架表 A/B 两列(分配链与上架链的接口) |
 | `alloc_backfill` | 危 一 | 存量在线商品 → 占用台账 |
 | `claim_audit` | | 占用台账对账:已落的占用现在还站得住吗 |

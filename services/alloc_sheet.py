@@ -234,6 +234,26 @@ def read_store_quota(path) -> dict[str, int]:
     return out
 
 
+def read_yield_table(path) -> list[dict]:
+    """输入:`store_review` 写的 货位产出表.csv → 输出:[{表头: 文本}],原样喂给 `store_review.refill`。
+
+    给 `alloc_plan -p yield_csv=` 用。「每货位月销售额」不是数字、「补货方向」不认识 → 整份拒绝并报行号:
+    拿错了文件时每一款都会变成"不是高产货",排出来和没给这个参数一样,谁也看不出来。
+    """
+    from services import listing_value as lv
+    value, known = "每货位月销售额(美元)", {name for _top, name in lv.WAYS} | {lv.THIN, lv.OFF}
+    out = []
+    for line, row in _read_csv_rows(path, {"亚马逊类目", "采购价(美元)", value, "补货方向"}, "货位产出表"):
+        try:
+            float(row[value])
+        except ValueError:
+            raise ValueError(f"货位产出表第 {line} 行「{value}」不是数字:{row[value]!r}") from None
+        if row["补货方向"] not in known:
+            raise ValueError(f"货位产出表第 {line} 行补货方向不认识:{row['补货方向']!r}(只认 {' / '.join(sorted(known))})")
+        out.append(row)
+    return out
+
+
 #: 待上架清单「状态」列认的两个值(空 = 待上架)
 HELD_STATES = ("待上架", "在途")
 

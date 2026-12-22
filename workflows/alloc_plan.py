@@ -16,6 +16,8 @@
                               # 再剔掉已待上架 / 在途的「店 + ASIN」(表头 店铺,ASIN[,状态])
   python cli.py alloc_plan -p pool_csv=pool.csv -p quota_csv=quota.csv -p keep_csv=prev.csv --dry-run
                               # 上一版分配(表头 店铺,ASIN)仍成立的原样沿用,只补各店剩下的差额
+  python cli.py alloc_plan -p pool_csv=pool.csv -p quota_csv=quota.csv -p yield_csv=货位产出表.csv --dry-run
+                              # 高产货先排(表是 store_review 出的),其余再按产品分补位
 
 把候选池打分、组队、切批、发牌,产出**分配方案表**。真跑只多做一件事:
 把方案里的品牌与 ASIN 落成占用(`catalog.claims`)。上架表另说 —— 分配是
@@ -40,9 +42,9 @@
 
 **只写占用,不碰沃尔玛。** 上架由 list_new 按自己的节奏执行。
 
-## 限定池预览(`-p pool_csv=` / `-p quota_csv=` / `-p held_csv=` / `-p keep_csv=`,2026-11-19 标准选品流程)
+## 限定池预览(`-p pool_csv=` / `quota_csv=` / `held_csv=` / `keep_csv=` / `yield_csv=`,2026-11-19 标准选品流程)
 
-同一个引擎、同一套闸、同一份方案表,只换四样输入,**只许 dry-run**(真落占用
+同一个引擎、同一套闸、同一份方案表,只换这几样输入,**只许 dry-run**(真落占用
 走 `-p from_csv=` 定向清单,那条路逐行过硬闸、整批成败):
 
 · `pool_csv`  —— 候选池只取清单里的 ASIN(池口在 SQL 里筛,与点名分配同一个
@@ -73,11 +75,17 @@
   补差额。判据唯一出处 `alloc_engine.keep_previous`(与发牌同一个 `_blocker`)。
   ⚠ 给了它,方案表只含**这次新分的**;完整的本版分配看逐款表。
 
+· `yield_csv` —— (2026-12-22,须与 `pool_csv` 连用)`store_review` 写的 `货位产出表.csv`。给了它,**高产货先占
+  位置**:近 180 天有店卖过的、或落在补货方向「照常」「多补」格子里的,整体排在其余的前面,前后两截里面仍按
+  产品分;过季的节日款不算高产货。闸、配额、品牌排他、轮转一条不变,变的只有排队次序(沿用上版时也按这个次序占
+  配额)。存在的理由:产品分看评分、销量、货期,看不出一个货位每月能卖多少钱;W51 只按产品分排,过审的高产货
+  有三分之二没排上,位置给了低产的。判据唯一出处 `store_review.ahead`。
+
 **逐款表 `alloc_限定池逐款.csv`**(2026-12-01):给了 `pool_csv` 就多出这一张,清单里
 **每个 ASIN 恰好一行**,不抽样、不截断(方案表只有分到的,未入选表的排队只写
 头部)。列:结局 / 去向店 / 流别 / 原因类别 / 原因 / 品牌 / 品牌键 / 品牌归属店 /
-产品占用店 / 类目 / 渠道 / 配送天数 / 落地价 / 产品分 / 上版去向店 / 沿用情况
-(后两列只有给了 `keep_csv` 才有值)。「原因类别」是固定词表
+产品占用店 / 类目 / 渠道 / 配送天数 / 落地价 / 产品分 / 上版去向店 / 沿用情况(这两列只有给了 `keep_csv` 才有值)/ 先排 / 补货方向 /
+每货位月销售额 / 近 180 天单数 / 过季(这五列只有给了 `yield_csv` 才有值)。「原因类别」是固定词表
 (`CAT_*` 常量),按它筛就是每一类卡住的完整名单:
 
   不在候选池 · 硬闸 · 低于淘汰线 · 已在架 · 已待上架或在途 · 没有店的条件容得下
@@ -92,7 +100,7 @@
   写明是哪家店。给了 `quota_csv` 时容量就是配额,「容量已满」并入「配额已满」。
   归因与点名分配共用 `_pre_deal` / `_post_deal`(同一个 ASIN 不会有两个说法)。
 
-四者里后三个可单独省略(`held_csv` / `keep_csv` 须与 `pool_csv` 连用)。存在的理由:标准选品的缺口公式(有效目标 = min(单店最大在线数,
+除 `pool_csv` 外都可单独省略(`held_csv` / `keep_csv` / `yield_csv` 须与它连用)。存在的理由:标准选品的缺口公式(有效目标 = min(单店最大在线数,
 商品上限),扣有效待上架)与本工作流的配额口径不同,预览必须用前者;在仓外
 重组引擎就是第二套分配实现(conventions §六 双轨禁止)。
 
@@ -106,6 +114,7 @@ ASIN);「店铺」已填的行重跑跳过。与全库分配的差别只有三�
 import logging
 import math
 from collections import Counter
+from datetime import date
 
 from registry import db, resources
 from services import alloc_engine as ae
@@ -113,8 +122,8 @@ from services import alloc_groups, alloc_sheet, alloc_survey as sv
 from services import brand_key, claims, product_pool, product_score as ps
 from services import report_csv
 from services import store_events as se
-from services import store_perf, store_targets, stores as stores_svc
-from services import textfmt
+from services import store_perf, store_review, store_targets, stores as stores_svc
+from services import textfmt, walmart_catalog
 
 DANGEROUS = True
 
@@ -166,14 +175,14 @@ _DIR_OUT_CAT = {"占用店容量已满": CAT_OWNER_NO_GAP, "占用店本批不�
 # 静默吞掉就退化成**全库分配并真落几千条占用**,而占用撤不回。
 _KNOWN_PARAMS = {"batch", "days", "sales_days", "as_of", "export",
                  "from_sheet", "cutoff", "from_csv", "pool_csv", "quota_csv",
-                 "held_csv", "keep_csv"}
+                 "held_csv", "keep_csv", "yield_csv"}
 # 定向清单(from_csv)不出方案表、不打分、不切批:这些参数在那条路上不起作用,
 # 带上了就炸 —— 静默忽略等于让人以为"窗口钉住了 / 导出了 / 封顶了"
 _CSV_EXCLUSIVE = ("from_sheet", "batch", "cutoff", "days", "sales_days",
                   "as_of", "export", "pool_csv", "quota_csv", "held_csv",
-                  "keep_csv")
-# 限定池预览的四个参数(只出预览,见模块头注「限定池预览」)
-_PREVIEW_KEYS = ("pool_csv", "quota_csv", "held_csv", "keep_csv")
+                  "keep_csv", "yield_csv")
+# 限定池预览的五个参数(只出预览,见模块头注「限定池预览」)
+_PREVIEW_KEYS = ("pool_csv", "quota_csv", "held_csv", "keep_csv", "yield_csv")
 # 限定池里「流程没走完」的两类原因(`_why_absent` 原因文本的前缀):没采进库、
 # 没有审核结论(含 pending)。有一个就不出预览 —— 见 run() 里的拦截注释
 _UNREADY = ("不在库", "未审核")
@@ -234,17 +243,6 @@ def _pending_delist(conn, cfg, registered) -> dict:
     return dict(out)
 
 
-# published_status 那一条是本工作流自己的口径(不同于 alloc_push 的排 RETIRED)。
-# 身份键经登记簿 amz 行,存量下 source_key = sku,集合逐个相同。
-_SQL_ONLINE_SKU = """
-SELECT w.store, w.sku, ls.source_key
-FROM catalog.walmart_items w
-LEFT JOIN catalog.listing_sources ls
-  ON ls.store = w.store AND ls.sku = w.sku AND ls.source_type = 'amz'
-WHERE w.missing_since IS NULL AND w.published_status = 'PUBLISHED'
-"""
-
-
 def _listed_asins(conn, registered) -> set:
     """输入:连接 + 在册店名 → 输出:**已经在架**的 ASIN 集合(规划内店)。
 
@@ -261,23 +259,15 @@ def _listed_asins(conn, registered) -> set:
 def _listed_where(conn, registered) -> dict[str, list[str]]:
     """输入:连接 + 在册店名 → 输出:{已在架 ASIN: [在架的规划内店, …]}(店名有序)。
 
-    `_listed_asins` 的带店版本,**同一条 SQL、同一个身份键**(登记簿优先,
-    模式提取只兜存量):点名分配要在表上写"这个品已经在哪家店在架"
+    `_listed_asins` 的带店版本,**同一条 SQL、同一个身份键**
+    (`walmart_catalog.shelf`;只认 PUBLISHED,与 alloc_push 的「码还活着」不是一个口径):
+    点名分配要在表上写"这个品已经在哪家店在架"
     (所有者定稿 2026-09-17:已在架的点名品,店铺列写它所在的店、是否在线写「是」)。
     一个 ASIN 在多家规划内店同时在架(品牌冲突那种)就全列出来,用「、」连 ——
     那正是所有者要看见的事实,不挑一家藏起来。
     """
-    from services import sku_asin
-    with conn.cursor() as cur:
-        cur.execute(_SQL_ONLINE_SKU)
-        rows = cur.fetchall()
-    out: dict[str, set] = {}
-    for store, sku, k in rows:
-        if store in registered and not sv.is_excluded(store):
-            a = sku_asin.pick_asin(k, sku)
-            if a:
-                out.setdefault(a, set()).add(store)
-    return {a: sorted(s) for a, s in out.items()}
+    mine = [s for s in registered if not sv.is_excluded(s)]
+    return {a: sorted(s) for a, s in walmart_catalog.shelf(conn, mine).items()}
 
 
 def _quota(qq: dict, m: dict, target) -> tuple[int, str]:
@@ -316,7 +306,7 @@ def _flag(v) -> bool:
 
 
 def run(params: dict) -> str:
-    """输入:params(batch/days/sales_days/as_of/export/execute;from_sheet/cutoff;from_csv;pool_csv/quota_csv/held_csv/keep_csv)→ 输出:方案摘要。"""
+    """输入:params(batch/days/sales_days/as_of/export/execute;from_sheet/cutoff;from_csv;pool_csv/quota_csv/held_csv/keep_csv/yield_csv)→ 输出:方案摘要。"""
     unknown = sorted(set(params) - _KNOWN_PARAMS - _CLI_INJECTED)
     if unknown:
         raise ValueError(
@@ -340,7 +330,7 @@ def run(params: dict) -> str:
         if preview:
             raise ValueError(f"from_sheet 不与 {preview} 混用:点名分配的池子来自产品分配表")
         return _run_sheet(params)
-    pool_asins = quota_over = keep_want = None
+    pool_asins = quota_over = keep_want = look = None
     held_where: dict = {}
     if preview:
         if params.get("execute"):
@@ -369,6 +359,11 @@ def run(params: dict) -> str:
                 keep_want = alloc_sheet.read_fixed_plan(params["keep_csv"])
             except ValueError as e:
                 raise ValueError(f"keep_csv(上一版分配,表头 店铺,ASIN)读不了:{e}") from e
+        if "yield_csv" in params:
+            if pool_asins is None:
+                raise ValueError("-p yield_csv= 只能与 -p pool_csv= 连用:它排的是"
+                                 "限定池里哪些款先占位置")
+            look = store_review.refill(alloc_sheet.read_yield_table(params["yield_csv"]))
     if "cutoff" in params and pool_asins is None:
         raise ValueError("-p cutoff= 只能与 -p from_sheet=1 或 -p pool_csv= 连用:全库分配的"
                          "淘汰线是 product_score.CUTOFF(口径 #17b),不给临时覆盖")
@@ -401,6 +396,7 @@ def run(params: dict) -> str:
 
     absent_why: Counter = Counter()
     absent: dict = {}
+    early: dict = {}            # 高产判定({ASIN: {first, way, …}});只有给了 yield_csv 才有
     unready: list[str] = []
     with db.pg_conn() as conn:
         data = (product_pool.load(conn, pwin) if pool_asins is None
@@ -425,6 +421,8 @@ def run(params: dict) -> str:
                 absent_why = Counter(w for w, _b in absent.values())
                 unready = sorted(a for a, (w, _b) in absent.items()
                                  if w.startswith(_UNREADY))
+            if look and not unready:
+                early = store_review.ahead(conn, pool_asins, look, date.fromisoformat(win["day"]))
     if unready:
         # 限定池预览的前提是「清单里的品都已经有审核结论」。没采 / 没审的品在
         # 池口就被筛掉,方案表照出、只在漏斗下面多一行计数 —— 读起来像是它们
@@ -459,6 +457,9 @@ def run(params: dict) -> str:
     gate_why: dict = {}        # 逐 ASIN 的硬闸原因:只有限定池逐款表要
     scored, gated = (product_pool.score_all(data, gated_by_asin=gate_why)
                      if pool_asins is not None else product_pool.score_all(data))
+    if early:                   # 高产货先排:排队次序全看 `alloc_engine._rank`
+        for c in scored:
+            c["first"] = early[c["asin"]]["first"]
     # ⚠ 漏斗前四行的单位是**产品**,后两行是**组**。混在一列里报会骗人:
     # "60 个产品 → 20 组"会显示成 33.3%,读起来像丢了三分之二的货,
     # 其实一件没丢(每组 3 件)。所以组那两行同时给组数与货位数
@@ -505,7 +506,10 @@ def run(params: dict) -> str:
     # ★ 组队**不在这里**做了(所有者 2026-08-22 纠正)。旧版在这里全池组队、
     #   再按组分切口,于是"一个 95 分带四十个 41 分"的品牌整组排进前排。
     #   现在切口在产品层,组队挪进片内 —— 见 alloc_engine.deal 的 docstring。
-    result = ae.deal(deck, deal_stores, held_brand=deal_owner, bound=bound)
+    # ⚠ 限定池的轮数放开到池子见底:每轮只取「各店剩余差额之和」件,只剩一家店差几款时一轮只翻几件,
+    #   缺省的 20 轮翻不完几万款 —— W51 就是还有 52,977 件没翻、一家店差 4 款时停下的
+    rounds = {} if pool_asins is None else {"max_rounds": max(ae.MAX_ROUNDS, len(deck))}
+    result = ae.deal(deck, deal_stores, held_brand=deal_owner, bound=bound, **rounds)
     if keep:
         kept_full = {s for s, v in deal_stores.items()
                      if int(v["quota"]) <= 0 < int(stores[s]["quota"])}
@@ -639,8 +643,10 @@ def run(params: dict) -> str:
                    room_is_quota=quota_over is not None)
         if keep:
             L += _report_keep(keep_want, keep, outcome, result, stores)
+        if early:
+            L += _report_first(early, outcome)
         pool_rows = _pool_rows(pool_asins, outcome, scored, data, absent,
-                               held_brand, held_prod, keep_want, keep)
+                               held_brand, held_prod, keep_want, keep, early)
         n_cat = Counter(r[4] for r in pool_rows if r[1] == FLOW_NONE)
         L += ["", f"▍限定池逐款结局 {len(pool_rows):,} 款:已分配 "
               f"{sum(1 for r in pool_rows if r[1] != FLOW_NONE):,} · 未分配 "
@@ -1544,7 +1550,8 @@ def _post_deal(outcome: dict, live: list, result: dict, held_brand: dict,
 _POOL_HEADER = ["ASIN", "结局", "去向店", "流别", "原因类别", "原因",
                 "品牌", "品牌键", "品牌归属店", "产品占用店",
                 "商品大类(26类)", "商品品类(五大类)", "渠道", "配送天数",
-                "落地价", "产品分", "上版去向店", "沿用情况"]
+                "落地价", "产品分", "上版去向店", "沿用情况",
+                "先排", "补货方向", "每货位月销售额(美元)", f"近{store_review.SOLD_DAYS}天单数", "过季"]
 
 
 def _keep_note(a: str, oc: dict, keep_want: dict | None, keep: dict | None) -> tuple[str, str]:
@@ -1562,6 +1569,19 @@ def _keep_note(a: str, oc: dict, keep_want: dict | None, keep: dict | None) -> t
     if a in keep["lost"]:
         return prev, f"失效:{keep['lost'][a][1]}"
     return prev, f"失效:{oc.get('cat') or oc.get('why') or '原因待查'}"
+
+
+def _report_first(early: dict, outcome: dict) -> list[str]:
+    """输入:高产判定 + 逐款结局 → 输出:▍高产货先排 一节(池里几款、分到几款、没分到的卡在哪)。"""
+    good = [a for a, x in early.items() if x["first"]]
+    left = Counter(outcome[a].get("cat") or "原因待查" for a in good if outcome[a]["flow"] == FLOW_NONE)
+    late = Counter(x["season"] for x in early.values() if x["season"])
+    L = ["", f"▍高产货先排(yield_csv):池里 {len(good):,} 款(其中近 {store_review.SOLD_DAYS} 天卖过的 "
+         f"{sum(early[a]['sold'] > 0 for a in good):,}),分到 {len(good) - sum(left.values()):,};没分到的:"
+         + (" · ".join(f"{k} {v:,}" for k, v in left.most_common()) or "无")]
+    if late:
+        L.append("  过季的节日款不算高产货,照产品分排在后面:" + "、".join(f"{k} {v:,}" for k, v in late.most_common()))
+    return L
 
 
 def _report_keep(keep_want: dict, keep: dict, outcome: dict, result: dict,
@@ -1613,7 +1633,8 @@ def _report_keep(keep_want: dict, keep: dict, outcome: dict, result: dict,
 
 def _pool_rows(pool_asins: list, outcome: dict, scored: list, data: dict,
                absent: dict, held_brand: dict, held_prod: dict,
-               keep_want: dict | None = None, keep: dict | None = None) -> list:
+               keep_want: dict | None = None, keep: dict | None = None,
+               early: dict | None = None) -> list:
     """输入:限定池清单 + 逐款结局 + 取数 → 输出:逐款表的行(清单序,每个 ASIN 一行)。
 
     「品牌归属店」「产品占用店」是**入场时**台账上的占用,不含本轮模拟出来的归属:
@@ -1641,7 +1662,9 @@ def _pool_rows(pool_asins: list, outcome: dict, scored: list, data: dict,
             "" if f.get("lead") is None else int(f["lead"]),
             "" if price is None or shipping is None else round(price + shipping, 2),
             "" if f.get("score") is None else round(float(f["score"]), 1),
-            *_keep_note(a, oc, keep_want, keep)])
+            *_keep_note(a, oc, keep_want, keep),
+            *(("是" if x["first"] else "", x["way"], round(x["value"], 3), x["sold"], x["season"])
+              if (x := (early or {}).get(a)) else ("",) * 5)])
     return rows
 
 

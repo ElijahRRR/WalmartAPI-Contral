@@ -215,8 +215,22 @@ def _why(group: dict, stores: dict, got: dict) -> str:
     return NO_QUOTA if room_ok else NO_ROOM
 
 
+def _rank(c: dict) -> tuple:
+    """输入:一件打过分的产品 → 输出:排队用的键:高产货(`first`)在前,再按产品分降序、ASIN 定序。
+
+    `first` 只有 `alloc_plan -p yield_csv=` 会标(2026-12-22,判据唯一出处 `store_review.ahead`);没标就和
+    以前一样只看产品分。全文件排产品只用这一个键:切口、分片、沿用各排各的话,高产货会在某一步又掉回去。
+    """
+    return not c.get("first"), -float(c["score"]), str(c["asin"])
+
+
+def _group_rank(g: dict) -> tuple:
+    """输入:一组 → 输出:排队用的键:组里有高产货的在前,再按组分降序、组 key 定序。"""
+    return not any(x.get("first") for x in g["items"]), -float(g["score"]), str(g["key"])
+
+
 def slice_cut(products: list, slices: int = SLICES) -> list[list]:
-    """输入:**产品**(任意序)+ 片数 → 输出:按产品分降序切好的片。
+    """输入:**产品**(任意序)+ 片数 → 输出:按产品分降序(高产货在前,见 `_rank`)切好的片。
 
     ★ **切的是产品,不是组**(所有者 2026-08-22 纠正)。此前切的是组,而组分
     取组内最高分 —— 一个品牌里有一个 95 分的爆款、四十个 41 分的平庸品,
@@ -230,7 +244,7 @@ def slice_cut(products: list, slices: int = SLICES) -> list[list]:
         return []
     if slices < 1:
         raise ValueError(f"片数必须 ≥ 1,给的是 {slices}")
-    ordered = sorted(products, key=lambda c: (-float(c["score"]), str(c["asin"])))
+    ordered = sorted(products, key=_rank)
     per = max(1, math.ceil(len(ordered) / slices))
     return [ordered[i:i + per] for i in range(0, len(ordered), per)]
 
@@ -300,7 +314,7 @@ def keep_previous(products: list, stores: dict, want: dict,
     几十款被重排吃掉。**上一版里今天仍然成立的分配原样留下,只拿各店剩下的差额
     去发牌**,缺口才只减不增。
 
-    一行上版分配"仍然成立" = 下面每一条都过(按产品分降序逐件判,同分按 ASIN):
+    一行上版分配"仍然成立" = 下面每一条都过(按 `_rank` 的次序逐件判):
 
     1. 去向店还在本轮的 `stores` 里,且配额、容量都还有余量(沿用也占配额);
     2. 品牌没有主,或者主就是这家店(`held_brand` + 本函数前面已沿用的同品牌);
@@ -325,7 +339,7 @@ def keep_previous(products: list, stores: dict, want: dict,
     kept: dict = {}
     lost: dict = {}
     n: Counter = Counter()
-    for c in sorted(products, key=lambda x: (-float(x["score"]), str(x["asin"]))):
+    for c in sorted(products, key=_rank):
         a = c["asin"]
         store = want.get(a)
         if store is None:
@@ -371,7 +385,7 @@ def deal(products: list, stores: dict, held_brand: dict | None = None,
     片内才组队。
 
     ```
-    按产品分降序
+    按产品分降序(调用方标了 `first` 的高产货整体排在前面,见 `_rank`)
       └ 轮次:取 N = 各店剩余差额之和 件
           └ 分 10 片(按**产品数**)
               ├ 片内组队(alloc_groups.build,组分 = 0.7均分 + 0.3最高)
@@ -424,7 +438,7 @@ def deal(products: list, stores: dict, held_brand: dict | None = None,
     rounds_hist: list = []
     capped_tiers: list = []          # 撞到 max_rounds 护栏而停的梯队
 
-    ordered = sorted(products, key=lambda c: (-float(c["score"]), str(c["asin"])))
+    ordered = sorted(products, key=_rank)
     cursor = 0
 
     if not live and ordered:
@@ -483,15 +497,13 @@ def deal(products: list, stores: dict, held_brand: dict | None = None,
                 take_ct: Counter = Counter({s: 0 for s in here})
                 pending, carry = carry, []
                 ready = list(pending)
-                for orig in sorted(g["directed"],
-                                   key=lambda x: (-float(x["score"]), str(x["key"]))):
+                for orig in sorted(g["directed"], key=_group_rank):
                     grp, trimmed, why = _prep_directed(orig, here, dir_out,
                                                        stores)
                     dir_trim += trimmed
                     if grp is not None:
                         ready.append(grp)
-                ready += sorted(g["free"],
-                                key=lambda x: (-float(x["score"]), str(x["key"])))
+                ready += sorted(g["free"], key=_group_rank)
 
                 for grp in ready:
                     store, capped = _try_place(grp, here, got, take_ct, cap)
@@ -511,7 +523,7 @@ def deal(products: list, stores: dict, held_brand: dict | None = None,
 
             # 收尾扫描:去掉片内上限再走一遍(顺序仍是组分降序)
             swept = 0
-            for grp in sorted(carry, key=lambda x: (-float(x["score"]), str(x["key"]))):
+            for grp in sorted(carry, key=_group_rank):
                 store, _ = _try_place(grp, here, got, Counter(), None)
                 if store:
                     assign.append({"group": grp, "store": store,

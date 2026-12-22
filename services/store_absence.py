@@ -22,7 +22,8 @@
 """
 
 import logging
-from datetime import timedelta
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger("services.store_absence")
 
@@ -90,6 +91,25 @@ def stale_stores(conn, since=None, lag_hours: int = LAG_HOURS) -> list[str]:
                        len(out), cutoff.isoformat(timespec="seconds"),
                        ",".join(out))
     return out
+
+
+def lagging_stores(conn, max_hours: float) -> list[str]:
+    """输入:连接 + 最多多久没同步(小时)→ 输出:目录不能当现状用的在营店(排序)。
+
+    给**随时手动跑**的只读分析用(`store_review`)。没跟上最近一整轮、或自己超过 `max_hours` 没同步的都算。
+
+    ⚠ 「最近一整轮」= **两家以上共用的最新水位**,不是船队最新水位:整轮 catalog_sync 给所有店写同一个时刻
+    (`run_at`),单店补跑(`-p store=`)只有那一家是新的。拿最新水位当基准的话,照提示给缺席的那家补跑完,
+    刚才还好好的其他店会全部变成"缺席"。`stale_stores` 的缺省口径没有这个问题:它的下游紧跟着整轮跑。
+    ⚠ 不看 ops.runs 的成败:带 strict=1 的那一轮有一家缺席就记失败,其余店其实都同步好了。
+    """
+    marks = _watermarks(conn)
+    if not marks:
+        return []
+    whole = [t for t, n in Counter(marks.values()).items() if n > 1]
+    cut = max(max(whole or marks.values()) - timedelta(hours=LAG_HOURS),
+              datetime.now(timezone.utc) - timedelta(hours=max_hours))
+    return sorted(s for s, wm in marks.items() if wm < cut)
 
 
 def stale_or_note(conn, only: str | None = None) -> tuple[set, str]:

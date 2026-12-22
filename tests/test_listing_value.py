@@ -177,6 +177,15 @@ def test_new_yield_does_not_let_new_listings_grade_themselves():
 
 # ── 批次回看 ────────────────────────────────────────────────────────────────
 
+def test_new_yield_counts_everything_as_ordinary_when_one_half_has_no_orders():
+    """单子碰巧全落在一半 ASIN 上:另一半算不出产出表,只是没有高产格子,不许整轮报错。"""
+    rows = [dict(r, o60=1 if i < 40 else 0, gmv60=20.0 if i < 40 else 0.0, o30=0, gmv30=0.0)
+            for i, r in enumerate(sorted(_world({"Home": 0.0}, 2000), key=lv._half))]
+    assert {lv._half(r) for r in rows if r["o60"]} == {0} and {lv._half(r) for r in rows} == {0, 1}
+    good, rest = lv.new_yield(rows)
+    assert rest.n == sum(lv.is_new(r) and not lv._half(r) for r in rows) > 0 and good.n == sum(lv.is_new(r) and lv._half(r) for r in rows)
+
+
 def test_lookback_factor_shrinks_when_a_batch_has_few_orders():
     rows = _world({"Home": 0.03})
     t = lv.fit(rows)
@@ -343,8 +352,8 @@ def test_the_rule_needs_enough_listings_and_a_clear_gap():
 # ── 逐店诊断 ────────────────────────────────────────────────────────────────
 
 def _store(**kw):
-    s = {"target": 100.0, "cap": 1000, "slots": 950.0, "gmv30": 1500.0, "sell30": 30, "mix": 1.0, "spread": 0.05,
-         "young": 0.1, "blocked": False}
+    s = {"target": 100.0, "cap": 1000, "online": 950, "slots": 950.0, "gmv30": 1500.0, "sell30": 30, "mix": 1.0, "spread": 0.05,
+         "young": 0.1, "blocked": False, "before": 0.5}
     s.update(kw)
     return s
 
@@ -353,6 +362,7 @@ def _store(**kw):
     ({}, "没有单店短板"), ({"sell30": 18, "slots": 570.0, "gmv30": 900.0}, "停售过"),
     ({"slots": 600.0, "gmv30": 950.0}, "没上满"), ({"slots": 600.0, "gmv30": 950.0, "blocked": True}, "名额被不可售的款占着"),
     ({"mix": 0.7, "gmv30": 1050.0}, "货的结构偏低"), ({"gmv30": 800.0}, "店铺自身偏弱"),
+    ({"gmv30": 800.0, "before": 0.95}, "店铺近 30 天偏弱"), ({"gmv30": 800.0, "before": None}, "店铺近 30 天偏弱"),     # 只有一个月弱
     ({"gmv30": 800.0, "spread": 0.3}, "店铺可能偏弱,单太少或刚补满,还不能确定"),    # 差距在误差里
     ({"gmv30": 0.0, "spread": 0.6}, "店铺可能偏弱,单太少或刚补满,还不能确定"),      # 一单都没有,但货位也少:说不准
     ({"gmv30": 800.0, "young": 0.6}, "店铺可能偏弱,单太少或刚补满,还不能确定"),     # 一大半是新上的
@@ -378,4 +388,13 @@ def test_diagnose_without_a_target_leaves_two_numbers_blank():
 def test_diagnose_survives_an_empty_store():
     d = lv.diagnose(_store(slots=0.0, gmv30=0.0, mix=0.0, spread=1.0, young=0.0), avg_yield=1.6)
     assert d["达成率"] == 0 and d["主要短板"] == "没上满" and d["其余短板"] == ""      # 一款都没在架过,不说货和店不好
-    assert lv.diagnose(_store(sell30=0, slots=0.0, gmv30=0.0), avg_yield=1.6)["主要短板"] == "停售过"      # 停了整整一个月
+    gone = lv.diagnose(_store(sell30=0, slots=0.0, gmv30=0.0), avg_yield=1.6)                              # 停了整整一个月
+    assert gone["主要短板"] == "停售过" and gone["其余短板"] == "" and gone["上满率"] == 0.95 and gone["达成率"] == 0
+
+
+@pytest.mark.parametrize("near, before, share, want", [
+    (20, 60, 0.25, "跟公司一样"), (35, 60, 0.25, "在涨(近 15 天 35 单,跟公司一样的话是 24 单)"),
+    (8, 60, 0.25, "在掉(近 15 天 8 单,跟公司一样的话是 17 单)"),
+    (3, 14, 0.25, "单太少,看不出"), (0, 0, 0.25, "单太少,看不出"), (0, 40, 0.0, "单太少,看不出"), (40, 0, 1.0, "单太少,看不出")])
+def test_trend_compares_with_the_company_and_stays_quiet_on_few_orders(near, before, share, want):
+    assert lv.trend(near, before, share) == want

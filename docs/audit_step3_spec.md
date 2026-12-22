@@ -1151,6 +1151,9 @@ GROUP BY 1 ORDER BY 2 DESC;
 - 新版仍拒不到的:食用粉笔(下面「没做的」)、自称 "Officially Licensed" 而上游没报品牌词的
   校队周边(旧版这遍拒到了;判官的理由是「上游无品牌命中」)。
 
+加上部落名口径之后(见下)全卷又跑了一遍:文字违禁 29 / 29(两件 Aztec 花纹有了标准答案,
+计入该拒),该放的误拒 0 / 46(竹床单改列有争议),缺证类 9 / 10,真实商品判拒仍是 16 件。
+
 **读数的局限**:旧版在这个判官手里把门牌也拒了,而生产模型当时放行 —— 也就是说
 **模拟复现不出生产上的漏判,证明不了「新版抓得更多」**,只能证明新版没有放松、误伤更少。
 抓没抓到以生产机回放为准。
@@ -1164,13 +1167,18 @@ GROUP BY 1 ORDER BY 2 DESC;
 | 「listing 前后矛盾的除外」 | 成分写得前后不一的普通帽子被拒 |
 | 末尾写「该按本体拒的,照拒」 | 缺证类被推得更狠,狗咬胶由放变拒 |
 
-#### 口径(所有者可改)
+#### 口径(部落名那条所有者已定,其余可改)
 
 - **biodegradable / compostable 不算 D 类**:Product claims 那句写着 `where applicable in
   accordance with federal, state and local laws`,Restricted/Illegal Products 又把它列在
   「部分州不许卖」清单里 → 判不出 → 放。旧版模拟里多半会拒;
-- **Aztec / Navajo 花纹没有写口径**:政策点名了 Aztec,但主句限定是「假冒原住民出品」。
-  新旧两版都时拒时放;
+- **部落名当花纹名用也拒**(所有者 2026-12-22 定:「花纹名拒掉」):Native American Products
+  的 Prohibited 列点名 `the name of an Indian tribe, such as Navajo, Aztec, or Apache`,而主句
+  写的是「假冒原住民出品」,不写明口径时模型两头猜。D 类 ① 写明:花纹名、图案名、风格名
+  都算引用,没列到的部落名(Hopi、Zuni 等)一样算;泛称(tribal、southwestern)、国家、地名、
+  车型、别人的品牌不算;书和描绘原住民的海报照政策放行。
+  专项盲判两遍:该拒 12 / 12、该放 13 / 13。纯当款式名用(一款叫 Aztec 的鞋)没有专门写,
+  多数会拒;
 - **治病宣称**:普通商品自称能治疗或治好某种病 → 拒(政策自己举过
   `improper product claims (e.g., "drug claims")`);只说帮助预防、缓解酸痛 → 放。
   化妆品、保健品、食品照各自那篇,更严。

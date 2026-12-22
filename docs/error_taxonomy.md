@@ -78,7 +78,7 @@ ERROR_CATEGORY_SEVERITY = (
 )
 # feed 报错的政策族锚:field 稳定、error_code 一次性(生产实证:Offensive 171 次
 # 散在 35 个互不相同的码上)。QARTH/OFFER/sku 等多义 field 不入此集合。
-WALMART_ERR_FIELD_POLICY = frozenset({"Defects Platform", "RNA"})
+WALMART_ERR_FIELD_POLICY = frozenset({"Defects Platform", "RNA", "RNA Post Publish"})
 ```
 
 正则、句式判据表、别名表是实现细节,生在 `services/error_taxonomy.py` 模块内
@@ -191,7 +191,7 @@ ingestionErrors(带警告的成功),field 锚不许把它们判成政策拒。
 此前引擎写好而上架链没换轨,仍认 `WALMART_ERR_PROHIBITED` 三个码,其余政策拒当普通失败
 重试(门牌实证:同一理由被拒两次,第三次仍提交)。变化三处:
 - 通道 2 加两条腿:正文是**处罚句**(`_PENALTY_RE`,field 为空或不在册时靠它;必须整句在说
-  「item … prohibited/unpublished … 政策」,光提到政策名不算;code 已登记为审查中的不看这条)、
+  「item … prohibited/unpublished/removed … 政策」,光提到政策名不算)、
   code ∈ `WALMART_ERR_PROHIBITED`(正文判不出时按 POLICY)。field 比对去空白、不分大小写。
   ⚠ 不许拿序 1-15 整张表扫任意回执正文:「`Safety Warnings` is a required attribute」
   会命中 RECALL 而被永久拉黑;

@@ -583,22 +583,22 @@ def event_detail(result: Result, reason: str | None) -> dict:
 
 
 #: **只凭正文**就能认定是政策拒的整句锚(field 不在 `WALMART_ERR_FIELD_POLICY`
-#: 里时用;在规范化后的小写副本上跑)。field 锚是 2026-08-31 那批语料归纳出来的
-#: 两个名字,沃尔玛换个 field 名就整批漏,而漏的表现是 FAILED 重试三次、别的店照上。
+#: 里时用;在规范化后的小写副本上跑)。field 锚是从语料里归纳出来的几个名字,
+#: 沃尔玛换个 field 名就整批漏,而漏的表现是 FAILED 重试三次、别的店照上。
 #: ⚠ **不许拿序 1-15 的整张规则表扫正文**:那是给在线报错写的,判据串很短 ——
 #:   「`Safety Warnings` is a required attribute」会命中 RECALL、「`Copyright Year`
 #:   is a required attribute」会命中 IP,两者都在永久拉黑集合里。这里只收
 #:   **处罚句**:说的是「这个产品不许卖」,不是「这个字段没填好」。
 #: ⚠ **光提到政策名不算**:校验报错尾巴上常挂一句「For more information see
-#:   Walmart's … Policy」,审查通知也会提。必须是「item … (prohibited|unpublished)
-#:   … 政策」整句在说这个品。
+#:   Walmart's … Policy」,审查通知也会提。必须是「item … (prohibited|unpublished|
+#:   removed) … 政策」整句在说这个品。
 #: ⚠ 「you must request approval」(GATED)故意不收:它挂在 specProductType 上,
 #:   多半是我方 PT 选错,凭正文就永久拉黑等于把修法当禁令。
 _FIELD_POLICY_FOLD = frozenset(
     f.casefold() for f in resources.WALMART_ERR_FIELD_POLICY)
 _PENALTY_RE = re.compile(
-    r"\bitem (?:is|was|has been) (?:prohibited|unpublished)\b[^.;]{0,80}"
-    r"(?:prohibited products? polic|intellectual property"
+    r"\bitem (?:is|was|has been) (?:prohibited|unpublished|removed)\b[^.;]{0,80}"
+    r"(?:prohibited products?(?: polic|\s*:)|intellectual property"
     r"|trust & safety polic|walmart business decision)"
     r"|not eligible for appeal"
     r"|not authorized to list this brand"
@@ -617,8 +617,8 @@ def classify_feed_error(code: str | None, field: str | None,
         (**code 锚必须保留**:生产明细的 description 常被截断,AI 尾句可能不在截断内)
       2 status=='failed' 且三条腿命中其一 → policy(正文过序 1-15):
           · field ∈ WALMART_ERR_FIELD_POLICY(去首尾空白、不分大小写);
-          · 正文是处罚句(`_PENALTY_RE`,field 为空 / 不在册时靠它;code 已登记为
-            审查中的不看这条);
+          · 正文是处罚句(`_PENALTY_RE`,field 为空 / 不在册时靠它);
+            (以上两条,code 已登记为审查中的都不看)
           · code ∈ WALMART_ERR_PROHIBITED(旧系统抢救的三个码,正文可能为空)
             —— 正文判不出时按 POLICY 记。
       3 code ∈ WALMART_ERR_ASYNC_REVIEW → async(审查中,不是报错)
@@ -636,9 +636,10 @@ def classify_feed_error(code: str | None, field: str | None,
     if (status or "").strip().casefold() == "failed":
         atom = _classify(description, _POLICY_CHANNEL_RULES)
         known = code in resources.WALMART_ERR_PROHIBITED
-        if (known or (field or "").strip().casefold() in _FIELD_POLICY_FOLD
-                or (code not in resources.WALMART_ERR_ASYNC_REVIEW
-                    and _PENALTY_RE.search(fold))):
+        # 审查中的码两条腿都不看:审查通知也会提政策名,挂在哪个 field 下都还没判
+        if known or (code not in resources.WALMART_ERR_ASYNC_REVIEW and (
+                (field or "").strip().casefold() in _FIELD_POLICY_FOLD
+                or _PENALTY_RE.search(fold))):
             cat = "POLICY" if known and atom.code == "OTHER" else atom.code
             return FeedResult("policy", cat, atom.policy_name, atom.policy_sub,
                               False, code, field)

@@ -341,7 +341,9 @@ BLACKLIST_LABEL_ORDER = (
 
 # feed 报错的政策族锚:field 稳定、error_code 一次性(生产实证:Offensive 171 次
 # 散在 35 个互不相同的码上)。QARTH/OFFER/sku 等多义 field 不入此集合。
-WALMART_ERR_FIELD_POLICY = frozenset({"Defects Platform", "RNA"})
+# `RNA Post Publish` 是 2026-12-22 用一个月的真实回执重放补上的:196 条全是政策 / 知产拒,
+# 不登记时「知产或品牌疑虑」那 15 条会漏(正文写的是 removed,不是 prohibited)。
+WALMART_ERR_FIELD_POLICY = frozenset({"Defects Platform", "RNA", "RNA Post Publish"})
 
 
 # ══════════════════════════════════════════════════════════════════════════════

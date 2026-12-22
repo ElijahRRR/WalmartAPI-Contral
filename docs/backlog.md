@@ -543,9 +543,10 @@ https://developer.walmart.com/us-marketplace/reference/post_v3-feeds-feedtype-pr
 
 加任何一条之前先量在架命中数:L0 命中的在架品当天就会建删除建议并执行。
 
-- **不打码的强粗口**(B0D8HZNG29 门牌)。政策允许打码写法,俗语与书/媒体另有放行余地,
-  所以硬拒是从严取舍,不是政策原话。D 类已覆盖同一批品(§16.1),**先看 D 类在生产上拦不拦得住**,
-  拦得住就不必再加这条,免得两处判据。
+- **粗口:明写、打码、谐音、竖中指**(B0D8HZNG29 门牌)。政策原文允许打码写法和通行俗语,
+  D 类照原文写了豁免;但一个月的真实数据里这几种写法 39 件被拒、0 件在架(数见
+  `docs/audit_step3_spec.md` §8.15)。**待所有者定**:按实际执行一律拒,还是照原文放;
+  定了拒,就改 D 类的豁免,不另加字面规则,免得两处判据。
 - **Made in USA 扩词**:现行正则漏掉政策点名 5 种写法里的 4 种(Made in America、
   Grown in the USA、Assembled in America、Built in America),`Made in the U.S.` 也不命中。
   我方载荷原产地恒写 China,带这类宣称必然自相矛盾。扩动词要同步扩否定式
@@ -559,3 +560,27 @@ https://developer.walmart.com/us-marketplace/reference/post_v3-feeds-feedtype-pr
 - **图案版权**(B09TKSY7B1 花形饼干模具):文字里没有依据,只能靠沃尔玛的拒绝反哺黑名单
   (2026-12-22 已接,见 `docs/error_taxonomy.md` §3.6)。
 - **PFAS 的同族词**:fluorine-free、PFA、GenX 政策没点名,`pfas_claims` 故意不收。
+
+## 十七、一个月报错复盘(2026-11-23 ~ 12-22)核出来、还没做的
+
+来源是所有者转来的两份 Excel(目录报错 59,021 条、上架失败回执 2,938 次),数字都从明细重算过。
+已做的:明确拒绝的回执 1,112 次重放,**1,112 次都不再重提**(原先漏 15 次,字段名 `RNA Post Publish`)。
+
+1. **「正在审核」被当成永久禁售(待所有者定)**:原文 `requires pre-approval. We are currently
+   reviewing this item` 命中 GATED ⇒ 删除 + 永久拉黑。20 件里 15 件这样没了;另 5 件没来得及
+   归类,其中 4 件自己恢复过在架。改法:在 GATED 之前加一条等待态,进 `RECOVERABLE_CODES` 与
+   `NOT_A_PRODUCT_BAN`;已拉黑的 15 个放出来重审。
+2. **需要资质的类目重试 3 次**:`must request approval`(field=specProductType)62 个 SKU 提交
+   123 次,0 次成功。应当首次即停,不拉黑 ASIN(一部分是我方类目选错)。
+3. **店铺商品上限占掉重试次数**:A170 上限 250,39 个好商品被整单拒收,31 个已用满 3 次、
+   不再提交。整 feed 拒收不该计次(`FEED_REFUSED_SQL` 现成),list_new 也该按 `setup_limits` 封顶。
+4. **类目选错的品换个店原样再发**:73 个 ASIN 报过 PT_WRONG 之后又提交、又错,85 次类目一次
+   都没变。个别映射比例畸高:Outdoor Light Holders & Ground Stakes 31/51、Beeswax Food Wraps
+   23/144、Organizing Racks 51/452(全局 0.75%)。目录返回的类目几乎全是 default,先抽查是
+   我方选错还是沃尔玛误判。
+5. **视觉审核按商品定向开**:冒犯品 294 件里标题带 funny / gag / prank 这类词的 59%,在架品 2%;
+   按「杯子、牌子、派对」圈是 59% 对 17%。只适合拿来决定**哪些送视觉**,不能当拒绝词(在架的同类
+   是被拒的二十多倍)。先改提示词再开开关:`audit_l4` 第 6 类没写粗口、竖中指、双关。
+6. **最终报文没有归档**:`ops.feed_log` 只存指纹,事后证明不了沃尔玛收到的是哪句话。
+7. **「禁售且不可申诉」3,303 条**:沃尔玛不给理由,黑名单已按 ASIN 拦。品牌有聚集(去掉同款后仍
+   有 15~30 个品牌占比 ≥30%),但只解释一成不到,**不要据此拉黑品牌**。

@@ -60,6 +60,31 @@ def test_换了_field_名_永久类也认得出():
     assert n > 20
 
 
+def test_一个月真实回执的每种措辞都走对通道():
+    """2026-11-23 ~ 12-22 全部上架失败回执(2,938 条)按 (字段, 措辞) 去重。重放时
+    查出「RNA Post Publish」+「removed due to intellectual property or brand」漏了 15 条。
+    政策拒另外抹掉 field 再判一遍:沃尔玛换字段名时只剩正文可认。"""
+    rows = [json.loads(x) for x in
+            (Path(__file__).parent / "fixtures/feed_reject_corpus.jsonl").open(encoding="utf-8")]
+    assert len(rows) > 50
+    for r in rows:
+        ch, res = et.classify_feed_errors([_err(r["text"], r["code"], r["field"])], "failed")
+        assert ch == r["channel"], (ch, r["field"], r["text"][:120])
+        if ch != "policy":
+            continue
+        assert et.is_permanent(res.code, res.unlisted_term), r["text"][:120]
+        assert et.classify_feed_errors(
+            [_err(r["text"], "NEW", "someNewField")], "failed")[0] == "policy", r["text"][:120]
+
+
+def test_审查中的码挂在政策字段下也不算拒绝():
+    """审查通知会提政策名;还没判的品进了永久黑名单就出不来。"""
+    e = _err("This item is currently under compliance review for a possible violation "
+             "of Walmart's Prohibited Products Policy.",
+             resources.WALMART_ERR_ASYNC_REVIEW[0], "RNA Post Publish")
+    assert et.classify_feed_errors([e], "failed") == ("async", None)
+
+
 @pytest.mark.parametrize("desc,field", [
     # 只是提到政策名,不是在说这个产品不许卖
     ("`Product Name` contains a restricted word. For more information see "

@@ -29,9 +29,11 @@ def _at(days_ago, hour=12, tz=UTC):
 
 def _raw(**kw):
     raw = {"items": [], "gaps": [], "orders": [], "kpi": [], "rates": {}, "returns": [], "queued": [], "book": {"A001": 1}, "mine": set(),
+           "reported": {},
            "swapped": set(), "shelf": {}, "stale": set(), "order_sync": 1.0, "upc_free": 100, "snaps": [], "oos": [], "lost": []}
     raw.update(kw)
     raw["orders"] = [o if len(o) == 6 else (*o, f"PO{i}") for i, o in enumerate(raw["orders"])]      # 没写订单号的各算一单
+    raw["kpi"] = [(s, d, x if isinstance(x, str) else "停了" * x) for s, d, x in raw["kpi"]]         # 第三项是为什么算停售
     return raw
 
 
@@ -199,7 +201,7 @@ def test_confirm_reports_what_the_model_cannot_see():
     raw = _raw(items=[_item("K0"), _item("K1", online=False, off=3)], gaps=gaps,
                orders=orders, kpi=_kpi("A001", 11, 12, 13) + _kpi("A002"))
     said = {c[0]: c for c in sr.confirm(raw, sr.build(raw, AS_OF), ["A001"], AS_OF)[0]}
-    assert "A001 3 天(12-07~12-09)" in said["整店停售"][1] and "其中 3 天没有日报也没有订单" in said["整店停售"][1]
+    assert said["整店停售"][1] == "A001 3 天(12-07~12-09,没有日报也没有订单)" and said["突然没单"][3] == "通过"
     assert "不在架的 3 款里,2 款查不到" in said["离开货架的日子"][1] and "又回来的 1 款" in said["离开货架的日子"][1]
     assert said["离开货架的日子"][3] == "提示"
 
@@ -280,11 +282,12 @@ def test_a_store_that_follows_the_company_is_not_called_falling():
     pace = {**{f"S{i}": (1, 2) for i in range(8)}, "FALL": (0, 2), "STOP": (1, 2)}               # (近 15 天, 之前) 每天几单
     orders = [(s, "K", None, _at(d), 20.0, f"{s}{d}{i}") for s, (near, far) in pace.items() for d in range(1, 61)
               for i in range(near if d <= 15 else far) if s != "STOP" or d > 8]
+    orders.append(("FALL", "K", None, _at(1), 20.0, "FALL-last"))                              # 昨天还有一单,不算突然没单
     raw = _raw(items=[_item("K", store=s) for s in pace], orders=orders,
                kpi=[(s, AS_OF - dt.timedelta(days=d), s == "STOP" and d <= 8) for s in pace for d in range(1, 91)])
     rows = sr.build(raw, AS_OF)
     m, _avg = sr.measure(raw, rows, lv.fit(rows), {s: CFG for s in pace}, AS_OF)
-    assert m["S0"]["trend"] == m["STOP"]["trend"] == "跟公司一样" and m["FALL"]["trend"].startswith("在掉(近 15 天 0 单")
+    assert m["S0"]["trend"] == m["STOP"]["trend"] == "跟公司一样" and m["FALL"]["trend"].startswith("在掉(近 15 天 1 单")
 
 
 def test_a_new_store_is_not_called_rising():
@@ -295,6 +298,55 @@ def test_a_new_store_is_not_called_rising():
     rows = sr.build(raw, AS_OF)
     m, _avg = sr.measure(raw, rows, lv.fit(rows), {s: CFG for s in ages}, AS_OF)
     assert m["NEW"]["trend"] == "开店不满 60 天,看不出" and m["OLD"]["trend"] == m["S0"]["trend"] == "跟公司一样"
+
+
+def _pace(days, **stores):
+    """每家店每天几单:{店: (最近 `days` 天, 之前)}。"""
+    return [(s, "K", None, _at(d), 20.0, f"{s}{d}-{i}") for s, (near, far) in stores.items() for d in range(1, 61)
+            for i in range(near if d <= days else far)]
+
+
+def test_a_store_that_suddenly_stops_selling_is_named_first():
+    """货在架、状态正常,却一连几天没单:15 天的走势还看不出来,要单独点名,而且排在所有短板前面。"""
+    orders = _pace(4, S1=(3, 3), S2=(3, 3), DEAD=(0, 4), SLOW=(0, 1), OFF=(0, 4))                 # DEAD 最后一单:北京时间 12-15 20:00
+    names, day = ["S1", "S2", "DEAD", "SLOW", "OFF"], lambda d: AS_OF - dt.timedelta(days=d)      # noqa: E731
+    kpi = [(s, day(d), "库存清零" if s == "OFF" and d <= 4 else "") for s in names for d in range(1, 91)]
+    raw = _raw(items=[_item("K", store=s) for s in names], orders=orders, kpi=kpi,
+               reported={("DEAD", day(d)): x for d, x in ((4, (3, "可售")), (3, (0, "可售")), (2, (None, "不可售")), (1, (0, "")))})
+    got = sr.silent(raw, names, AS_OF)
+    assert set(got) == {"DEAD"}                             # 单少的店几天没单很平常;已经认出停售的不重复报
+    assert got["DEAD"] == ("最后一单在 12-15,之后 4 天一单都没有(照别的店的走势该有 16 单;"
+                           "日报直接问沃尔玛,也是 0 单;前台不可售)")                                # 12-16 那份日报还含着最后一单,不看
+    raw["reported"]["DEAD", day(2)] = (6, "可售")
+    assert "日报却有 6 单,不是都取消了就是没进订单库;前台可售" in sr.silent(raw, names, AS_OF)["DEAD"]
+    rows = sr.build(raw, AS_OF)
+    said = {c[0]: c for c in sr.confirm(raw, rows, names, AS_OF)[0]}
+    assert said["突然没单"][1].startswith("DEAD 最后一单在 12-15") and said["突然没单"][3] == "提示"
+    m, avg = sr.measure(raw, rows, lv.fit(rows), {s: CFG for s in names}, AS_OF)
+    d = lv.diagnose(m["DEAD"], avg)
+    assert d["主要短板"] == "突然没单" and m["DEAD"]["trend"].startswith("最后一单在 12-15") and not m["OFF"]["silent"]
+    today = _raw(items=raw["items"], orders=orders + [("DEAD", "K", None, _at(0), 20.0)], kpi=kpi)
+    assert not sr.silent(today, names, AS_OF)               # 今天又有单了
+    big = _raw(items=[_item("K", store=s) for s in ("S1", "S2", "BIG")], orders=_pace(1, S1=(3, 3), S2=(3, 3), BIG=(0, 8)))
+    assert set(sr.silent(big, ["S1", "S2", "BIG"], AS_OF)) == {"BIG"}                                                       # 单多的店一天就看得出
+    everyone = _raw(items=raw["items"], orders=_pace(5, S1=(0, 3), S2=(0, 3), DEAD=(0, 4)), kpi=[])
+    assert not sr.silent(everyone, names, AS_OF)            # 大家都没单:没有别的店可比,不点名(订单没同步的由「订单同步」那一项管)
+    assert not sr.silent(_raw(), names, AS_OF)
+
+
+def test_a_store_known_to_be_stopped_is_not_called_silent():
+    """认出停售的不再点名:停了很久的、从半天里开始停的都一样;空了几个月、刚换一批货重开的也不点。
+    停过又恢复的店、刚开的店突然没单,照样点得出来,单数按能卖的日子算。"""
+    day, back = lambda d: AS_OF - dt.timedelta(days=d), 200      # noqa: E731
+    off = {"LONG": range(1, 91), "BIG": range(1, 5), "BACK": range(10, 50), "AGAIN": range(11, 190)}              # 日报里停售的日子
+    sold = {"S1": range(back), "S2": range(back), "LONG": range(91, back), "BIG": range(6, back),
+            "BACK": [*range(5, 10), *range(51, back)], "NEW": range(5, 12), "AGAIN": range(190, back)}
+    orders = [(s, "K", None, _at(d), 20.0, f"{s}{d}-{i}") for s, days in sold.items() for d in days for i in range(8 if s == "BIG" else 3)]
+    raw = _raw(items=[_item("K", store=s, listed={"NEW": 12, "AGAIN": 10}.get(s, back)) for s in sold], orders=orders,
+               kpi=[(s, day(d), "库存清零" if d in off.get(s, ()) else "") for s in sold for d in range(1, back)])
+    got = sr.silent(raw, sold, AS_OF)
+    assert set(got) == {"BACK", "NEW"}
+    assert all("该有 15 单;还没有能对的日报,也可能是订单没取到)" in got[s] for s in got)
 
 
 def test_last_month_says_how_strong_each_store_was_then():
@@ -623,10 +675,11 @@ def test_refill_finds_the_cell_of_a_candidate():
 def test_every_weak_point_has_a_first_step():
     """`diagnose` 能说出的每一种短板,都要有「先做什么」。"""
     s = {"target": 100.0, "cap": 1000, "online": 950, "slots": 950.0, "gmv30": 1500.0, "sell30": 30, "mix": 1.0, "spread": 0.05,
-         "young": 0.0, "blocked": False, "before": None}
+         "young": 0.0, "blocked": False, "before": None, "silent": False}
     said = {lv.diagnose(dict(s, **kw), 1.6)["主要短板"] for kw in (
         {}, {"sell30": 18}, {"slots": 500.0}, {"slots": 500.0, "blocked": True}, {"mix": 0.5, "gmv30": 750.0},
-        {"gmv30": 500.0}, {"gmv30": 500.0, "before": 0.5}, {"gmv30": 500.0, "young": 0.9}, {"target": 9000.0}, {"target": None})}
+        {"gmv30": 500.0}, {"gmv30": 500.0, "before": 0.5}, {"gmv30": 500.0, "young": 0.9}, {"target": 9000.0}, {"target": None},
+        {"silent": True})}
     assert said == set(wf.FIRST)
 
 
@@ -660,7 +713,7 @@ def test_no_orders_at_all_still_leaves_the_data_check(world, tmp_path):
     world[0]["orders"] = []
     text = wf.run({"as_of": "2026-12-20", "out": str(tmp_path)})
     assert text.startswith("⛔") and "没有任何订单" in text
-    assert [p.name for p in tmp_path.iterdir()] == ["数据确认.csv"] and len(_read(tmp_path / "数据确认.csv")) == 8
+    assert [p.name for p in tmp_path.iterdir()] == ["数据确认.csv"] and len(_read(tmp_path / "数据确认.csv")) == 9
 
 
 def test_share_sets_how_much_is_swapped_in_one_week(world, tmp_path):
@@ -772,9 +825,9 @@ class _Shop:
                          (f"SR{self.n}", self.st, f"SR{self.n}", sku, asin, status, _at(ago)))
         return f"SR{self.n}"
 
-    def day(self, ago, status, online):
-        self.cur.execute("INSERT INTO ops.store_kpi_daily(store,data_date,store_status,items_online) VALUES (%s,%s,%s,%s)",
-                         (self.st, AS_OF - dt.timedelta(days=ago), status, online))
+    def day(self, ago, status, online, stock=None, orders=None, front=None):
+        self.cur.execute("INSERT INTO ops.store_kpi_daily(store,data_date,store_status,items_online,items_in_stock,orders_count,sales_status)"
+                         " VALUES (%s,%s,%s,%s,%s,%s,%s)", (self.st, AS_OF - dt.timedelta(days=ago), status, online, stock, orders, front))
 
     def load(self, now=False):
         win = {"as_of": "2026-12-20 00:00:00+00", "days": 90, "day": "2026-12-20"}
@@ -914,6 +967,23 @@ def test_every_query_on_a_real_database(shop):
     assert lost["B0GONE0001"]["who"] == "系统删除链" and lost["B0GONE0001"]["why"] == "价格规则"
     assert "B0ONLINE01" not in lost and wf.scope({st: {"max_online": 9.0, "setup_limit": 9.0}}, {st},
                                                  wf.kpi.latest_store_status(cur.connection))[0]      # 最新一天状态是空的:照算
+
+
+def test_empty_shelves_count_as_stopped_on_a_real_database(shop):
+    """货在架、店铺状态也正常,库存却清了零:买不了,按停售算。从没读到过库存的、那天没拿到的不算。"""
+    shop.item("B0NOSTOCK1", 90, events=[(90, "item_appeared", UP)])
+    for ago, stock, orders in ((9, 0, None), (8, None, None), (7, 40, 2), (6, 4, 0), (5, 0, 0), (4, None, None), (3, 5, 1), (2, 0, 0)):
+        shop.day(ago, "ACTIVE", 50, stock, orders, "不可售" if ago == 2 else None)
+    raw = shop.load()
+    dry = {AS_OF - dt.timedelta(days=d) for d in (6, 5, 2)}
+    assert sr.stop_days(raw, AS_OF) == {shop.st: dry}
+    assert {why for _s, d, why in raw["kpi"] if d in dry} == {"库存清零"}
+    assert {(AS_OF - d).days: x for (_s, d), x in raw["reported"].items()} == {
+        9: (None, ""), 8: (None, ""), 7: (2, ""), 6: (0, ""), 5: (0, ""), 4: (None, ""), 3: (1, ""), 2: (0, "不可售")}
+    rows = {r["sku"]: r for r in sr.build(raw, AS_OF)}
+    assert rows["B0NOSTOCK1"]["d30"] == 27                                                       # 三天都从可卖天数里扣了
+    said = {c[0]: c for c in sr.confirm(raw, list(rows.values()), [shop.st], AS_OF)[0]}
+    assert said["整店停售"][1] == f"{shop.st} 3 天(12-14~12-15、12-18,库存清零)"
 
 
 def test_awkward_shelf_histories_on_a_real_database(shop):

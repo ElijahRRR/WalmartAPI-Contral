@@ -353,7 +353,7 @@ def test_the_rule_needs_enough_listings_and_a_clear_gap():
 
 def _store(**kw):
     s = {"target": 100.0, "cap": 1000, "online": 950, "slots": 950.0, "gmv30": 1500.0, "sell30": 30, "mix": 1.0, "spread": 0.05,
-         "young": 0.1, "blocked": False, "before": 0.5}
+         "young": 0.1, "blocked": False, "before": 0.5, "silent": False}
     s.update(kw)
     return s
 
@@ -377,6 +377,10 @@ def test_diagnose_also_lists_the_other_short_factors():
     d = lv.diagnose(_store(sell30=22, slots=690.0, mix=0.8, gmv30=400.0), avg_yield=1.6)
     assert d["主要短板"] == "店铺自身偏弱" and d["其余短板"] == "停售过、货的结构偏低"
     assert lv.diagnose(_store(), avg_yield=1.6)["其余短板"] == ""
+    quiet = lv.diagnose(_store(sell30=22, slots=690.0, mix=0.8, gmv30=400.0, silent=True), avg_yield=1.6)
+    assert (quiet["主要短板"], quiet["其余短板"]) == ("突然没单", "店铺自身偏弱、停售过、货的结构偏低")
+    both = lv.diagnose(_store(target=900.0, cap=250, slots=240.0, gmv30=900.0, silent=True), avg_yield=1.6)
+    assert (both["主要短板"], both["其余短板"]) == ("突然没单", "目标与上限不匹配")
 
 
 def test_diagnose_without_a_target_leaves_two_numbers_blank():

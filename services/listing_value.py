@@ -479,7 +479,7 @@ def diagnose(s: dict, avg_yield: float) -> dict:
     含已不在架的款)、slots(近 30 天的货位月数 = 每款可卖天数 ÷ 30 加起来,含已不在架的款)、sell30(近 30 天可卖天数)、
     mix(本店货的预计产出 ÷ 全公司平均)、spread(店铺系数的误差,按**预计**销售额算:照实际单量算,
     几乎没单的店会显得毫无误差)、young(近 30 天的货位里新上架的占几成)、blocked(名额被不可售的款占着)、
-    before(上一个 30 天的店铺系数,算不出 = None)。
+    before(上一个 30 天的店铺系数,算不出 = None)、silent(最近几天突然一单都没有:排在所有短板前面,先查清再谈货)。
     上满率用 30 天的平均在架数:刚补满的新店不会被说成「店铺自身偏弱」。30 天一直停售的店看现在在架几款,不算短板。
 
     恒等式:达成率 = 上满率 × 可卖天数率 × 结构系数 × 店铺系数 × 公司产出 ÷ 目标所需产出。
@@ -493,8 +493,10 @@ def diagnose(s: dict, avg_yield: float) -> dict:
     out = {"达成率": s["gmv30"] / 30 / s["target"] if need else None, "目标所需每货位": need, "实际每货位": slot,
            "上满率": full, "可卖天数率": days, "结构系数": s["mix"], "店铺系数": own,
            "公司产出÷所需": avg_yield / need if need else None}
+    first = ["突然没单"] if s["silent"] else []
     if need and avg_yield / need < MISMATCH:
-        return {**out, "主要短板": "目标与上限不匹配", "其余短板": ""}
+        first.append("目标与上限不匹配")
+        return {**out, "主要短板": first[0], "其余短板": "、".join(first[1:])}
     weak, unsure = {"停售过": days}, False
     if days:
         weak["名额被不可售的款占着" if s["blocked"] else "没上满"] = full
@@ -504,7 +506,7 @@ def diagnose(s: dict, avg_yield: float) -> dict:
         if sure:                                         # 两个月都弱才说是店的事:一个月的会随停售、旺季来回变
             weak["店铺自身偏弱" if s["before"] is not None and s["before"] < WEAK else "店铺近 30 天偏弱"] = own
         unsure = own < WEAK and not sure
-    short = [name for name, v in sorted(weak.items(), key=lambda kv: kv[1]) if v < WEAK]
+    short = first + [name for name, v in sorted(weak.items(), key=lambda kv: kv[1]) if v < WEAK]
     if unsure:
         short.append("店铺可能偏弱,单太少或刚补满,还不能确定")
     return {**out, "主要短板": short[0] if short else "没有单店短板", "其余短板": "、".join(short[1:])}

@@ -40,7 +40,8 @@ logger = logging.getLogger("workflows.store_review")
 LIST_PER_DAY = 999
 #: 每种短板先做什么
 FIRST = {
-    "停售过": "近 30 天整店停售过。先查清原因(账号、绩效、验证),避免再停",
+    "突然没单": "最近几天一单都没有,照别的店的走势不该这样(见「走势」)。先看 KPI 看板里这几天的销售状态和有库存款数,再查承诺送达天数、后台有没有限制",
+    "停售过": "近 30 天整店停售过。先查清原因(商品违规、绩效、账号验证),避免再停",
     "没上满": "近 30 天平均在架不到有效目标的 85%。现在还空着的,本周补货按空位分给它;刚补满的,再看一个月",
     "名额被不可售的款占着": "商品上限把不可售的款也算在内。先删掉修不好的不可售款,才有地方补货",
     "货的结构偏低": "低产的类目占得多。新货先给它高产的;高产货补完空位还有富余的时候,再换掉几款低产的",
@@ -247,7 +248,7 @@ def _company(metrics: dict, avg: float) -> str:
 def _refill_lines(good: lv.Rate, rest: lv.Rate, way: dict, table, live: list[dict]) -> list[str]:
     """输入:新款实测 + 补货方向(没过回测的已经改成「本周不用」)+ 产出表 + 在架行 → 输出:补货方向一段。"""
     if any(c.way == lv.OFF for c in way.values()):
-        return ["▍补货方向:没过回测,本周不用。补货照产品分分,货位产出表只供参考"]
+        return ["▍补货方向:没过回测,本周不用。补货照旧按产品分排,货位产出表只供参考"]
     new = [way[table.cell(r)].way for r in live if lv.is_new(r)]
     if not (good.n and rest.n and new):
         return []
@@ -272,7 +273,9 @@ def _swap_lines(acts: Counter, ready: list[dict], opens: dict, said: str) -> lis
                      + "、".join(f"{s} {n:,}" for s, n in away.most_common())
                      + "。店已经终止的,放掉它占的品牌就能用上(store_release,要所有者点头);只是暂停的不要放")
     if low:
+        spare = "、".join(s for s, o in opens.items() if o["have"] > o["fill"])
         lines.append((f"  低产款里本周换 {acts[lv.LOW]:,} 款,都是高产货补满空位以后还有富余的店;" if acts[lv.LOW]
+                      else f"  低产款本周一款不换:{spare} 的高产货有富余,但不是还超着上限、本周的上下架额度不够,就是没有能换的低产款;" if spare
                       else "  低产款本周一款不换:没有哪家店的高产货补满空位以后还有富余;")
                      + f"{acts[sr.WAIT]:,} 款等货换,{acts[sr.CONTROL]:,} 款留作对照")
     return lines

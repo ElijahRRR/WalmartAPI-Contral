@@ -22,7 +22,7 @@
 import math
 import re
 from collections import Counter, defaultdict
-from datetime import date, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from registry import resources
 from services import alloc_engine, alloc_survey, brand_key, claims, kpi, listing_value as lv
@@ -42,6 +42,10 @@ LOST_DAYS = 90
 LOW_REASON = "货位产出低"
 #: 本店连续这么多天没有日报、这几天又一单都没有 → 按停售算(店停了,日报也取不到)
 SILENT_RUN = 3
+#: 在线的款里有库存的不到这个比例 → 库存清零,按停售算(限额表「库存特殊要求」填 0 就是这样;平常都在九成以上)
+DRY_SHARE = 0.1
+#: 最近几天一单都没有,而照别的店的走势该有这么多单 → 突然没单(单看一家店,碰巧这样的约百分之一;18 家一起看,大约六次里有一次会点到一家正常的店)
+SILENT_ORDERS = 5
 #: 为了能站在最早的那一天,订单与日报、离开货架的款各要多取这么远
 _ORDER_BACK, _GONE_BACK = SOLD_DAYS + max(REPLAY_DAYS), GONE_DAYS + max(REPLAY_DAYS)
 
@@ -146,9 +150,14 @@ WHERE o.order_date >= %(as_of)s::timestamptz - interval '{_ORDER_BACK} days'
   AND coalesce(o.sale_status, '') <> 'Cancelled'
 """
 
+# 库存清零的那几天货还在架、店铺状态也正常,只是买不了。以前读到过库存的店才算:从没读到过的,日报也写 0
 _SQL_KPI = f"""
-SELECT store, data_date, store_status, items_online = 0,
-       otd_rate::float8, cancel_rate::float8, refund_rate::float8
+SELECT store, data_date, store_status,
+       CASE WHEN items_online = 0 THEN '没有在架的款'
+            WHEN items_in_stock < {DRY_SHARE} * items_online
+                 AND bool_or(items_in_stock > 0 AND items_in_stock >= {DRY_SHARE} * items_online)
+                     OVER (PARTITION BY store ORDER BY data_date) THEN '库存清零' ELSE '' END,
+       orders_count, sales_status, otd_rate::float8, cancel_rate::float8, refund_rate::float8
 FROM ops.store_kpi_daily
 WHERE store = ANY(%(stores)s::text[])
   AND data_date >= (%(as_of)s::timestamptz - interval '{_ORDER_BACK} days')::date
@@ -279,8 +288,10 @@ def load(conn, stores: list[str], selling, win: dict, now: bool = False) -> dict
 
         days, book = rows(_SQL_KPI), rows(_SQL_BOOK)
         out = {"items": rows(_SQL_ITEMS), "gaps": rows(_SQL_GAPS), "orders": rows(_SQL_ORDERS),
-               "kpi": [(s, d, kpi.store_activity(status) == "inactive" or bool(empty)) for s, d, status, empty, *_ in days],
-               "rates": {s: tuple(rates) for s, _d, _status, _empty, *rates in days},        # 日期靠后的盖掉靠前的
+               "kpi": [(s, d, f"店铺状态 {status}" if kpi.store_activity(status) == "inactive" else why)
+                       for s, d, status, why, *_ in days],                                   # 第三项 = 为什么算停售,没停是空串
+               "reported": {(s, d): (n, front or "") for s, d, _status, _why, n, front, *_ in days},      # 单数、前台销售状态
+               "rates": {s: tuple(rates) for s, _d, _status, _why, _n, _front, *rates in days},      # 日期靠后的盖掉靠前的
                "returns": rows(_SQL_RETURNS), "queued": rows(_SQL_QUEUED), "book": Counter(b[0] for b in book),
                "mine": {(s, sku_asin.pick_asin(key, sku)) for s, sku, key in book},
                "stale": set(store_absence.lagging_stores(conn, MAX_STALE_H)), "shelf": walmart_catalog.shelf(conn, selling),
@@ -343,8 +354,8 @@ def _opened(raw: dict) -> dict[str, date]:
 def stop_days(raw: dict, as_of: date, days: int = SOLD_DAYS) -> dict[str, set]:
     """输入:`load()` 产物 + 截止日 → 输出:{店: 近 N 天整店停售的日子}。
 
-    日报状态不是 ACTIVE(空 = 没拿到,不算)或在线 0 款的日子,加上**别的店有日报、本店连续 `SILENT_RUN`
-    份以上没有,这几天又一单都没有**的日子(店停了,日报也取不到)。零星缺的、本店第一份日报以前的都不算;
+    日报状态不是 ACTIVE(空 = 没拿到,不算)、在线 0 款、库存清零(`DRY_SHARE`)的日子,加上**别的店有日报、本店连续
+    `SILENT_RUN` 份以上没有,这几天又一单都没有**的日子(店停了,日报也取不到)。零星缺的、本店第一份日报以前的都不算;
     第一款上架以前(含当天)在线 0 款是还没开始卖,不是停售。
     """
     known, sold = defaultdict(dict), {(o[0], _day(o[3])) for o in raw["orders"]}
@@ -365,6 +376,45 @@ def stop_days(raw: dict, as_of: date, days: int = SOLD_DAYS) -> dict[str, set]:
         since = max(first - timedelta(days=1), opened.get(store, as_of))
         out[store] = {d for d in off if d > since}
     return {store: off for store, off in out.items() if off}
+
+
+def silent(raw: dict, stores, as_of: date) -> dict[str, str]:
+    """输入:`load()` 产物 + 参与的店 + 截止日 → 输出:{突然没单的店: 最后一单在哪天、之后本该有几单}。
+
+    最后一单以后一单都没有,而别的店照常出单(只跟两天内还有单的店比),按这家店之前 30 个能卖的日子占的份额该有 `SILENT_ORDERS` 单以上。
+    店铺状态和在架数都看不出来,多半是出了事(前台买不了、限流、送达天数变长);货的好坏在这几天里判不了,要先查。
+    已经认出停售的日子(连同前后各一天)、开店以前的日子不算在里面。日报的单数是直接问沃尔玛的,用它分清「真没单」和「没进订单库」。
+    """
+    known, stops, opened, per, out = set(stores), stop_days(raw, as_of, _ORDER_BACK), _opened(raw), defaultdict(dict), {}
+    for store, _sku, _asin, ts, _amount, po in raw["orders"]:
+        if store in known and _day(ts) <= as_of:
+            per[store][po] = ts                                       # 一张单多行只算一次
+    last = {store: max(pos.values()) for store, pos in per.items()}
+    end = max(last.values(), default=None)
+    going = [(store, ts) for store, pos in per.items() if end - last[store] < timedelta(days=2) for ts in pos.values()]
+    for store, mine in sorted(per.items()):
+        # 停售是从前一天的某一刻开始的,最新一份日报还停着的今天也没在卖:停售日连同前后各一天都不看
+        off = {d + timedelta(days=n) for d in stops.get(store, ()) for n in (-1, 0, 1)}
+        since, left = last[store], 30
+        while left and _day(since) > opened.get(store, as_of):        # 往回数 30 个能卖的日子,最远到开店那天,份额才不会算小
+            since -= timedelta(days=1)
+            left -= _day(since) not in off
+        others = [ts for s, ts in going if s != store and _day(ts) not in off]
+        base, after = sum(since < ts <= last[store] for ts in others), sum(ts > last[store] for ts in others)
+        want = sum(ts > since and _day(ts) not in off for ts in mine.values()) / base * after if base else 0.0
+        if want < SILENT_ORDERS:
+            continue
+        # 日报的一天是北京时间前一天 6:30 到当天 6:30,整段都在最后一单以后的才看
+        told = [x for (s, d), x in sorted(raw["reported"].items()) if s == store and last[store] <= datetime.combine(
+            d - timedelta(days=1), time(kpi.WINDOW_END_HOUR, kpi.WINDOW_END_MINUTE), kpi.CN_TZ)]
+        counts, front = [n for n, _f in told if n is not None], next((f for _n, f in reversed(told) if f), "")
+        said = (f";日报却有 {sum(counts)} 单,不是都取消了就是没进订单库" if sum(counts)
+                else ";日报直接问沃尔玛,也是 0 单" if counts else ";还没有能对的日报,也可能是订单没取到")
+        gap = (end - last[store]) / timedelta(days=1)
+        lasted = f"{gap:.0f} 天" if gap >= 1 else f"{gap * 24:.0f} 小时"
+        out[store] = (f"最后一单在 {last[store].astimezone(kpi.CN_TZ):%m-%d},之后 {lasted}一单都没有(照别的店的走势该有 {want:.0f} 单"
+                      + said + (f";前台{front}" if front else "") + ")")
+    return out
 
 
 def build(raw: dict, as_of: date, now: bool = False) -> list[dict]:
@@ -592,8 +642,8 @@ def confirm(raw: dict, rows: list[dict], stores: list[str], as_of: date) -> tupl
     opened = _opened(raw)
     thin = {s for s in stores
             if days[s] < MIN_KPI_DAYS * min((as_of - opened.get(s, as_of)).days, 30) / 30}
-    stops, told = stop_days(raw, as_of, 60), {(s, d) for s, d, _x in raw["kpi"]}
-    guess = sum((s, d) not in told for s, off in stops.items() for d in off)
+    stops, quiet, told = stop_days(raw, as_of, 60), silent(raw, stores, as_of), {(s, d): x for s, d, x in raw["kpi"]}
+    why = lambda s, off: "、".join(sorted({told.get((s, d), "没有日报也没有订单") for d in off}))      # noqa: E731
     known = {(i[0], i[1]) for i in raw["items"]}
     online = {(i[0], i[1]) for i in raw["items"] if i[6]}
     gone = {(o[0], o[1]) for o in raw["orders"]
@@ -615,9 +665,10 @@ def confirm(raw: dict, rows: list[dict], stores: list[str], as_of: date) -> tupl
          mark(orders_ok, "不通过"), "全部店本周不判低产,先跑 order_sync"),
         ("日报覆盖", f"近 30 天不足 {MIN_KPI_DAYS} 天的店:{names(thin)}", f"每店 {MIN_KPI_DAYS} 天以上(新店按比例)",
          mark(not thin), "这些店的停售天数可能不准"),
-        ("整店停售", ("、".join(f"{s} {len(x)} 天({spans(x)})" for s, x in sorted(stops.items(), key=lambda x: -len(x[1])))
-                  or "没有")
-         + (f"(其中 {guess} 天没有日报也没有订单,按停售算)" if guess else ""),
+        ("突然没单", "、".join(f"{s} {x}" for s, x in quiet.items()) or "没有", "没有", mark(not quiet),
+         "店铺状态看不出来。先看 KPI 看板里这几天的销售状态和有库存款数,再查承诺送达天数、后台有没有限制"),
+        ("整店停售", "、".join(f"{s} {len(x)} 天({spans(x)},{why(s, x)})"
+                           for s, x in sorted(stops.items(), key=lambda x: -len(x[1]))) or "没有",
          "近 60 天没有", mark(not stops), "已从可卖天数里扣掉;先查停售原因"),
         ("离开货架的日子", f"近 60 天卖过、现在不在架的 {len(gone):,} 款里,{lost:,} 款查不到哪天离开;"
          f"中途下过架又回来的 {back:,} 款,那些日子没算可卖",
@@ -686,7 +737,7 @@ def measure(raw: dict, rows: list[dict], table, cfg: dict, as_of: date) -> tuple
     mean = sum(worth.values()) / all_priced if all_priced else 0.0
     ticket = sum(square[s] for s in cfg) / sales if sales else 0.0        # 一单大约多少钱,大单占得重
     near, far = (sum(len(pos[s, k]) for s in cfg for k in ks) for ks in ((0,), (1, 2)))
-    stops, opened, out = stop_days(raw, as_of, 60), _opened(raw), {}
+    stops, quiet, opened, out = stop_days(raw, as_of, 60), silent(raw, cfg, as_of), _opened(raw), {}
     for s, c in cfg.items():
         mix = worth[s] / priced[s] / mean if priced[s] and mean else 0.0
         hope = avg * slots[s] * mix                                       # 店铺系数是 1 的话该卖多少
@@ -699,8 +750,9 @@ def measure(raw: dict, rows: list[dict], table, cfg: dict, as_of: date) -> tuple
                   "gmv30": money[s], "gmv_before": before[s], "o30": n30, "o_before": len(pos[s, 2]), "o15": n15,
                   "sell30": 30 - d30, "mix": mix, "spread": (ticket / hope) ** 0.5 if hope else 1.0,
                   "young": young[s] / slots[s] if slots[s] else 0.0, "stops": spans(off), "before": None,
-                  "trend": (lv.trend(n15, len(pos[s, 1] | pos[s, 2]), a / (a + b) if a + b else 1.0)
-                            if settled else "开店不满 60 天,看不出"),
+                  "silent": s in quiet,
+                  "trend": quiet.get(s) or (lv.trend(n15, len(pos[s, 1] | pos[s, 2]), a / (a + b) if a + b else 1.0)
+                                            if settled else "开店不满 60 天,看不出"),
                   "blocked": c["limit"] - book < c["most"] - online[s] and book >= lv.WEAK * c["limit"]}
     return out, avg
 

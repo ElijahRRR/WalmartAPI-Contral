@@ -1,26 +1,21 @@
-"""货位产出模型:每个货位一个月大约卖多少钱,补什么货划算,哪些在架款该换掉。
+"""货位产出模型:每个货位一个月大约卖多少钱,补什么货划算,每家店差在哪。
 
-输入→输出:在架明细(list[dict])→ 产出表 / 补货方向 / 单款预计月销售额与处置 / 逐月回测 / 逐店诊断。
+输入→输出:在架明细(list[dict])→ 产出表 / 补货方向 / 单款预计月销售额 / 逐月回测 / 逐店诊断。
 **纯函数**:不连库、不读飞书、不调接口。取数与出表在 `workflows/store_review`,
 设计与 W51 验证数据见 `docs/store_review.md`。
 
-**为什么下架和补货要一起算**(2026-12-22 用 2026-W51 的 10.97 万个在架款实测):
-  · 「60 天没单」分不出好坏:98% 的在架款都这样;
-  · 换掉一款值不值,看补进来的是什么。同一个月里新上架的款,落在高产格子里的每个货位比其余的
-    多卖七成以上,而其余的和该换掉的低产款差不多。补货方向不改,多下架等于白换。
-
-五步:
+三步:
   1. `fit()`         产出表:亚马逊类目 × 采购价带 → 每款每月出多少单;
   2. `directions()`  补货方向:每格每货位月销售额相当于全公司平均的几倍;
-  3. `lookback()`    批次回看:同一格的货,不同时候上架的那一批实际卖得比预计好还是差;
-  4. `new_yield()`   基准:高产格子里的新款实测每货位月销售额 = 换成它大约能卖多少;
-  5. `decide()`      在「不再补、少补」的格子里、预计额又不到基准的一半(`BELOW`)→ 低产。
-**自检** `replay()`:回到过去某一天,只用当时知道的数据跑一遍 1–5,看判低产的款之后 30 天实际
-卖了多少、同期高产格子里的新款卖了多少。低产款没有明显少卖,本周就不许判低产(`Check.passed`)。
-门槛只有一个、事先定死:挨个试几个门槛、用第一个通过的,等于多给自己几次碰运气的机会。
+  3. `judge()`       每个在架款:卖过没有、可卖满 60 天没有、预计每月卖多少(下架时排先后用)。
+**自检** `replay()`:回到过去某一天,只用当时知道的数据算一遍补货方向,看之后 30 天新上架的款里,高产格子的
+是不是真的比其余的卖得多。分不出高低,本周就不用这个方向(`Check.way_ok`)。
+
+**预计卖得少,不能单独当下架的理由**(2026-12-23):W51 的数据里,上架满 60 天一直没单的款,和换上去的新款之后
+30 天卖得分不出高低。该不该下看的是断货、退货、过季、有没有人看(`services/store_review`)。
 
 **已经不在架的款也要传进来**(近 60 天在架过的都要):卖过的款消失得比没卖过的快,只拿还在架的
-算,宠物、美妆这类会被低估成几乎不出单。`directions` 与 `decide` 只看还在架的。
+算,宠物、美妆这类会被低估成几乎不出单。`directions` 与 `judge` 只看还在架的。
 
 行字段(`rows` 里每个 dict,缺值一律 None,**不许填 0**):
   store sku asin online   身份;现在还在不在架
@@ -30,14 +25,12 @@
                           扣掉消失之后的日子)
   quiet                   订单看得见的那段时间里真正可卖的天数(没卖过的款 = 已经多久没单)
   o60 gmv60 o30 gmv30     本店这个 SKU 近 60 / 30 天的单数与销售额
-  o_prev                  本店这个 SKU 更早(30 天以前)的单数
-  sold                    全部店铺这个 ASIN 的单数(订单看得见的那段时间)
+  sold                    全部店铺这个 ASIN 的单数,本店没写 ASIN 的也算(订单看得见的那段时间)
 
 **亚马逊排名不进模型**:加进来区分度只从 0.667 到 0.675,而且我们一出单就去亚马逊采购,会把排名
 推高,W51 的数据分不清是排名好才出单、还是出了单排名才好。拿到出单以前的排名再验。
 """
 
-import hashlib
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -52,26 +45,19 @@ OTHER = "其他类目"
 CAT_MIN = 800
 #: 上架不满这么多天的不进产出表(还没被收录完)
 FIT_MIN_AGE = 14
-#: 上架不满 60 天 = 新款;真正可卖满 60 天才谈该不该换
+#: 上架不满 60 天 = 新款;真正可卖满 60 天才谈有没有人看、有没有人买
 NEW_MAX_AGE = 60
 MIN_SELL_DAYS = 60
-#: 低产门槛:预计额不到高产新款实测额的一半才换。另一半留给空窗期、候选质量不及平均、判断误差
-BELOW = 0.5
-#: 回测里判低产的款次、高产格子里新款的款次少于这么多就不下结论
-MIN_CHECK, MIN_NEW = 500, 200
-#: 本周的基准(高产格子里的新款)少于这么多款、这么多单,就不拿它当尺子
-BENCH_LISTINGS, BENCH_ORDERS = 200, 20
-#: 低产款每这么多款随机留一款不动,以后的自检靠它们(全换光就再也验不了规则对不对)
-HOLD_OUT = 10
-#: 类目、价带、格子的系数和批次系数往 1 收缩的力度(单位:单)。单数少的基本不动
+#: 回测里高产格子里的新款少于这么多款次就不下结论
+MIN_NEW = 200
+#: 类目、价带、格子的系数往 1 收缩的力度(单位:单)。单数少的基本不动
 CELL_K = 8.0
-BATCH_K = 15.0
 #: 单款之间差别的形状参数只在这个范围里取:W51 的似然在 0.05~0.3 之间都很平
 SHAPE_RANGE = (0.05, 0.4)
 
 #: 补货方向:相当于全公司平均的几倍(左闭右开);款数或单数太少的格子不给方向
 WAYS = ((0.6, "不再补"), (1.0, "少补"), (1.5, "照常"), (math.inf, "多补"))
-GOOD, POOR = ("照常", "多补"), ("不再补", "少补")
+GOOD = ("照常", "多补")
 THIN = "数据太少"
 #: 补货方向回测没过的那一周,产出表里的方向一律写成它:谁也不算高产格子
 OFF = "本周不用"
@@ -81,11 +67,6 @@ CELL_LISTINGS, CELL_ORDERS = 100, 5
 def price_band(cost) -> str:
     """输入:采购价(None = 没采到)→ 输出:价带名。"""
     return UNKNOWN if cost is None else next(name for top, name in PRICE_BANDS if cost < top)
-
-
-def batch_of(day) -> str:
-    """输入:上架日期 → 输出:半月批次名,如 `2026-10上`。"""
-    return f"{day:%Y-%m}{'上' if day.day <= 15 else '下'}"
 
 
 def is_new(r: dict) -> bool:
@@ -272,191 +253,71 @@ def gaps(pairs) -> tuple[float, float]:
     return d - half, d + half
 
 
-def new_yield(rows) -> tuple[Rate, Rate]:
-    """输入:在架明细 → 输出:(高产格子里的新款, 其余新款)近 30 天的实测。
+# ── 单款 ────────────────────────────────────────────────────────────────────
 
-    格子高不高产用另一半 ASIN 定(两折交叉),不让新款自己给自己打分;另一半一单都没有的,都算其余。
-    窗口和 `lookback()` 一样是近 30 天:节后单量往下掉的时候,一边看 30 天一边看 60 天,会把好好的款也判成低产。
-    """
-    good, rest = Rate(), Rate()
-    for h in (0, 1):
-        train, way = [r for r in rows if _half(r) != h], {}
-        try:
-            t = fit(train)
-            way = directions([r for r in train if r["online"]], t)
-        except ValueError:
-            pass
-        for r in rows:
-            if _half(r) == h and is_new(r):
-                c = way and way.get(t.cell(r))
-                (good if c and c.way in GOOD else rest).add(r["gmv30"], r["d30"], r["o30"])
-    return good, rest
+SOLD, WATCH, KEEP = "卖过", "观察", "保留"
 
 
-def _half(r) -> int:
-    return hashlib.md5((r["asin"] or r["sku"]).encode()).digest()[0] & 1
+def judge(rows, t: Table) -> None:
+    """输入:还在架的行 + 产出表 → 输出:无,写回每一行。
 
-
-# ── 批次回看 ────────────────────────────────────────────────────────────────
-
-@dataclass
-class Batch:
-    """一个上架批次的回看:30 天前一直没单的款,随后 30 天实测 vs 产出表预计。"""
-    listings: int = 0
-    orders: int = 0
-    slots: float = 0.0                # 款月数
-    actual: float = 0.0               # 实测销售额
-    expected: float = 0.0             # 产出表预计销售额
-    factor: float = 1.0
-
-
-def lookback(rows, t: Table) -> dict[str, Batch]:
-    """输入:在架明细 + 产出表 → 输出:{批次: 回看结果}。
-
-    一批货往往集中在一两家店,所以批次系数和店铺系数一起校平:店弱的部分归店,不算在那批货头上
-    (换一款新的进同一家店,店还是那么弱)。所有店近 30 天都多卖(或少卖)的那部分不是店的事,要乘回
-    批次系数里:丢掉的话,预计额和拿来比的基准就不在同一个单量水平上。
-    """
-    out: dict[str, Batch] = defaultdict(Batch)
-    seen = defaultdict(lambda: [0.0, 0.0])                       # (批次, 店) -> [实测, 预计]
-    prices = 0.0
-    for r in rows:
-        if r["age"] < NEW_MAX_AGE or r["o_prev"] or r["price"] is None or r["d30"] <= 0:
-            continue
-        prices += r["price"]
-        k, mon = batch_of(r["listed"]), r["d30"] / 30
-        b, want = out[k], t.after_silence(r, r["quiet"] - r["d30"]) * r["price"] * mon
-        b.listings += 1
-        b.orders += r["o30"]
-        b.slots += mon
-        b.actual += r["gmv30"]
-        b.expected += want
-        s = seen[k, r["store"]]
-        s[0] += r["gmv30"]
-        s[1] += want
-    orders = sum(b.orders for b in out.values())
-    ticket = (sum(b.actual for b in out.values()) / orders if orders      # 一单都没有时用平均售价垫,
-              else prices / max(sum(b.listings for b in out.values()), 1))    # 不然系数会掉到 0
-    pad, factor = BATCH_K * ticket, ({}, {})
-    for _ in range(100 if pad else 0):
-        for k in (0, 1):
-            got, want = defaultdict(float), defaultdict(float)
-            for c, (actual, expected) in seen.items():
-                got[c[k]] += actual
-                want[c[k]] += expected * factor[1 - k].get(c[1 - k], 1.0)
-            factor[k].update({x: (got[x] + pad) / (want[x] + pad) for x in want})
-    want = {c: expected * factor[0].get(c[0], 1.0) for c, (_, expected) in seen.items()}
-    total = sum(want.values())
-    level = sum(x * factor[1].get(c[1], 1.0) for c, x in want.items()) / total if total else 1.0
-    for k, b in out.items():
-        b.factor = factor[0].get(k, 1.0) * level
-    return dict(out)
-
-
-# ── 单款处置 ────────────────────────────────────────────────────────────────
-
-LOW, SOLD, WATCH, KEEP = "低产", "卖过", "观察", "保留"
-
-
-def held_out(r) -> bool:
-    """输入:一行 → 输出:低产时留不留作对照。只由(店, SKU)定,每周都一样。"""
-    return hashlib.md5(f"{r['store']}|{r['sku']}".encode()).digest()[1] % HOLD_OUT == 0
-
-
-def decide(rows, t: Table, way: dict, batches: dict[str, Batch], bench: float,
-           below: float = BELOW, on: bool = True, min_days: int = MIN_SELL_DAYS) -> None:
-    """输入:还在架的行 + 产出表 + 补货方向 + 批次回看 + 高产新款实测额 + 门槛 + 本周许不许判低产
-    + 真正可卖满几天才判 → 输出:无,结果写回每一行。
-
-    写回的键:`est` 预计月销售额(放在平均水平的店里)、`ratio` 与高产新款之比、`verdict` 四选一、
-    `why` 一句话依据。只判"产出"这一件事;断货、退货、已排队由调用方先挑走。
+    `est` 预计月销售额(放在平均水平的店里;没有售价的算不出 = None)、`verdict` 三选一、`why` 一句话依据。
     """
     for r in rows:
-        r["est"] = r["ratio"] = None
-        if r["sold"] or r["o60"] or r["o_prev"]:
+        r["est"] = None if r["price"] is None else t.after_silence(r, r["quiet"]) * r["price"]
+        if r["sold"]:
             r["verdict"], r["why"] = SOLD, "有店铺卖出过"
-            continue
-        if r["price"] is None or r["cost"] is None or not r["cat"]:
-            r["verdict"], r["why"] = WATCH, "缺售价、采购价或类目,先不判"
-            continue
-        c, b = t.cell(r), batches.get(batch_of(r["listed"]))
-        r["est"] = t.after_silence(r, r["quiet"]) * r["price"] * (b.factor if b else 1.0)
-        r["ratio"] = r["est"] / bench if bench else None
-        kind = way[c].way if c in way else THIN
-        said = f"预计每月卖 ${r['est']:.2f}" + (f",是高产新款的 {r['ratio']:.0%}" if bench else "")
-        if r["sell_days"] < min_days:
-            r["verdict"], r["why"] = WATCH, f"真正可卖 {int(r['sell_days'])} 天,不满 {min_days} 天"
-        elif r["ratio"] is None:
-            r["verdict"], r["why"] = WATCH, "没有高产新款可比,先不判"
-        elif r["ratio"] >= below:
-            r["verdict"], r["why"] = KEEP, said
-        elif kind not in POOR:
-            r["verdict"], r["why"] = KEEP, f"{said};但这一格的补货方向是「{kind}」,不算低产"
-        elif not on:
-            r["verdict"], r["why"] = WATCH, "预计产出偏低,但本周低产规则停用,先不动"
+        elif r["sell_days"] < MIN_SELL_DAYS:
+            r["verdict"], r["why"] = WATCH, f"真正可卖 {int(r['sell_days'])} 天,不满 {MIN_SELL_DAYS} 天"
         else:
-            r["verdict"] = LOW
-            since = f"可卖 {int(r['quiet'])} 天{'以上' if r['sell_days'] > r['quiet'] else ''}没出过单"
-            r["why"] = f"{since},{said}({c[0]},采购价 {c[1]},补货方向「{kind}」)"
+            r["verdict"] = KEEP
+            r["why"] = f"可卖 {int(r['quiet'])} 天{'以上' if r['sell_days'] > r['quiet'] else ''}没出过单"
 
 
 # ── 自检:回到过去跑一遍 ────────────────────────────────────────────────────
 
 @dataclass
 class Month:
-    """一家店一个月的回测:判低产的款(`old` 是其中当时已经可卖满 60 天的)、同期高产格子里的新款、
-    同期其余新款,之后 30 天各自的实测。"""
-    low: Rate = field(default_factory=Rate)
-    old: Rate = field(default_factory=Rate)
+    """一家店一个月的回测:高产格子里的新款、其余新款,之后 30 天各自的实测。"""
     good: Rate = field(default_factory=Rate)
     rest: Rate = field(default_factory=Rate)
 
 
 @dataclass
 class Check:
-    """规则自检:各家店、几个月的回测放在一起。"""
+    """补货方向的自检:各家店、几个月的回测放在一起。"""
     months: list[Month] = field(default_factory=list)
 
-    def total(self, name: str) -> Rate:
-        return sum((getattr(m, name) for m in self.months), Rate())
-
-    def gap(self, a: str, b: str) -> tuple[float, float]:
-        """输入:两组的名字 → 输出:在每家店每个月份里比 a − b、再合起来的 95% 区间。"""
-        return gaps([(getattr(m, a), getattr(m, b)) for m in self.months])
+    @property
+    def good(self) -> Rate:
+        return sum((m.good for m in self.months), Rate())
 
     @property
-    def passed(self) -> bool:
-        """判低产的款明显不如同期高产格子里的新款(95%)→ 本周才许判低产。"""
-        return self.total("low").n >= MIN_CHECK and self.gap("good", "low")[0] > 0
+    def rest(self) -> Rate:
+        return sum((m.rest for m in self.months), Rate())
+
+    @property
+    def gap(self) -> tuple[float, float]:
+        """在每家店每个月份里比「高产格子的新款 − 其余新款」,再合起来的 95% 区间。"""
+        return gaps([(m.good, m.rest) for m in self.months])
 
     @property
     def way_ok(self) -> bool:
         """高产格子里的新款明显好于其余新款 → 补货方向可信。"""
-        return self.total("good").n >= MIN_NEW and self.gap("good", "rest")[0] > 0
+        return self.good.n >= MIN_NEW and self.gap[0] > 0
 
 
-def replay(past, later, below: float = BELOW) -> list[Month]:
-    """输入:站在过去某天看到的行 + 30 天以后看到的行 + 门槛 → 输出:这一个月的回测结果,每家店一份。
+def replay(past, later) -> list[Month]:
+    """输入:站在过去某天看到的行 + 30 天以后看到的行 → 输出:这一个月的回测结果,每家店一份。
 
     `past` 里只能有当时已经知道的事;`later` 的 d30 / o30 / gmv30 正好是这中间的 30 天。
-    按「再过 30 天还没单」来判:当时可卖满 30 天就算,预计额也按多没单 30 天算 —— 过了这 30 天,它就是
-    现在要判的那批款,不这样就只能验很小一部分。两处和现在不完全一样:这中间出了单的,现在已经被「卖过」
-    保住;当时上架不满 60 天的批次,还没有批次系数。中途被下架的款只算它在架的那几天。
     """
     t, out = fit(past), defaultdict(Month)
-    live = [dict(r, quiet=r["quiet"] + 30) for r in past if r["online"]]
-    way = directions(live, t)
-    decide(live, t, way, lookback(past, t), new_yield(past)[0].value, below, min_days=MIN_SELL_DAYS - 30)
-    low = {(r["store"], r["sku"]): r["sell_days"] >= MIN_SELL_DAYS for r in live if r["verdict"] == LOW}
+    way = directions([r for r in past if r["online"]], t)
     for r in later:
-        key, m, groups = (r["store"], r["sku"]), out[r["store"]], ()
-        if key in low:
-            groups = (m.low, m.old) if low[key] else (m.low,)
-        elif is_new(r):
-            c = way.get(t.cell(r))
-            groups = (m.good if c and c.way in GOOD else m.rest,)
-        for g in groups:
-            g.add(r["gmv30"], r["d30"], r["o30"])
+        if is_new(r):
+            c, m = way.get(t.cell(r)), out[r["store"]]
+            (m.good if c and c.way in GOOD else m.rest).add(r["gmv30"], r["d30"], r["o30"])
     return list(out.values())
 
 

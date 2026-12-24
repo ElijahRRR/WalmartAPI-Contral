@@ -381,7 +381,7 @@ _YIELD = "亚马逊类目,采购价(美元),每货位月销售额(美元),补货
 
 
 def _early(first, **kw):
-    return {"first": first, "way": "多补" if first else "不再补", "value": 1.3 if first else 0.4, "sold": 0, "season": "", **kw}
+    return {"first": first, "way": "多补" if first else "不再补", "value": 1.3 if first else 0.4, "sold": 0, **kw}
 
 
 def test_yield_csv_puts_high_yield_goods_first(monkeypatch, tmp_path):
@@ -392,8 +392,7 @@ def test_yield_csv_puts_high_yield_goods_first(monkeypatch, tmp_path):
 
     def ahead(conn, asins, look, today):
         asked.append((list(asins), look("#9 in Office Products", 8.0), today))
-        return {a: _early(int(a[-4:]) >= 15, sold=2 if a.endswith("0019") else 0, season="圣诞" if a.endswith("0003") else "")
-                for a in asins}
+        return {a: _early(int(a[-4:]) >= 15, sold=2 if a.endswith("0019") else 0) for a in asins}
     monkeypatch.setattr(wf.store_review, "ahead", ahead)
     p = _csv(tmp_path, "pool.csv", "ASIN\n" + "\n".join(c["asin"] for c in pool) + "\n")
     q = _csv(tmp_path, "quota.csv", "店铺,配额\nA,4\nB,4\n")
@@ -409,9 +408,8 @@ def test_yield_csv_puts_high_yield_goods_first(monkeypatch, tmp_path):
     got, by = placed()
     assert got == {15, 16, 17, 18, 19, 0, 1, 2}
     assert asked[0][1] == ("多补", 1.3) and str(asked[0][2]) == "2026-12-20" and len(asked[0][0]) == 20
-    assert "高产货先排(yield_csv):池里 5 款(其中近 180 天卖过的 1),分到 5;没分到的:无" in out and "圣诞 1" in out
-    assert [by["0019"][k] for k in ("先排", "补货方向", "每货位月销售额(美元)", "近180天单数", "过季")] == ["是", "多补", "1.3", "2", ""]
-    assert by["0003"]["过季"] == "圣诞" and by["0003"]["先排"] == ""
+    assert "高产货先排(yield_csv):池里 5 款(其中近 180 天卖过的 1),分到 5;没分到的:无" in out and by["0003"]["先排"] == ""
+    assert [by["0019"][k] for k in ("先排", "补货方向", "每货位月销售额(美元)", "近180天单数")] == ["是", "多补", "1.3", "2"]
 
 
 def test_kept_rows_also_give_way_to_high_yield_goods(monkeypatch):

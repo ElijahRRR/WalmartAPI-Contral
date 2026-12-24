@@ -77,15 +77,18 @@
 
 · `yield_csv` —— (2026-12-22,须与 `pool_csv` 连用)`store_review` 写的 `货位产出表.csv`。给了它,**高产货先占
   位置**:近 180 天有店卖过的、或落在补货方向「照常」「多补」格子里的,整体排在其余的前面,前后两截里面仍按
-  产品分;过季的节日款不算高产货。闸、配额、品牌排他、轮转一条不变,变的只有排队次序(沿用上版时也按这个次序占
-  配额)。存在的理由:产品分看评分、销量、货期,看不出一个货位每月能卖多少钱;W51 只按产品分排,过审的高产货
-  有三分之二没排上,位置给了低产的。判据唯一出处 `store_review.ahead`。
+  产品分。闸、配额、品牌排他、轮转一条不变,变的只有排队次序(沿用上版时也按这个次序占配额)。存在的理由:产品分
+  看评分、销量、货期,看不出一个货位每月能卖多少钱;W51 只按产品分排,过审的高产货有三分之二没排上,位置给了低产的。
+  判据唯一出处 `store_review.ahead`。
+
+**过季的不分**(2026-12-24):现在再上架已经来不及卖的季节款(圣诞、万圣节、秋季……)在硬闸那一步就拦下,原因写
+「过季(圣诞,12-20 过季,09-01 再开卖;现在上架已来不及)」,不管哪种分配都一样。判据唯一出处 `services/season.too_late`。
 
 **逐款表 `alloc_限定池逐款.csv`**(2026-12-01):给了 `pool_csv` 就多出这一张,清单里
 **每个 ASIN 恰好一行**,不抽样、不截断(方案表只有分到的,未入选表的排队只写
 头部)。列:结局 / 去向店 / 流别 / 原因类别 / 原因 / 品牌 / 品牌键 / 品牌归属店 /
 产品占用店 / 类目 / 渠道 / 配送天数 / 落地价 / 产品分 / 上版去向店 / 沿用情况(这两列只有给了 `keep_csv` 才有值)/ 先排 / 补货方向 /
-每货位月销售额 / 近 180 天单数 / 过季(这五列只有给了 `yield_csv` 才有值)。「原因类别」是固定词表
+每货位月销售额 / 近 180 天单数(这四列只有给了 `yield_csv` 才有值)。「原因类别」是固定词表
 (`CAT_*` 常量),按它筛就是每一类卡住的完整名单:
 
   不在候选池 · 硬闸 · 低于淘汰线 · 已在架 · 已待上架或在途 · 没有店的条件容得下
@@ -1551,7 +1554,7 @@ _POOL_HEADER = ["ASIN", "结局", "去向店", "流别", "原因类别", "原因
                 "品牌", "品牌键", "品牌归属店", "产品占用店",
                 "商品大类(26类)", "商品品类(五大类)", "渠道", "配送天数",
                 "落地价", "产品分", "上版去向店", "沿用情况",
-                "先排", "补货方向", "每货位月销售额(美元)", f"近{store_review.SOLD_DAYS}天单数", "过季"]
+                "先排", "补货方向", "每货位月销售额(美元)", f"近{store_review.SOLD_DAYS}天单数"]
 
 
 def _keep_note(a: str, oc: dict, keep_want: dict | None, keep: dict | None) -> tuple[str, str]:
@@ -1575,13 +1578,9 @@ def _report_first(early: dict, outcome: dict) -> list[str]:
     """输入:高产判定 + 逐款结局 → 输出:▍高产货先排 一节(池里几款、分到几款、没分到的卡在哪)。"""
     good = [a for a, x in early.items() if x["first"]]
     left = Counter(outcome[a].get("cat") or "原因待查" for a in good if outcome[a]["flow"] == FLOW_NONE)
-    late = Counter(x["season"] for x in early.values() if x["season"])
-    L = ["", f"▍高产货先排(yield_csv):池里 {len(good):,} 款(其中近 {store_review.SOLD_DAYS} 天卖过的 "
-         f"{sum(early[a]['sold'] > 0 for a in good):,}),分到 {len(good) - sum(left.values()):,};没分到的:"
-         + (" · ".join(f"{k} {v:,}" for k, v in left.most_common()) or "无")]
-    if late:
-        L.append("  过季的节日款不算高产货,照产品分排在后面:" + "、".join(f"{k} {v:,}" for k, v in late.most_common()))
-    return L
+    return ["", f"▍高产货先排(yield_csv):池里 {len(good):,} 款(其中近 {store_review.SOLD_DAYS} 天卖过的 "
+            f"{sum(early[a]['sold'] > 0 for a in good):,}),分到 {len(good) - sum(left.values()):,};没分到的:"
+            + (" · ".join(f"{k} {v:,}" for k, v in left.most_common()) or "无")]
 
 
 def _report_keep(keep_want: dict, keep: dict, outcome: dict, result: dict,
@@ -1663,8 +1662,8 @@ def _pool_rows(pool_asins: list, outcome: dict, scored: list, data: dict,
             "" if price is None or shipping is None else round(price + shipping, 2),
             "" if f.get("score") is None else round(float(f["score"]), 1),
             *_keep_note(a, oc, keep_want, keep),
-            *(("是" if x["first"] else "", x["way"], round(x["value"], 3), x["sold"], x["season"])
-              if (x := (early or {}).get(a)) else ("",) * 5)])
+            *(("是" if x["first"] else "", x["way"], round(x["value"], 3), x["sold"])
+              if (x := (early or {}).get(a)) else ("",) * 4)])
     return rows
 
 
@@ -1885,8 +1884,10 @@ def _fixed_claims(want, scored, cfg, registered, online_now,
     why = why or {}
     problems: list[str] = []
     by_asin = {r["asin"]: r for r in scored}
+    gated: dict[str, list] = {}         # 按原因并成一行:换季那天一次能卡住几百款,逐款写会被下面的 40 行截掉
     for a in sorted(set(want) - set(by_asin)):
-        problems.append(f"{a}:未通过产品池/库存硬闸({why.get(a) or '原因未知'})")
+        gated.setdefault(why.get(a) or "原因未知", []).append(a)
+    problems += [f"{'、'.join(xs)}:未通过产品池/库存硬闸({w})" for w, xs in gated.items()]
     counts = Counter(want.values())
     bad_store = set()           # 店级就不成立的店:它的行不判类目/货期/渠道(店铺谓词无从谈起)
     for store, n in sorted(counts.items()):

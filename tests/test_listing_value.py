@@ -1,7 +1,6 @@
-"""货位产出模型(services/listing_value):产出表、补货方向、批次回看、单款处置、回测、逐店诊断。
+"""货位产出模型(services/listing_value):产出表、补货方向、单款预计额、回测、逐店诊断。
 
-用造出来的数据验证三件事:真有差别时认得出来;没有差别时**不许**判低产;
-判过「卖过」「不满 60 天」「缺价格」的款永远不会被判低产。
+用造出来的数据验证两件事:真有差别时认得出来;没有差别时**不许**说哪一格更好。
 """
 
 import datetime as dt
@@ -17,8 +16,7 @@ AS_OF = dt.date(2026, 12, 20)
 def _row(i, cat="Home", cost=8.0, price=20.0, age=90, **kw):
     r = {"store": "A001", "sku": f"S{i}", "asin": f"B{i:09d}", "online": True, "cat": cat, "cost": cost,
          "price": price, "listed": AS_OF - dt.timedelta(days=age), "age": age, "sell_days": age, "quiet": min(age, 180),
-         "d60": min(age, 60), "d30": min(age, 30), "o60": 0, "gmv60": 0.0, "o30": 0, "gmv30": 0.0,
-         "o_prev": 0, "sold": 0}
+         "d60": min(age, 60), "d30": min(age, 30), "o60": 0, "gmv60": 0.0, "o30": 0, "gmv30": 0.0, "sold": 0}
     r.update(kw)
     return r
 
@@ -32,7 +30,7 @@ def _world(rates, n=6000, seed=1):
             old = sum(rng.random() < rate / 30 for _ in range(r["age"] - 30))
             new = sum(rng.random() < rate / 30 for _ in range(30))
             in60 = sum(rng.random() < 0.5 for _ in range(old)) if r["age"] > 60 else old
-            r.update(o_prev=old, o30=new, gmv30=new * 20.0, o60=new + in60, gmv60=(new + in60) * 20.0, sold=old + new)
+            r.update(o30=new, gmv30=new * 20.0, o60=new + in60, gmv60=(new + in60) * 20.0, sold=old + new)
             rows.append(r)
     return rows
 
@@ -53,10 +51,6 @@ def _rate(money, orders, n=1000, days=30):
 def test_bands_are_left_closed_and_none_is_unknown_not_zero():
     assert lv.price_band(4.99) == "$0-5" and lv.price_band(5) == "$5-10" and lv.price_band(999) == "$40以上"
     assert lv.price_band(None) == lv.UNKNOWN
-
-
-def test_batch_is_half_a_month():
-    assert lv.batch_of(dt.date(2026, 10, 15)) == "2026-10上" and lv.batch_of(dt.date(2026, 10, 16)) == "2026-10下"
 
 
 def test_fit_recovers_which_category_sells_and_falls_back_for_unseen_cells():
@@ -166,154 +160,51 @@ def test_months_and_stores_are_compared_one_by_one():
     assert mixed[0] > 0 and lo < 0 < hi
 
 
-def test_new_yield_does_not_let_new_listings_grade_themselves():
-    """同一个出单率拆成 12 个类目:高产格子全是运气,用另一半 ASIN 定格子就分不出高低。"""
-    good, rest = lv.new_yield(_world({f"C{i}": 0.03 for i in range(12)}, 2000))
-    lo, hi = _gap(good, rest)
-    assert good.n and rest.n and lo < 0 < hi
-    good, rest = lv.new_yield(_world({"Home": 0.005, "Office": 0.06}))
-    assert _gap(good, rest)[0] > 0 and good.value == pytest.approx(1.2, rel=0.3)
+# ── 单款 ────────────────────────────────────────────────────────────────────
+
+def test_judge_says_who_sold_who_is_new_and_who_never_sold():
+    rows = _world({"Home": 0.02, "Office": 0.12})
+    extra = [_row(50_001, sold=1), _row(50_002, age=59), _row(50_003, age=100, sell_days=59), _row(50_004, price=None),
+             _row(50_005, cat=None, cost=None), _row(50_006, age=400, quiet=180), _row(50_007, "Office")]
+    lv.judge(rows + extra, lv.fit(rows))
+    sold, young, stopped, blank, unknown, old, office = extra
+    assert (sold["verdict"], sold["why"]) == (lv.SOLD, "有店铺卖出过")                         # 别的店卖过也算
+    assert young["verdict"] == stopped["verdict"] == lv.WATCH and "真正可卖 59 天" in stopped["why"]      # 停过售的,可卖天数不够
+    assert blank["est"] is None and blank["verdict"] == lv.KEEP                              # 没有售价:估不出,不影响别的
+    assert unknown["est"] > 0
+    assert old["why"] == "可卖 180 天以上没出过单" and office["why"] == "可卖 90 天没出过单"        # 订单只看得见 180 天
+    assert office["est"] > 3 * _judged(_row(1, "Home"), rows)["est"] > 0
 
 
-# ── 批次回看 ────────────────────────────────────────────────────────────────
-
-def test_new_yield_counts_everything_as_ordinary_when_one_half_has_no_orders():
-    """单子碰巧全落在一半 ASIN 上:另一半算不出产出表,只是没有高产格子,不许整轮报错。"""
-    rows = [dict(r, o60=1 if i < 40 else 0, gmv60=20.0 if i < 40 else 0.0, o30=0, gmv30=0.0)
-            for i, r in enumerate(sorted(_world({"Home": 0.0}, 2000), key=lv._half))]
-    assert {lv._half(r) for r in rows if r["o60"]} == {0} and {lv._half(r) for r in rows} == {0, 1}
-    good, rest = lv.new_yield(rows)
-    assert rest.n == sum(lv.is_new(r) and not lv._half(r) for r in rows) > 0 and good.n == sum(lv.is_new(r) and lv._half(r) for r in rows)
-
-
-def test_lookback_factor_shrinks_when_a_batch_has_few_orders():
-    rows = _world({"Home": 0.03})
-    t = lv.fit(rows)
-    for r in rows:                                              # 100 天前那批卖得好一倍
-        if r["age"] == 100 and r["o_prev"] == 0:
-            r["gmv30"] *= 2
-    b = lv.lookback(rows, t)
-    good, normal = b[lv.batch_of(AS_OF - dt.timedelta(days=100))], b[lv.batch_of(AS_OF - dt.timedelta(days=70))]
-    assert good.factor > normal.factor and good.factor > 1.2
-    few = lv.lookback(rows[:40], t)
-    assert all(0.7 < x.factor < 1.5 for x in few.values())
-
-
-def test_a_busy_month_for_every_store_stays_in_the_batch_factor():
-    """近 30 天所有店都多卖一倍:这不是哪家店的事,要留在批次系数里,预计额才和基准在同一个单量水平上。"""
-    rows = _world({"Home": 0.03})
-    for i, r in enumerate(rows):
-        r["store"] = "AB"[i % 2]
-    t = lv.fit(rows)
-    calm = lv.lookback(rows, t)
-    for r in rows:
-        r.update(o30=r["o30"] * 2, gmv30=r["gmv30"] * 2)
-    busy = lv.lookback(rows, t)
-    for k in calm:
-        assert busy[k].factor == pytest.approx(2 * calm[k].factor, rel=0.12)
-
-
-def test_a_weak_store_does_not_drag_down_the_batch_it_holds():
-    """10 月上那批货全在一家弱店里:差的是店,批次系数不许跟着掉。"""
-    rows = _world({"Home": 0.05})
-    for i, r in enumerate(rows):
-        r["store"] = "WEAK" if r["age"] == 70 or i % 3 == 0 else "OK"
-        if r["store"] == "WEAK" and int(r["sku"][1:]) % 4:          # 弱店只卖得出四分之一
-            r.update(o30=0, gmv30=0.0)
-    b = lv.lookback(rows, lv.fit(rows))
-    alone, mixed = (b[lv.batch_of(AS_OF - dt.timedelta(days=d))] for d in (70, 100))
-    assert alone.actual / alone.expected < 0.6 * mixed.actual / mixed.expected        # 不分店看,这批货像是差很多
-    assert alone.factor == pytest.approx(mixed.factor, rel=0.25)
-
-
-# ── 单款处置 ────────────────────────────────────────────────────────────────
-
-def _decided(rows, below=lv.BELOW, on=True):
-    t = lv.fit(rows)
-    lv.decide(rows, t, lv.directions(rows, t), lv.lookback(rows, t), lv.new_yield(rows)[0].value, below, on)
-    return rows
-
-
-def test_decide_never_flags_sold_young_or_incomplete_listings():
-    rows = _world({"Home": 0.004, "Office": 0.12})
-    rows += [_row(50_001, sold=1), _row(50_002, o_prev=1), _row(50_003, age=59), _row(50_004, price=None),
-             _row(50_005, age=100, sell_days=59), _row(50_006, cost=None), _row(50_007, cat=None)]
-    got = {r["sku"]: r["verdict"] for r in _decided(rows)}
-    assert got["S50001"] == got["S50002"] == lv.SOLD                # 别的店卖过也算
-    assert got["S50003"] == got["S50005"] == lv.WATCH               # 停过售的,可卖天数不够也不判
-    assert got["S50004"] == got["S50006"] == got["S50007"] == lv.WATCH          # 缺字段的不拿平均数硬估
-    low = [r for r in rows if r["verdict"] == lv.LOW]
-    assert low and all(r["cat"] == "Home" and r["sell_days"] >= 60 and not r["sold"] for r in low)
-    assert all(r["ratio"] < lv.BELOW for r in low)
-
-
-def test_silence_longer_than_the_order_window_is_said_as_at_least():
-    rows = _world({"Home": 0.004, "Office": 0.12}) + [_row(50_010, age=400, quiet=180)]
-    why = next(r["why"] for r in _decided(rows) if r["sku"] == "S50010")
-    assert why.startswith("可卖 180 天以上没出过单")                    # 订单只看得见 180 天
-    assert any(r["why"].startswith("可卖 90 天没出过单") for r in rows)
-
-
-def test_listings_in_a_good_cell_are_kept_even_when_the_estimate_is_low():
-    """办公那格整体是「多补」:单款便宜、又久没单,估出来不到一半也不下 —— 下了还得补同一格的货。"""
-    rows = _world({"Home": 0.004, "Office": 0.12})
-    rows += [_row(60_000 + i, "Office", price=6.0, age=100) for i in range(50)]
-    cheap = [r for r in _decided(rows) if r["sku"] >= "S60000" and r["price"] == 6.0]
-    assert cheap and all(r["ratio"] < lv.BELOW and r["verdict"] == lv.KEEP for r in cheap)
-    assert "多补" in cheap[0]["why"]
-
-
-def test_switched_off_means_no_low_listings_and_a_stricter_threshold_flags_fewer():
-    world = lambda: _world({"Home": 0.01, "Office": 0.05})      # noqa: E731
-    off = _decided(world(), on=False)
-    assert not [r for r in off if r["verdict"] == lv.LOW] and any("停用" in r["why"] for r in off)
-    n = [sum(r["verdict"] == lv.LOW for r in _decided(world(), b)) for b in (0.1, 0.5, 1.0)]
-    assert n[0] <= n[1] <= n[2] and n[2] > n[0]
-
-
-def test_one_in_ten_is_held_out_and_never_changes():
-    rows = [_row(i) for i in range(5000)]
-    held = [lv.held_out(r) for r in rows]
-    assert 0.08 < sum(held) / len(held) < 0.12 and held == [lv.held_out(r) for r in rows]
+def _judged(row, rows):
+    lv.judge([row], lv.fit(rows))
+    return row
 
 
 # ── 回测 ────────────────────────────────────────────────────────────────────
 
 def _replayed(rates, seed=1):
-    """同一批款:先按 past 判,之后 30 天再按同样的出单率出单。"""
-    rng, past = random.Random(seed + 100), _world(rates, 4000, seed)
-    later = []
-    for r in past:
-        n = sum(rng.random() < rates[r["cat"]] / 30 for _ in range(30))
-        later.append(dict(r, age=r["age"] + 30, listed=r["listed"], d30=30, o30=n, gmv30=n * 20.0))
-    for i in range(6000):                                        # 这 30 天里新上的
+    """先按 past 定补货方向,之后 30 天里新上的款再按同样的出单率出单。"""
+    rng, later = random.Random(seed + 100), []
+    for i in range(6000):
         cat = rng.choice(list(rates))
         n = sum(rng.random() < rates[cat] / 30 for _ in range(20))
         later.append(_row(70_000 + i, cat, age=20, d30=20, o30=n, gmv30=n * 20.0))
-    return lv.Check(lv.replay(past, later))
+    return lv.Check(lv.replay(_world(rates, 4000, seed), later))
 
 
-def test_replay_passes_when_one_kind_is_really_worse():
+def test_replay_passes_when_one_kind_is_really_better():
     c = _replayed({"Home": 0.004, "Office": 0.12})
-    low, old, good = c.total("low"), c.total("old"), c.total("good")
-    assert c.passed and c.way_ok and low.value < good.value
-    assert lv.MIN_CHECK < old.n < low.n                          # 当时可卖满 30 天就回测,满 60 天的另报一个数
+    assert c.way_ok and c.good.n > lv.MIN_NEW and c.rest.value < c.good.value and c.gap[0] > 0
 
 
-def test_replay_judges_as_of_the_real_decision_day():
-    """那天可卖 40 天没单的款,到真要判的那天是 70 天没单:按 70 天估,不按 40 天估。"""
-    past = _world({"Home": 0.004, "Office": 0.12}, 4000)
-    seen, real = [], lv.decide
-    try:
-        lv.decide = lambda rows, *a, **k: (seen.extend((r["quiet"], r["sell_days"], k["min_days"]) for r in rows), real(rows, *a, **k))
-        lv.replay(past, past)
-    finally:
-        lv.decide = real
-    assert {(q - s, m) for q, s, m in seen} == {(30, 30)} and all(r["quiet"] == min(r["age"], 180) for r in past)
+def test_replay_blocks_the_direction_when_nothing_really_differs():
+    """两类货其实一样:不管随机种子怎么撒,都很少说得出「高产格子更好」。"""
+    assert sum(_replayed({"Home": 0.03, "Office": 0.03}, seed).way_ok for seed in range(6)) <= 1
 
 
 def test_replay_compares_inside_each_store():
-    """弱店只卖得出四分之一,而低产款(家居)多半在弱店里、两类货其实一样好:不许说低产款更差。"""
+    """弱店只卖得出四分之一,而办公货多半在强店里、两类货其实一样好:不许说办公格子更好。"""
     rng = random.Random(5)
     sales = lambda r, days: sum(rng.random() < 0.06 * (0.25 if r["store"] == "WEAK" else 1) / 30 for _ in range(days))      # noqa: E731
 
@@ -321,32 +212,22 @@ def test_replay_compares_inside_each_store():
         home = i % 2
         return _row(i, "Home" if home else "Office", age=age, store="WEAK" if rng.random() < (0.9 if home else 0.1) else "OK")
 
-    past = [one(i, rng.choice((30, 45, 70, 90))) for i in range(16_000)]
+    past, later = [one(i, 90) for i in range(16_000)], [one(70_000 + i, 20) for i in range(9000)]
     for r in past:
-        old, new = sales(r, r["age"] - 30), sales(r, 30)
-        r.update(o_prev=old, o30=new, gmv30=new * 20.0, o60=old + new, gmv60=(old + new) * 20.0, sold=old + new)
-    later = [dict(r, age=r["age"] + 30) for r in past] + [one(70_000 + i, 20) for i in range(6000)]
+        n = sales(r, 60)
+        r.update(o60=n, gmv60=n * 20.0, sold=n)
     for r in later:
         n = sales(r, r["d30"])
         r.update(o30=n, gmv30=n * 20.0)
     c = lv.Check(lv.replay(past, later))
-    pooled = lv.gaps([(c.total("good"), c.total("low"))])
-    assert c.total("low").n > lv.MIN_CHECK and pooled[0] > 0 and not c.passed
+    assert lv.gaps([(c.good, c.rest)])[0] > 0 and not c.way_ok                                  # 不分店比就会看走眼
 
 
-def test_replay_blocks_the_rule_when_nothing_really_differs():
-    """两类货其实一样:不管随机种子怎么撒,都不许说「低产明显不如新款」。"""
-    got = [_replayed({"Home": 0.03, "Office": 0.03}, seed) for seed in range(6)]
-    assert not any(c.passed for c in got) and sum(c.way_ok for c in got) <= 1
-
-
-def test_the_rule_needs_enough_listings_and_a_clear_gap():
-    good, same, bad, few = _rate(800.0, 40), _rate(700.0, 35), _rate(100.0, 5), _rate(0.0001, 1, n=400)
-    check = lambda low, g=good: lv.Check([lv.Month(low=low, good=g)])      # noqa: E731
-    assert check(bad).passed and not check(same).passed
-    assert not check(few).passed                                                          # 不到 500 款次不下结论
-    assert not check(bad, lv.Rate()).passed and not check(bad, lv.Rate()).way_ok          # 没有新款可比
-    assert not lv.Check().passed and not lv.Check().way_ok
+def test_the_direction_needs_enough_new_listings():
+    good, bad = _rate(800.0, 40), _rate(100.0, 5)
+    assert lv.Check([lv.Month(good=good, rest=bad)]).way_ok and not lv.Check([lv.Month(good=good, rest=good)]).way_ok
+    assert not lv.Check([lv.Month(good=_rate(80.0, 4, 100), rest=bad)]).way_ok                  # 不到 200 款次不下结论
+    assert not lv.Check([lv.Month(good=good)]).way_ok and not lv.Check().way_ok                 # 没有别的新款可比
 
 
 # ── 逐店诊断 ────────────────────────────────────────────────────────────────

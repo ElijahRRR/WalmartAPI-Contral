@@ -965,6 +965,17 @@ def test_from_csv_reports_every_problem_in_one_pass_with_reasons(monkeypatch, tm
     assert seen["claim"] == []
 
 
+def test_from_csv_names_every_row_that_missed_its_season_and_still_shows_the_rest():
+    """换季那天一份清单能有几百款一起被拦:原因相同的并成一行、一款不少,别的问题也看得见。"""
+    args, late = _fixed_args(), [f"B0XMAS{i:04d}" for i in range(300)]
+    args.update(want={**args["want"], **dict.fromkeys(late, "A")}, online_now={"A": 10}, why=dict.fromkeys(late, "过季(圣诞)"))
+    with pytest.raises(ValueError) as e:
+        wf._fixed_claims(**args)
+    lines = str(e.value).splitlines()
+    assert "2 处不通过" in lines[0] and "容量不足" in lines[2] and lines[1].endswith(":未通过产品池/库存硬闸(过季(圣诞))")
+    assert all(a in lines[1] for a in late)
+
+
 def test_fixed_plan_csv_is_forgiving_about_layout_but_not_about_data(tmp_path):
     """表头带空格、Excel 留下的 `,` 空行 → 照读;短行 / 坏行 → 整份拒绝且报行号;
     非 UTF-8 → 明说怎么另存。"""

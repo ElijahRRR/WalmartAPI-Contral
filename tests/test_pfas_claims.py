@@ -151,80 +151,33 @@ def test_排在硬规则最后_类别进装配期对表():
     assert (resources.AUDIT_PFAS_POLICY, "AUDIT_PFAS_POLICY") in audit_rules.RULE_POLICIES
 
 
-class _Listed:
-    """假连接:`_report_only` 问「在不在架」时给固定答案,并记下问了几次。"""
-
-    def __init__(self, listed):
-        self.listed, self.asked = listed, 0
-
-    def cursor(self):
-        return self
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def execute(self, sql, params):
-        self.asked += 1
-
-    def fetchone(self):
-        return (self.listed,)
-
-
-def test_在架的品命中新规则只报数():
-    """在架品一判拒,次日就会被建删除建议并真删;这一步由所有者定。判据是「在不在架」
-    而不是「哪个 mode」:在架品也会从 audit_sheet / mode=stale 那边被重判。"""
-    def oc(title):
-        r = audit_phase0.check(ProductInfo(asin="B0T", title=title), _ctx())
-        return SimpleNamespace(all_hits=r.hits)
-    assert product_audit._report_only(_Listed(True), "B0T",
-                                      oc("PFAS-Free Pan")) == "phase0_pfas_claim"
-    assert product_audit._report_only(_Listed(False), "B0T", oc("PFAS-Free Pan")) is None
-    conn = _Listed(True)                    # 别的硬拒照旧落结论,而且不该多查一次库
-    assert product_audit._report_only(conn, "B0T", oc("Pan Made in USA")) is None
-    assert conn.asked == 0
-
-
 @needs_pg
-@pytest.mark.parametrize("sku,missing,want", [
-    ("B0PFASPG01", None, "phase0_pfas_claim"),          # 老码:sku = ASIN
-    ("A7PFASPG0001", None, "phase0_pfas_claim"),        # 新码:经登记簿反查
-    ("B0PFASPG01", "now()", None)])                     # 已从目录消失 = 不在架
-def test_在不在架_两种编码都认(pg, sku, missing, want):
-    asin = "B0PFASPG01"
+def test_在架扫描整轮跑_L0命中的都判拒并进待删清单(pg):
+    """所有者 2026-12-24 定:「L0 扫到自动删即可」,不分新老规则。判据是「在不在架」,
+    老码(sku = ASIN)与新码(经登记簿反查)都要认。"""
+    items = {"B0PFASRUN1": ("PFAS-Free Glass Box", "A7PFASRUN001"),
+             "B0PROFRUN1": ("Holy Shit Mug", "B0PROFRUN1"),
+             "B0USARUN01": ("Pan Made in USA", "B0USARUN01"),
+             "B0CLEANRN1": ("Glass Box", "B0CLEANRN1")}
     with pg.cursor() as cur:
-        cur.execute("INSERT INTO catalog.listing_sources (store, sku, source_type,"
-                    " source_key, workflow) VALUES ('PFAS_T1',%s,'amz',%s,'test')",
-                    (sku, asin))
-        cur.execute("INSERT INTO catalog.walmart_items"
-                    " (store, sku, last_seen_at, missing_since)"
-                    f" VALUES ('PFAS_T1', %s, now(), {missing or 'NULL'})", (sku,))
-    hit = audit_phase0.check(ProductInfo(asin=asin, title="PFAS-Free Pan"), _ctx())
-    assert product_audit._report_only(
-        pg, asin, SimpleNamespace(all_hits=hit.hits)) == want
-
-
-@needs_pg
-def test_在架扫描整轮跑_PFAS_只点名别的照判(pg):
-    """接线用例:主循环漏掉只报数那一支,下一轮 13:00 就会删掉全部在架命中。"""
-    items = {"B0PFASRUN1": "PFAS-Free Glass Box", "B0USARUN01": "Pan Made in USA"}
-    with pg.cursor() as cur:
-        for asin, title in items.items():
+        for asin, (title, sku) in items.items():
             cur.execute("INSERT INTO catalog.products (marketplace, asin, title, brand,"
                         " audit_status) VALUES ('US',%s,%s,'Acme','approved')",
                         (asin, title))
-            cur.execute("INSERT INTO catalog.walmart_items (store, sku, last_seen_at)"
-                        " VALUES ('PFAS_T1',%s, now())", (asin,))
-    for params in ({"mode": "online"}, {"mode": "pass"}):
-        out = product_audit.run({**params, "stages": "L0", "execute": True})
-        assert "只报数、未判拒、不会删除" in out and "B0PFASRUN1" in out, out
-        with pg.cursor() as cur:
-            cur.execute("SELECT asin, audit_status FROM catalog.products"
-                        " WHERE asin = ANY(%s)", (list(items),))
-            assert dict(cur.fetchall()) == {"B0PFASRUN1": "approved",
-                                            "B0USARUN01": "rejected"}
+            cur.execute("INSERT INTO catalog.listing_sources (store, sku, source_type,"
+                        " source_key, workflow) VALUES ('PFAS_T1',%s,'amz',%s,'test')",
+                        (sku, asin))
+            cur.execute("INSERT INTO catalog.walmart_items (store, sku, last_seen_at,"
+                        " published_status) VALUES ('PFAS_T1',%s, now(), 'PUBLISHED')", (sku,))
+        cur.execute("INSERT INTO catalog.brand_blacklist (brand_key, brand)"     # 空词表扫不了标题
+                    " VALUES ('zzbrandx','ZzBrandX') ON CONFLICT DO NOTHING")
+    product_audit.run({"mode": "online", "stages": "L0", "execute": True})
+    with pg.cursor() as cur:
+        cur.execute("SELECT sku FROM catalog.audit_listing_conflicts"
+                    " WHERE store = 'PFAS_T1' AND rejected_still_listed")
+        assert {r[0] for r in cur.fetchall()} == {"A7PFASRUN001", "B0PROFRUN1", "B0USARUN01"}
+        cur.execute("SELECT audit_status FROM catalog.products WHERE asin = 'B0CLEANRN1'")
+        assert cur.fetchone()[0] == "approved"
 
 
 # ── LLM 出参与载荷 ─────────────────────────────────────────────────────────────

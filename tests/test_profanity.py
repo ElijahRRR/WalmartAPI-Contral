@@ -7,7 +7,7 @@ import pytest
 from registry import resources
 from services import audit_l3, audit_l4, audit_phase0, audit_reason, audit_rules, profanity
 from services.audit_models import L1Info, ProductInfo
-from tests.test_pfas_claims import _ctx, _Listed
+from tests.test_pfas_claims import _ctx
 from workflows import audit_replay, product_audit
 
 
@@ -51,13 +51,6 @@ def test_审核硬拒_类别自报且进装配期对表():
 def test_书与影音不走这条(path, blocked):
     p = ProductInfo(asin="B0T", title="Unf*ck Yourself", amazon_category_path=path)
     assert audit_phase0.check(p, _ctx()).blocked is blocked
-
-
-def test_在架的品命中粗口只报数():
-    r = audit_phase0.check(ProductInfo(asin="B0T", title="Holy Shit Mug"), _ctx())
-    oc = SimpleNamespace(all_hits=r.hits)
-    assert product_audit._report_only(_Listed(True), "B0T", oc) == "phase0_profanity"
-    assert product_audit._report_only(_Listed(False), "B0T", oc) is None
 
 
 # ── 看图定向档(l4=risk) ───────────────────────────────────────────────────

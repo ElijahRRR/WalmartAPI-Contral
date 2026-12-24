@@ -683,14 +683,12 @@ def check(product: ProductInfo, ctx: Any) -> Phase0Result:
     if r_brand.blocked:
         return r_brand
 
-    # 3.5 PFAS 类「不含」宣称 (2026-12-22)。这条与下一条排在硬规则**最后**:在架扫描对它只报数
-    #     (product_audit._LISTED_REPORT_ONLY),放前面会把本该由别的规则拒掉的品
-    #     也变成"只报数"
+    # 3.5 PFAS 类「不含」宣称 (2026-12-22)。这条与下一条排在硬规则**最后**,别的理由先认走
     r_pfas = _check_pfas_claim(product)
     if r_pfas.blocked:
         return r_pfas
 
-    # 3.6 粗口明写或打码 (2026-12-22)。同样只报在架、排最后,理由同上
+    # 3.6 粗口明写或打码 (2026-12-22)
     r_prof = _check_profanity(product)
     if r_prof.blocked:
         return r_prof

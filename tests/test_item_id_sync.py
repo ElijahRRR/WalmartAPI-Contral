@@ -184,7 +184,7 @@ def _wire(monkeypatch, *, open_row=None, rows=None, current=None,
                  "downloaded": [], "applied": [], "error": [], "written": {}}
     monkeypatch.setattr(wf.db, "pg_conn", lambda: contextlib.nullcontext(object()))
     monkeypatch.setattr(ir, "expire_stale", lambda conn, store, report_type=ir.REPORT_TYPE: 0)
-    monkeypatch.setattr(ir, "open_request", lambda conn, store, report_type=ir.REPORT_TYPE: open_row)
+    monkeypatch.setattr(ir, "open_request", lambda conn, store, report_type=ir.REPORT_TYPE, note=None: open_row)
 
     def record_pending(conn, store, rt, ver, workflow, note=""):
         log["pending"] += 1
@@ -394,7 +394,7 @@ def test_probe_requires_store_and_real_run():
 
 def test_report_buckets_follow_the_official_rate_page():
     b = _client._RATE_BUCKETS
-    assert b["reports.create"] == (1, 3600.0)       # 每类型每小时一次(MX/1P 页;08-05 实测 429)
+    assert b["reports.create"] == (1, 3660.0)       # 每类型每小时一次(MX/1P 页;08-05 实测 429),多留 1 分钟
     assert "reports.list" not in b and "reports.status" not in b
     # 列表+单查共用:官方表列表 200/min,生产不是(2026-09-07 连打 4 次即 429、下枚令牌 142s ⇒ 小时级桶)
     assert b["reports.query"] == (18, 3600.0)
@@ -449,6 +449,17 @@ def test_create_does_not_sleep_on_a_full_bucket(monkeypatch):
     monkeypatch.setattr(_client, "safe_post_ex", boom)
     with pytest.raises(reports.ReportQuotaError):
         reports.create_report_request(STORE, "ITEM", "v6")
+
+
+def test_create_waits_for_the_next_slot_when_told_to(monkeypatch):
+    """一家店要连着建两份的,`wait=True` 睡到有额度再建(traffic_sync)。"""
+    slept = []
+    monkeypatch.setattr(_client, "rate_acquire", lambda b, c: slept.append((b, c)) or 3500.0)
+    monkeypatch.setattr(_client, "rate_try_acquire", lambda b, c: pytest.fail("不该放弃"))
+    monkeypatch.setattr(_client, "get_token", lambda *a: "tok")
+    monkeypatch.setattr(_client, "safe_post_ex", lambda *a, **k: (200, {}, {"requestId": "R-2"}))
+    assert reports.create_report_request(STORE, "LISTING_QUALITY", "v1", wait=True)["requestId"] == "R-2"
+    assert slept == [("reports.create", STORE["client_id"])]
 
 
 @pytest.mark.parametrize("status,exc", [
@@ -669,7 +680,7 @@ def test_one_store_creates_with_window_and_records_it_in_ledger(monkeypatch):
     log = _wire(monkeypatch, rows=_ROWS, current={"A": None})
     r = wf._one_store(STORE, 60, 300, probe=False, data_days=365)
     kw = log["create_kw"]
-    assert set(kw) == {"data_start", "data_end"} and kw["data_end"].endswith("Z")
+    assert set(kw) == {"data_start", "data_end", "wait"} and kw["data_end"].endswith("Z") and not kw["wait"]
     assert log["pending_note"] == f"dataStartTime={kw['data_start']} dataEndTime={kw['data_end']}"
     assert r["window"] == (kw["data_start"], kw["data_end"])
 

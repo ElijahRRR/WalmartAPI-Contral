@@ -1,6 +1,10 @@
-"""ITEM 报表 → item_id 的判据与台账积木(item_id_sync 的业务节奏;api/reports 只管把接口调对)。
+"""On-request 报表的创建 → 等待 → 下载(`fetch`,各种报表共用)与台账,以及 ITEM 报表 → item_id 的判据。
+
+业务节奏都在这里,api/reports 只管把接口调对。用它的:item_id_sync(ITEM 报表)、traffic_sync(浏览量,
+解析在 services/item_traffic)。
 
 输入→输出一览:
+  fetch(store, workflow, …)         店铺 + 哪种报表 → {outcome, blob, …}:先查台账接着等,没有才建
   expected_header()                 无 → 实测表头列表(refdata/specs/item_report_header.txt)
   check_header(header)              报表表头 → (拦截原因, 漂移提示);三个关键列缺一即拦
   map_item_ids(rows)                报表行 → ({sku: item_id}, 计数):Item ID 列与 URL 尾段互校
@@ -42,7 +46,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from api import reports
-from registry import paths
+from registry import db, paths
 
 logger = logging.getLogger("services.item_reports")
 
@@ -323,11 +327,12 @@ def report_rows(rows: list[dict], mapping: dict[str, str]) -> list[dict]:
 
 # ── 等报表就绪 ───────────────────────────────────────────────────────────────
 
-def wait_ready(store: dict, request_id: str, *, wait_min: int = DEFAULT_WAIT_MIN,
+def wait_ready(store: dict, request_id: str, *, report_type: str = REPORT_TYPE,
+               wait_min: int = DEFAULT_WAIT_MIN,
                poll_secs: int = DEFAULT_POLL_SECS, since: str | None = None,
                list_fn=None, status_fn=None, sleep=time.sleep,
                clock=time.monotonic) -> tuple[str, int]:
-    """输入:店铺 + requestId(+ 等待上限/间隔)→ 输出:("READY"|"ERROR"|"TIMEOUT", 轮询次数)。
+    """输入:店铺 + requestId(+ 报表类型、等待上限/间隔)→ 输出:("READY"|"ERROR"|"TIMEOUT", 轮询次数)。
 
     先睡后查(报表至少要几分钟);每轮用列表**生成器**按 requestId 找自己那一份,
     找到即 break、后面的页不再请求(列表与单查共用 18/hour 桶,一次轮询通常一枚令牌);
@@ -345,7 +350,7 @@ def wait_ready(store: dict, request_id: str, *, wait_min: int = DEFAULT_WAIT_MIN
         sleep(poll_secs)
         polls += 1
         found, scanned = None, 0
-        for r in list_fn(store, REPORT_TYPE, since=since):
+        for r in list_fn(store, report_type, since=since):
             scanned += 1
             if str(r.get("requestId") or "") == request_id:
                 found = r
@@ -361,6 +366,90 @@ def wait_ready(store: dict, request_id: str, *, wait_min: int = DEFAULT_WAIT_MIN
             return "TIMEOUT", polls
 
 
+def fetch(store: dict, workflow: str, *, report_type: str = REPORT_TYPE, version: str = REPORT_VERSION,
+          body: dict | None = None, window: tuple = (None, None), note: str = "", same_note: bool = False,
+          queue: bool = False, wait_min: int = DEFAULT_WAIT_MIN, poll_secs: int = DEFAULT_POLL_SECS,
+          renew: bool = False) -> dict:
+    """输入:店铺 + 谁发起的 + 哪种报表(版本、请求体、数据范围、台账备注)
+    → 输出:{outcome, note, row_id, request_id, submitted_at, created, blob}。
+
+    `outcome`:ready(`blob` = 下载好的原件,台账停在 ready,写完库由调用方 mark_applied)/
+    quota(这小时的创建额度没了)/ timeout(留在台账,下回接着等)/ error。`created` = 是不是这一次新建的。
+    先看台账有没有没落定的,有就接着等,没有才「先落 pending 再 POST」。网络类异常**抛出**交店级补试;
+    补试进来先查台账,已建的接着等,不二次创建。
+    · `same_note`:只接着等备注一模一样的那一份(同一种报表要好几个日期时用,备注里写着日期);
+    · `queue`:创建额度每店每小时一份、所有类型共用。缺省没额度就放弃;给了就先睡到有额度再建;
+    · `renew`:在途的作废重建(改了请求形状时用)。
+    """
+    name = store["name"]
+    with db.pg_conn() as conn:
+        expire_stale(conn, name, report_type)
+        row = open_request(conn, name, report_type, note if same_note else None)
+        if row is not None and renew:
+            mark_error(conn, row["id"], f"superseded: renew=1,原 requestId={row['request_id']}")
+            logger.info("店铺 %s 台账在途报表 %s(%s)按 renew=1 作废,重新创建",
+                        name, row["request_id"], row["status"])
+            row = None
+    created = row is None
+    if created:
+        with db.pg_conn() as conn:
+            row = {"id": record_pending(conn, name, report_type, version, workflow, note=note),
+                   "request_id": None, "status": "pending", "submitted_at": None}
+    else:
+        logger.info("店铺 %s 台账有未落定报表 %s(%s),接着用,不重建", name, row["request_id"], row["status"])
+    row_id, request_id = row["id"], row["request_id"]
+
+    def result(outcome, note="", blob=None):
+        return {"outcome": outcome, "note": note, "row_id": row_id, "request_id": request_id,
+                "submitted_at": row["submitted_at"], "created": created, "blob": blob}
+
+    def failed(why):
+        with db.pg_conn() as conn:
+            mark_error(conn, row_id, why)
+
+    if not request_id:
+        # 先落 pending 再调接口(CLAUDE.md 安全红线);POST 不自动重试
+        try:
+            data = reports.create_report_request(store, report_type, version, body,
+                                                 data_start=window[0], data_end=window[1], wait=queue)
+        except reports.ReportQuotaError as e:
+            # 沃尔玛 429,或本地桶已记过这小时那一枚:本轮结局,不抛、不补试
+            # (2026-09-07 生产实见:抛出去进串行补试,在创建桶里睡 3595 秒)
+            failed(f"quota: {e}")
+            return result("quota", str(e))
+        except reports.ReportRequestError as e:
+            failed(f"create: {e.status}: {e}")
+            if e.status is not None and 400 <= e.status < 500:
+                # 请求形状被拒(415/400…):确定性错误,重试只会再被拒一次
+                return result("error", f"创建被沃尔玛拒绝({e.status},请求形状问题,重试无用):{e}")
+            raise                       # 5xx / 网络未达:交串行补试
+        except Exception as e:
+            # 网络类异常上抛给串行补试;补试进来若 POST 其实已到沃尔玛(响应丢了),
+            # requestId 我们不知道 —— 本地桶已记一枚,补试会得到 quota 结局;
+            # 台账那行转 error,下一小时(或明天)重建一份
+            failed(f"create: {e.__class__.__name__}: {e}")
+            raise
+        request_id = str(data["requestId"])
+        with db.pg_conn() as conn:
+            mark_submitted(conn, row_id, request_id)
+        logger.info("店铺 %s %s 报表已提交 requestId=%s(%s)", name, report_type, request_id, note)
+
+    if row["status"] in ("pending", "submitted"):
+        state, polls = wait_ready(store, request_id, report_type=report_type,
+                                  wait_min=wait_min, poll_secs=poll_secs)
+        if state == "ERROR":
+            failed("walmart: requestStatus=ERROR")
+            return result("error", "沃尔玛报表生成失败(ERROR),下次跑时重建")
+        if state == "TIMEOUT":
+            return result("timeout", f"等 {wait_min} 分钟未就绪(轮询 {polls} 次),"
+                                     f"requestId 留在台账,下轮接着等")
+        with db.pg_conn() as conn:
+            mark_ready(conn, row_id)
+
+    url, _exp = reports.get_download_url(store, request_id)
+    return result("ready", blob=reports.download_report(url, store["proxy"]))
+
+
 # ── 台账 ops.report_requests ─────────────────────────────────────────────────
 
 _SQL_OPEN = """
@@ -369,15 +458,16 @@ FROM ops.report_requests
 WHERE store = %s AND report_type = %s
   AND status = ANY(%s::text[])
   AND created_at > now() - make_interval(days => %s)
+  AND note IS NOT DISTINCT FROM coalesce(%s, note)
 ORDER BY created_at DESC LIMIT 1
 """
 
 
-def open_request(conn, store: str, report_type: str = REPORT_TYPE) -> dict | None:
-    """输入:连接 + 店铺 → 输出:本店最近一条未落定台账行(dict)或 None。"""
+def open_request(conn, store: str, report_type: str = REPORT_TYPE, note: str | None = None) -> dict | None:
+    """输入:连接 + 店铺 + 报表类型(+ 备注,给了就只要一模一样的)→ 输出:本店最近一条未落定台账行(dict)或 None。"""
     with conn.cursor() as cur:
         cur.execute(_SQL_OPEN, (store, report_type, list(IN_FLIGHT_STATUSES),
-                                RETENTION_DAYS))
+                                RETENTION_DAYS, note))
         row = cur.fetchone()
     if not row:
         return None

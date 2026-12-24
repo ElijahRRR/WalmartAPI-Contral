@@ -176,6 +176,18 @@ CREATE TABLE IF NOT EXISTS catalog.item_report_rows (
     PRIMARY KEY (store, sku)
 );
 
+-- ── 每个在架款的浏览量(2026-12-24 所有者要求:流量不好的也下架)────────────────
+-- 来自沃尔玛 LISTING_QUALITY 报表:一份 = 那家店全部在架款到 day 那天为止 30 天的浏览量。
+-- traffic_sync 每周拿两份(最近一天、往前 30 天),接起来是近 60 天;新的两天拿齐以后,旧的才删掉。
+-- views 空 = 报表里那一格是空白,不知道,**不当 0**。读者只有 store_review(「流量不好」那一类)。
+CREATE TABLE IF NOT EXISTS catalog.item_traffic (
+    store  text NOT NULL,
+    sku    text NOT NULL,
+    day    date NOT NULL,
+    views  integer,
+    PRIMARY KEY (store, day, sku)
+);
+
 -- ── 产品事件账本(2026-08-06 所有者需求:产品全生命周期追踪)────────────────
 -- 一个 SKU(=ASIN,业务约定贯通)一生的病历:何时上架/何时下架及官方原因/
 -- 何时提交删除/删除是否真生效/报了什么错。只追加永不改。
@@ -1456,12 +1468,12 @@ CREATE TABLE IF NOT EXISTS ops.store_kpi_daily (
 ALTER TABLE ops.store_kpi_daily ADD COLUMN IF NOT EXISTS hold_amount numeric;
 ALTER TABLE ops.store_kpi_daily ADD COLUMN IF NOT EXISTS hold_dates  text;
 
--- ── On-request 报表请求台账(2026-09-07,item_id_sync)────────────────────────
+-- ── On-request 报表请求台账(2026-09-07,item_id_sync;2026-12-24 起 traffic_sync)────
 -- 「先落台账再调接口」:POST /v3/reports/reportRequests 每店每种报表**每小时一次**
 -- (墨西哥站/1P 页原话;美国站未列;08-05 测试期 429 实证),requestId 不落库的话
 -- 一次崩溃/超时就丢掉一份 30 天内本可复用的报表,下次又吃一次创建配额。
 -- 状态:pending(行已写、POST 未确认)→ submitted(拿到 requestId,等生成)→
--- ready(沃尔玛 READY)→ applied(item_id 已写库,终态)| error(终态,note 记原因)。
+-- ready(沃尔玛 READY)→ applied(已写库,终态)| error(终态,note 记原因)。
 -- 崩溃恢复:下一轮先取本店最近一条未终态行接着等/接着下载,不重建;
 -- pending 无 requestId 超 15 分钟判 orphan、submitted 超 30 天判 expired(都转 error)。
 -- ⚠ 不复用后台(Seller Center)或 Scheduler 生成的报表(所有者定稿 2026-09-07):
@@ -1469,11 +1481,11 @@ ALTER TABLE ops.store_kpi_daily ADD COLUMN IF NOT EXISTS hold_dates  text;
 CREATE TABLE IF NOT EXISTS ops.report_requests (
     id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store            text NOT NULL,
-    report_type      text NOT NULL,          -- ITEM(将来别的报表类型也走这张表)
-    report_version   text NOT NULL,          -- v6
+    report_type      text NOT NULL,          -- ITEM / LISTING_QUALITY
+    report_version   text NOT NULL,          -- v6 / v1
     request_id       text,                   -- 沃尔玛 requestId(POST 成功后回填)
     status           text NOT NULL,          -- pending / submitted / ready / applied / error
-    workflow         text NOT NULL,          -- 谁发起的(item_id_sync)
+    workflow         text NOT NULL,          -- 谁发起的(item_id_sync / traffic_sync)
     submitted_at     timestamptz,
     ready_at         timestamptz,
     downloaded_at    timestamptz,

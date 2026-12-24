@@ -7,11 +7,15 @@
 
 **只取数与打分,不做业务判断**:占用怎么排除、批量怎么切、分给谁,
 全在调用方(见三条铁律第二条的同理:这里越界就会出现两套分配口径)。
+
+**过季的在硬闸这一步就拦下**(2026-12-24):现在再上架已经来不及卖的季节款(`season.too_late`)不打分、不分配。
+每周下架计划按同一条规则把过季的下掉(`store_review`),这里不拦的话,刚腾出来的位置又分给它们。
 """
 
 import logging
+from datetime import date
 
-from services import amz_source, product_score as ps
+from services import amz_source, product_score as ps, season
 
 logger = logging.getLogger("services.product_pool")
 
@@ -52,6 +56,15 @@ WHERE p.marketplace = 'US'
 # 拉回来再过滤则每次点名都付一遍全库分配的取数成本。追加在 WHERE 末尾,
 # 缺省路径(asins=None)的 SQL 逐字不变 —— 体检与全库分配看到的池子还是同一个。
 _POOL_ASIN_FILTER = "  AND p.asin = ANY(%(asins)s)\n"
+
+# 标题里可能是季节款的。另开一条,不往 _SQL_POOL 里加列;正则先在库里筛一遍,全库的标题不用都拉回来
+_SQL_SEASONAL = """
+SELECT p.asin, p.title, p.browse_node_chain,
+       (SELECT max(o.order_date) FROM orders.order_lines o WHERE o.asin = p.asin
+           AND o.order_date < %(as_of)s::timestamptz AND coalesce(o.sale_status, '') <> 'Cancelled')::date
+FROM catalog.products p
+WHERE p.marketplace = 'US' AND p.audit_status = 'approved' AND p.title ~* %(words)s
+"""
 
 # 窗口内销量与销售额:**按 asin 聚合**(A1.5 补的列,99.2% 行有值)。
 # asin IS NULL 的行进不了这个维度 —— 它们只在店×SKU 维度起作用。
@@ -112,7 +125,9 @@ WHERE delete_times > 0 OR unexplained_missing OR audit_reject_times > 0
 
 
 def load(conn, win: dict, asins: list | None = None) -> dict:
-    """输入:连接 + 销量窗口(+ 点名 ASIN 白名单)→ 输出:{pool, sales, gross, refund, risk, risk_err}。
+    """输入:连接 + 销量窗口(+ 点名 ASIN 白名单)→ 输出:{pool, season, sales, gross, refund, risk, risk_err}。
+
+    `season` = {ASIN: 赶不上哪一季},按窗口右端那天判。
 
     `product_risk` 读不到只降级(黑历史罚分全为 0)并把错误回传 —— 视图缺了
     不该拖垮整条分配链,但**必须让人看见**,否则"这批怎么没人扣分"查不出来。
@@ -128,6 +143,11 @@ def load(conn, win: dict, asins: list | None = None) -> dict:
         else:
             cur.execute(_SQL_POOL + _POOL_ASIN_FILTER, {"asins": list(asins)})
         pool = cur.fetchall()
+        cur.execute(_SQL_SEASONAL + ("" if asins is None else _POOL_ASIN_FILTER),
+                    {"words": season.MAYBE, "as_of": win["as_of"], "asins": None if asins is None else list(asins)})
+        today = date.fromisoformat(win["as_of"][:10])
+        late = {a: f"过季({off};现在上架已来不及)" for a, title, chain, last in cur.fetchall()
+                if (off := season.too_late(title, chain, today, last))}
         cur.execute(_SQL_SALES, win)
         rows = cur.fetchall()
         sales = {a: int(u) for a, u, _g in rows}
@@ -144,7 +164,7 @@ def load(conn, win: dict, asins: list | None = None) -> dict:
             risk, risk_err = {}, str(e).strip().splitlines()[0]
         else:
             risk_err = None
-    return {"pool": pool, "sales": sales, "gross": gross, "refund": refund,
+    return {"pool": pool, "season": late, "sales": sales, "gross": gross, "refund": refund,
             "risk": risk, "risk_err": risk_err}
 
 
@@ -189,7 +209,7 @@ def score_all(data: dict, gated_by_asin: dict | None = None) -> tuple[list, dict
         row = {"price": float(price) if price is not None else None,
                "shipping": float(shipping) if shipping is not None else None,
                "stock": stock, "stock_state": stock_state}
-        why = ps.gate(row, amz_source.MIN_INVENTORY, amz_source.IN_STOCK_QTY)
+        why = ps.gate(row, amz_source.MIN_INVENTORY, amz_source.IN_STOCK_QTY) or data.get("season", {}).get(asin)
         if why:
             k = why.split("(")[0]
             gated[k] = gated.get(k, 0) + 1

@@ -264,8 +264,9 @@ _RATE_BUCKETS: dict[str, tuple[int, float]] = {
     # On-request Reports 三桶(2026-09-07 按官方 Rate limiting 页登记、同日按生产实见改配;
     # 此前 status/download 共用一个 55/min 的桶 —— 官方各 20/hour,20 秒轮询一次
     # 必然 429,这就是 08-05「报表配额极低」实证的真相;创建报表的限额官方
-    # 美国站未列,墨西哥站/1P 页写「每种报表每小时一次」,08-05 测试期 429 实证)
-    "reports.create": (1, 3600.0),              # POST /v3/reports/reportRequests(每类型每小时一次)
+    # 美国站未列,墨西哥站/1P 页写「每种报表每小时一次」,08-05 测试期 429 实证)。
+    # 多留 1 分钟:记账在发请求以前,整一小时就再发,到沃尔玛那边可能还差几秒
+    "reports.create": (1, 3660.0),              # POST /v3/reports/reportRequests(每类型每小时一次)
     # ⚠ 列表 GET /v3/reports/reportRequests 官方表写 200/min,生产不是(2026-09-07 21:48
     # C021:连打 4 次第 4 次 429,X-Next-Replenishment-Time 在 142 秒后 —— 官方 Rate
     # limiting 页说桶按固定速率连续补令牌,200/min 的桶下枚 0.3 秒就到,142 秒只能是

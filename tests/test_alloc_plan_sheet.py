@@ -6,6 +6,7 @@
 """
 
 import contextlib
+import re
 
 import pytest
 
@@ -151,10 +152,32 @@ def test_pool_load_filters_in_sql_only_when_asins_are_named():
     product_pool.load(conn, win)
     sql, args = cur.calls[0]
     assert sql == product_pool._SQL_POOL and args is None     # 缺省路径逐字不变
-    product_pool.load(conn, win, asins=["B0AAAA0001", "B0BBBB0002"])
-    sql, args = cur.calls[4]
-    assert sql.endswith(product_pool._POOL_ASIN_FILTER)
-    assert "ANY(%(asins)s)" in sql and args == {"asins": ["B0AAAA0001", "B0BBBB0002"]}
+    asins = ["B0AAAA0001", "B0BBBB0002"]
+    cur.calls.clear()
+    product_pool.load(conn, win, asins=asins)
+    for sql, args in cur.calls[:2]:                           # 池口、季节款两条都只看点名的
+        assert sql.endswith(product_pool._POOL_ASIN_FILTER) and "ANY(%(asins)s)" in sql and args["asins"] == asins
+
+
+def test_goods_that_would_come_too_late_for_their_season_are_gated():
+    """现在再上已经来不及的季节款不打分、不分配,原因写清是哪一季;离过季还早的、常年卖的照常。"""
+    class Cur(_SqlCur):
+        def fetchall(self):
+            sql, args = self.calls[-1]
+            if sql.startswith(product_pool._SQL_POOL):
+                return [_raw(a, "acme") for a in ("B0AAAA0001", "B0BBBB0002", "B0CCCC0003")] + [_raw("B0DDDD0004", "acme", stock=2)]
+            if sql.startswith(product_pool._SQL_SEASONAL):
+                titles = {"B0AAAA0001": "Christmas Mug", "B0BBBB0002": "Valentine Mug", "B0DDDD0004": "Christmas Bowl"}
+                return [(a, t, None, None) for a, t in titles.items() if re.search(args["words"], t, re.I)]
+            return []
+    cur, why = Cur(), {}
+    conn = type("C", (), {"cursor": lambda self: cur, "rollback": lambda self: None})()
+    data = product_pool.load(conn, {"as_of": "2026-12-24 00:00:00+00", "days": 365})
+    scored, gated = product_pool.score_all(data, gated_by_asin=why)
+    assert [c["asin"] for c in scored] == ["B0BBBB0002", "B0CCCC0003"] and gated == {"过季": 1, "库存不足": 1}
+    assert why["B0AAAA0001"] == "过季(圣诞,12-20 过季,09-01 再开卖;现在上架已来不及)" and why["B0DDDD0004"].startswith("库存不足")
+    data = product_pool.load(conn, {"as_of": "2026-11-29 00:00:00+00", "days": 365})
+    assert data["season"] == {} and set(product_pool.load(conn, {"as_of": "2026-11-30", "days": 365})["season"]) == {"B0AAAA0001", "B0DDDD0004"}
 
 
 def test_score_all_reports_each_gated_asin_when_asked():

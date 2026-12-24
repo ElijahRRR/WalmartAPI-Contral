@@ -198,6 +198,18 @@ CREATE TABLE catalog.item_report_rows (
 ```
 
 ```sql
+-- 每个在架款的浏览量(2026-12-24 所有者要求:流量不好的也下架)
+-- 沃尔玛 LISTING_QUALITY 报表,一份 = 那家店全部在架款到 day 那天为止 30 天的浏览量。traffic_sync 每周拿两份
+-- (最近一天、往前 30 天),接起来是近 60 天;新的两天拿齐以后,旧的才删掉。
+CREATE TABLE catalog.item_traffic (
+    store text NOT NULL, sku text NOT NULL, day date NOT NULL,   -- PK (store, day, sku)
+    views integer                            -- 空 = 报表里那一格是空白,**不当 0**
+);
+-- 读写都在 services/item_traffic;读者只有 store_review(「流量不好」那一类)。
+-- **加表后须 `python cli.py db_init`**。
+```
+
+```sql
 -- 产品来源登记簿(2026-08-07 所有者定稿):每个上架产品登记"出身"
 -- sku=asin 只对 amz 搬运品成立;跟卖/自建/1688 各有身份。谁上架谁登记,
 -- 自动化按出身路由(源数据缺失驱动的破坏动作必须限定 source_type;
@@ -1148,15 +1160,19 @@ ingestionError 一行,字段级报错聚合的燃料)、只读聚合视图 `ops.
 实证),而报表要等 15–45 分钟 —— requestId 不落库的话一次崩溃/超时就丢掉一份 30 天内
 本可复用的报表,下一轮又吃一次创建额度。
 
+`traffic_sync`(2026-12-24)取浏览量也走这张表,和 `item_id_sync` 同一个 `services/item_reports.fetch`。
+它一家店要两份,哪一天的写在 `note`(`snapshotDate=…`),接着等的时候只认同一天的;下一份隔一小时才建
+(按本店最近一次创建的时刻排,不分报表类型)。
+
 ```sql
 CREATE TABLE ops.report_requests (
     id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store            text NOT NULL,
-    report_type      text NOT NULL,      -- ITEM(别的报表类型将来也走这张表)
-    report_version   text NOT NULL,      -- v6
+    report_type      text NOT NULL,      -- ITEM / LISTING_QUALITY
+    report_version   text NOT NULL,      -- v6 / v1
     request_id       text,               -- 沃尔玛 requestId(POST 成功后回填)
     status           text NOT NULL,      -- pending / submitted / ready / applied / error
-    workflow         text NOT NULL,      -- item_id_sync
+    workflow         text NOT NULL,      -- item_id_sync / traffic_sync
     submitted_at timestamptz, ready_at timestamptz, downloaded_at timestamptz, applied_at timestamptz,
     rows_total integer, rows_matched integer, rows_filled integer,
     rows_overwritten integer,            -- 已有值 ≠ 报表 → 报表为准(所有者定稿 2026-09-07)

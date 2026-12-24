@@ -33,7 +33,9 @@ class _Cur:
         self._r = []
 
     def execute(self, sql, args=None):
-        if "FROM catalog.products p" in sql:
+        if "browse_node_chain" in sql:          # 可能是季节款的那几款
+            self._r = []
+        elif "FROM catalog.products p" in sql:
             self._r = POOL
         elif "min(order_date)" in sql:          # 全历史(不进打分,只给报告)
             self._r = [("B0AAAA0001", 900, 8100.0, "2024-03-01", "2026-08-10")]

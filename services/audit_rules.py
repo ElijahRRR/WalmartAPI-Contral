@@ -1,6 +1,6 @@
 """审核规则引擎门面(批次 B:零 LLM 纯规则层;全案 docs/audit_migration_plan.md)。
 
-组装三块积木:audit_phase0(五硬一软的双输出)→ PT 解析(本文件,批次 B 版
+组装三块积木:audit_phase0(六硬一软的双输出)→ PT 解析(本文件,批次 B 版
 三级的前两级)→ audit_l2(只剩 R1 类目准入)→ audit_reason(类别映射)。
 
 PT 解析(架构 10.3 的批次 B 裁剪版,批次 C 接 LLM rerank 前只有两级):
@@ -148,6 +148,8 @@ _UNMAPPED_SENTINEL = audit_l1_llm.UNMAPPED_SENTINEL   # 单一出处
 #:     并一路落库、进飞书 G 列、进申诉口径;
 #:   · `AUDIT_PRODUCT_CLAIMS_POLICY` —— L0 的 Made in USA 硬拒(2026-09-03 C 批
 #:     自 L2 R10 迁入)自报的类别,同样直接落库进飞书;
+#:   · `AUDIT_PFAS_POLICY` —— L0 的 PFAS 类「不含」宣称硬拒(2026-12-22);
+#:   · `AUDIT_OFFENSIVE_POLICY` —— L0 的粗口字面硬拒(2026-12-22);
 #:   · `AUDIT_CONTENT_POLICIES` —— 内容族两页(2026-09-02 B2 补进本闸):回放
 #:     评估拿它当 CONTENT 反例的期望类别。**同样是写死的拼写**,漂了的表现是
 #:     "内容族那一类的类别准确率一夜归零",而没有任何东西会红。
@@ -155,6 +157,8 @@ _UNMAPPED_SENTINEL = audit_l1_llm.UNMAPPED_SENTINEL   # 单一出处
 RULE_POLICIES = ((resources.AUDIT_IP_POLICY, "AUDIT_IP_POLICY"),
                  (resources.AUDIT_PRODUCT_CLAIMS_POLICY,
                   "AUDIT_PRODUCT_CLAIMS_POLICY"),
+                 (resources.AUDIT_PFAS_POLICY, "AUDIT_PFAS_POLICY"),
+                 (resources.AUDIT_OFFENSIVE_POLICY, "AUDIT_OFFENSIVE_POLICY"),
                  *((n, "AUDIT_CONTENT_POLICIES")
                    for n in resources.AUDIT_CONTENT_POLICIES))
 
@@ -419,6 +423,7 @@ def resolve_pt(product, ctx: AuditContext) -> L1Info:
 
 def audit_one(product, ctx: AuditContext, conn=None, *,
               run_l3: bool = True, run_l4: bool = False,
+              l4_risk: bool = False,
               only_l0: bool = False) -> AuditOutcome | None:
     """输入:ProductInfo + 上下文(+连接与层开关)→ 输出:AuditOutcome;
     only_l0 且 Phase0 未命中时返回 **None**(见下)。
@@ -427,7 +432,8 @@ def audit_one(product, ctx: AuditContext, conn=None, *,
     conn=None 时退化为批次 B 形态(L1 第三级与 L3/L4 需要查库/调 LLM,全跳过,
     PT 解不出照旧 pending)——测试与离线路径复用。流转语义逐字迁自
     orchestrator.py:378-398:进 L3 条件 = l2 pass;L3 reject/pending 改判不动分;
-    L4 仅 outcome pass 且开关开,只认 reject(默认关,批复 #2)。
+    L4 仅 outcome pass 且开关开,只认 reject(默认关,批复 #2);`l4_risk=True` 时
+    只看 `audit_l4.needs_vision` 挑出来的那一部分,其余当没开(l4 槽位留空)。
     """
     p0 = audit_phase0.check(product, ctx)
     if only_l0 and not p0.blocked:
@@ -528,11 +534,12 @@ def audit_one(product, ctx: AuditContext, conn=None, *,
     # 且开关开;只认 reject;默认关(批复 #2),故障→pass 由 audit_l4 内保证
     if outcome.verdict == "pass" and run_l4 and conn is not None:
         from services import audit_l4
-        l4 = audit_l4.judge_l4(product, l1, l3=outcome.l3, conn=conn)
-        outcome.l4 = l4
-        if l4.verdict == "reject":
-            outcome.verdict = "reject"
-            outcome.stage_stopped_at = "L4"
+        if not l4_risk or audit_l4.needs_vision(l1, product):
+            l4 = audit_l4.judge_l4(product, l1, l3=outcome.l3, conn=conn)
+            outcome.l4 = l4
+            if l4.verdict == "reject":
+                outcome.verdict = "reject"
+                outcome.stage_stopped_at = "L4"
 
     if outcome.verdict == "reject":
         # 类别 = **查表**(2026-09-02 B1,规格 §3.5):硬拒规则在 detail 里自报,

@@ -37,6 +37,7 @@
                                                     # 的由紧随其后的 problem_scan 建删除建议
   python cli.py product_audit -p l3=off                    # 关 L3 语义层(省 LLM 配额)
   python cli.py product_audit -p l4=on                     # 开 L4 视觉(默认关,批复 #2)
+  python cli.py product_audit -p l4=risk                   # 只看容易在图上出事的约两成
   python cli.py product_audit -p from_sheet=1              # 上架表驱动:审真待审的 + 回填审核六列
   python cli.py product_audit -p from_sheet=1 -p force=1   # 同上,但审核结果为空的**一律重判**
                                                     # (库里已有结论的也重判,不是回填);
@@ -46,7 +47,7 @@
   python cli.py product_audit -p from_sheet=1 -p gap_wait=45   # 缺数据等采集最多 45 分钟
   python cli.py product_audit -p from_sheet=1 -p gap_wait=0    # 缺数据只推采集不等(采集侧病了时)
 
-链路(2026-09-03 C 批瘦身后):领 catalog.products 待审行 → L0(五条硬拒
+链路(2026-09-03 C 批瘦身后):领 catalog.products 待审行 → L0(六条硬拒
 短路 + 一条 0 分软证据「品牌黑名单扫文案」,软的不终止)→
 L1(实证→报错实证→哨兵→映射表→候选+rerank)→ L2(只剩 R1 类目准入)→
 [L3 语义 → L4 视觉] → 类别映射 → 落 audit.audit_runs/audit_hits;真跑才写
@@ -1667,6 +1668,7 @@ class Opts:
     only_l0: bool
     workers: int
     conn_note: str = ""       # 连接余量钳制的说明(_cap_by_connections 回填)
+    l4_risk: bool = False     # l4=risk:只看 audit_l4.needs_vision 挑出来的那部分
 
 
 def _parse_opts(params: dict) -> Opts:
@@ -1701,7 +1703,10 @@ def _parse_opts(params: dict) -> Opts:
                          "(它采用的是 audit_runs 里的历史结论)")
     # L3 默认开(旧仓 run_l3 默认 True);L4 默认关(批复 #2,显式 l4=on)
     run_l3 = str(params.get("l3", "")).strip().lower() != "off"
-    run_l4 = str(params.get("l4", "")).strip().lower() == "on"
+    l4 = str(params.get("l4", "")).strip().lower()
+    if l4 not in ("", "off", "on", "risk"):
+        raise ValueError(f"l4 只支持 on / risk / off(收到 {l4!r})")
+    run_l4, l4_risk = l4 in ("on", "risk"), l4 == "risk"
     # stages=L0:只跑 Phase0,纯查库零 LLM(所有者 2026-08-18)。
     # 命中 → 正常 reject 落库;未命中 → 不落结论不盖版本(见 audit_one)。
     # 值域先只放 L0 —— L1 起每一层都可能要 LLM,"指定到哪层"再扩时
@@ -1733,7 +1738,8 @@ def _parse_opts(params: dict) -> Opts:
                        "侧承受力定,不是本机核数)", want_workers, workers)
     return Opts(execute=execute, limit=limit, backfill=backfill,
                 adopt_only=adopt_only, run_l3=run_l3,
-                run_l4=run_l4, only_l0=only_l0, workers=workers)
+                run_l4=run_l4, only_l0=only_l0, workers=workers,
+                l4_risk=l4_risk)
 
 
 @dataclass
@@ -1771,7 +1777,7 @@ def _summary(opts: Opts, counts: Counts, stage_stats: dict, l1s: dict,
               f"{',补刷' if opts.backfill else ''}"
               f"{',只跑L0' if opts.only_l0 else ''}"
               f"{',L3关' if not opts.run_l3 and not opts.only_l0 else ''}"
-              f"{',L4开' if opts.run_l4 else ''}):"
+              f"{(',L4只看高风险' if opts.l4_risk else ',L4开') if opts.run_l4 else ''}):"
               f"候选 {counts.cand_n},判定 {judged}"
               f"(过 {counts.verdicts['pass']}/拒 {counts.verdicts['reject']}"
               f"/待定 {counts.verdicts['pending']})"]
@@ -2092,6 +2098,7 @@ def run(params: dict) -> str:
                 try:
                     return audit_rules.audit_one(product, ctx, c,
                                                  run_l3=run_l3, run_l4=run_l4,
+                                                 l4_risk=opts.l4_risk,
                                                  only_l0=only_l0)
                 finally:
                     pool.put(c)

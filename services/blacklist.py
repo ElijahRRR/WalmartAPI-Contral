@@ -218,7 +218,8 @@ def collect_brands(conn, items: list[dict]) -> dict:
     已处理。**品牌缺失的 ASIN 不标已处理**:产品中心还没这行或 brand 为空,
     等 product_ingest 补上后下一轮自然重试,标了就永远漏了。
     """
-    stats = {"brand_new": 0, "brand_known": 0, "no_brand": 0, "skipped": 0}
+    stats = {"brand_new": 0, "brand_known": 0, "no_brand": 0, "skipped": 0,
+             "gate_new": []}            # 本次新进否决闸的品牌名(拦的是它)
     # 去重键是 sku 不是 asin:切码后 sku 全局唯一 ⇒ 同一 ASIN 在两家店各收一次
     # 品牌(渠道表/闸门表都 DO NOTHING 幂等,只多一次查库);改成 asin 会改变
     # 存量三段式行的去重粒度,不在本批次范围(见 D-0b-3)。
@@ -268,6 +269,8 @@ def collect_brands(conn, items: list[dict]) -> dict:
             else:
                 stats["brand_known"] += 1
             cur.execute(_GATE_SQL, (brand.casefold(), brand, label))
+            if cur.rowcount:
+                stats["gate_new"].append(brand)
             cur.execute(_MARK_SQL, (BRAND_ASIN_SCOPE, sku,
                                     json.dumps({"brand": brand.casefold()},
                                                ensure_ascii=False)))

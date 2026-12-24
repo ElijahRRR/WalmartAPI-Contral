@@ -55,7 +55,7 @@ def vision(monkeypatch):
 
 def test_constants_pinned():
     assert audit_l4.L4_TEMPERATURE == 0.0        # 判定必须确定性
-    assert audit_l4.L4_MAX_TOKENS == 1024
+    assert audit_l4.L4_MAX_TOKENS == 2048        # 多了 visible_text,1024 会截断 JSON
     assert audit_l4.L4_MAX_IMAGES == 5
     assert llm_vision.IMG_DL_CONCURRENCY == 30
     assert llm_vision.IMG_DL_TIMEOUT == 8.0
@@ -178,7 +178,9 @@ def test_model_verdict_is_ignored_pass_to_reject(vision):
     assert out.verdict == "reject"
     hit = out.hits[0]
     assert (hit.stage, hit.rule_code, hit.penalty) == ("L4", "l4_vision_violation", -100)
-    assert list(hit.detail) == ["issues", "all_issues", "reasoning", "images_scanned",
+    # visible_text 随 2026-12-22 加的「先读字」一步落库:漏判时看得出是没读到还是没判
+    assert list(hit.detail) == ["issues", "all_issues", "reasoning", "visible_text",
+                                "images_scanned",
                                 "aggressive_offensive", "aggressive_escalated",
                                 "images_fetched", "images_total"]
     assert hit.detail["reasoning"] == "Mickey" and hit.detail["images_scanned"] == 1
@@ -236,7 +238,7 @@ def test_partial_download_continues_with_trace(monkeypatch, vision):
 def test_vision_call_params(vision):
     audit_l4.judge_l4(_product(), _l1(), images=["http://img/a.jpg"])
     call = vision["vision"][0]
-    assert call["temperature"] == 0.0 and call["max_tokens"] == 1024
+    assert call["temperature"] == 0.0 and call["max_tokens"] == 2048
     assert call["images"] == ["data:image/jpeg;base64,0"]
 
 

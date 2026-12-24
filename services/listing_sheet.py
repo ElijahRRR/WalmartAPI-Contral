@@ -52,8 +52,8 @@ Unknown 是 list_new 自己写的中间态,自愈是同一职责的收尾,不算
 与 是否上架/feedid 同一次写进表(见 `row_sku` / `write_sku_col`),运营不填。
 
 回执分类(旧 reconcile 实证,"四集合+优先级"):
-  优先级 SKU_LOCKED > 真SUCCESS(无码) > ASYNC(审核中假错误,绝不当失败
-  重发) > 失败;错误码尾部可能带 \\t 必须 strip(旧全 miss 事故)。
+  优先级 政策拒 > SKU_LOCKED > ASYNC(审核中假错误,绝不当失败重发) > 内容拒 >
+  真SUCCESS > 失败(唯一实现 `classify_receipt`);错误码尾部可能带 \\t 必须 strip(旧全 miss 事故)。
 """
 
 import logging
@@ -574,25 +574,43 @@ _NO_VERDICT_WHY = {
 }
 
 
-def classify_receipt(status: str, error_code: str) -> tuple[str, str]:
-    """输入:feed_items 的 (status, error_code) → 输出:(上架结果, 报错)。
+def classify_receipt(status: str, error_code: str,
+                     verdict: tuple[str, str, bool] | None = None
+                     ) -> tuple[str, str]:
+    """输入:feed_items 的 (status, error_code)(+ `feed_track.item_verdicts` 给的
+    归类)→ 输出:(上架结果, 报错)。
 
     两个返回值分别落「上架结果」与「报错」两列(后者 2026-09-02 表头重排前
     叫「上架失败理由」,只是改了表头名,语义没变)。
 
-    四集合+优先级(旧 reconcile 实证):SKU_LOCKED > 真SUCCESS > ASYNC >
-    失败;SUCCESS 可以同时带 ingestionErrors——必须先看码再看状态。
+    优先级:**政策拒 > SKU_LOCKED > ASYNC > 内容拒 > 真 SUCCESS > 失败**;
+    SUCCESS 可以同时带 ingestionErrors——必须先看码再看状态。
+    ⚠ 政策拒排最前(2026-12-22):同一条回执里政策拒常与别的报错并存,让
+    SKU_LOCKED / ASYNC 先认走就等于"这个产品沃尔玛说不许卖,我们还在排队重上"。
+    判据是归类引擎读全部报错得出的 `verdict`,**不是错误码**(沃尔玛对同一条
+    政策每次给不同的码);`WALMART_ERR_PROHIBITED` 三个码只兜归类没给出政策 /
+    内容结论的行(没有明细的老行、带警告的成功)。
+    「审查中」只看首条的码:同一回执另有字段缺失时要靠重提才修得好,停在
+    ASYNC_PENDING 就再没人领它。
     """
     code = (error_code or "").strip()       # 尾部 \t 实证
+    channel, cat, permanent = verdict or ("", "", False)
+    if permanent:
+        # 沃尔玛明说这个产品不许卖:不进 FAILED 重试通道 —— 重发也永远是拒,
+        # 偶尔放进去一次也会第二天被下架(2026-11 木质门牌第三次提交实证)
+        return "PROHIBITED", code
     if code == resources.WALMART_ERR_SKU_LOCKED:
         return "SKU_LOCKED", code           # sku_locked_heal:RETIRE→24h→重上
     if code in resources.WALMART_ERR_ASYNC_REVIEW:
         return "ASYNC_PENDING", ""          # 审核中假错误,绝不当失败重发
-    if code in resources.WALMART_ERR_PROHIBITED:
-        # 政策违禁(旧系统 O 列的第五类,2026-08-12 抢救接线):永远不能上架,
-        # 不进 FAILED 重试通道——重发也永远是拒,白烧 UPC 与配额
+    if code in resources.WALMART_ERR_PROHIBITED and channel not in (
+            "policy", "content_ai"):
+        # 旧系统抢救接线的三个政策违禁码(2026-08-12)。归类读过正文、给了结论的
+        # 以结论为准:同一个码底下也有「类目选错」,上架表写永不重试而黑名单
+        # 不收,本店停了、别的店照上
         return "PROHIBITED", code
-    if code in resources.WALMART_ERR_CONTENT:
+    if code in resources.WALMART_ERR_CONTENT or (
+            cat == "CONTENT" and status == "failed"):
         # 内容标准拒(2026-08-19):文案图片取自亚马逊原文,原样重发必然
         # 同拒,还触发/延长 QARTH 审查。不自动重试;人工改文案后清「上架结果」列
         # 可重回通道(语义与 PROHIBITED 的"永不"有别)
@@ -771,6 +789,8 @@ def heal_unknown(execute: bool = True) -> str | None:
                     "WHERE status = 'claimed' AND asin = ANY(%s)",
                     (list(set(asins)),))
         claimed = {(s, a): u for s, a, u in cur.fetchall()}
+    verdicts = feed_track.item_verdicts(
+        [(rec[0], k[1]) for k, rec in receipts.items()])
 
     ranges = []
     n_yes = n_no = n_locked = n_stay = 0
@@ -783,7 +803,7 @@ def heal_unknown(execute: bool = True) -> str | None:
         rec = receipts.get(key)
         if rec and rec[1] in ("success", "failed", "missing"):
             fid, st, code, desc = rec
-            o, p = classify_receipt(st, code)
+            o, p = classify_receipt(st, code, verdicts.get((fid, sku)))
             if p and desc:
                 p = f"{p} | {desc}"[:900]
             if o == "SKU_LOCKED":
@@ -799,11 +819,15 @@ def heal_unknown(execute: bool = True) -> str | None:
                     upc_release.append(claimed[pkey])
                 n_no += 1
                 continue
-            if o == "PROHIBITED":
-                # 政策违禁:是否上架=No 但 上架结果=PROHIBITED 让 list_new 永不再领
+            if o in ("PROHIBITED", "CONTENT_REJECTED"):
+                # 是否上架=No,但「上架结果」留着终态词,list_new 不再领。
+                # CONTENT_REJECTED 此前没有分支,会一路落到最下面写成「已上架」
+                # 并把 UPC 标成已用
                 ranges += _ranges(rn, _RECEIPT_CLEAR_FIELDS, [[
                     "No", "", r["list_date"],
-                    "自愈:政策违禁,永不重试", o, p, today]])
+                    ("自愈:政策违禁,永不重试" if o == "PROHIBITED"
+                     else "自愈:内容标准拒,人工改文案后清「上架结果」再上"),
+                    o, p, today]])
                 if pkey in claimed:
                     upc_release.append(claimed[pkey])
                 n_no += 1
@@ -893,6 +917,8 @@ def sync_from_ledger(execute: bool = True) -> str | None:
         return None
     today = datetime.now(kpi.CN_TZ).strftime("%Y-%m-%d")
     updates, cache = [], {}
+    verdicts = feed_track.item_verdicts(
+        [(r["feed_id"], row_sku(r)) for r in pollable])
     descs: dict[str, dict[str, str]] = {}
     codes: dict[str, dict[str, set]] = {}
     # [(店铺, 该行 SKU)] → 正交弃码(码与 UPC 一起换,决策 B)。第二元必须
@@ -908,7 +934,7 @@ def sync_from_ledger(execute: bool = True) -> str | None:
         st = cache[fid].get(sku)
         if st is None or st[0] == "submitted":
             continue
-        o, p = classify_receipt(st[0], st[1])
+        o, p = classify_receipt(st[0], st[1], verdicts.get((fid, sku)))
         # 报错列写「码 + 人话」:光有 EXT_DATA_ERROR_507165… 这种数字码没法修
         desc = descs.get(fid, {}).get(sku)
         if p and desc:

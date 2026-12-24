@@ -260,7 +260,7 @@ def _feed_section(rows: list[tuple], policy_names, limit: int,
            f"(不同 code/field/文本 {len(rows)} 种)",
            "  通道分布:" + "  ".join(f"{k}×{v}" for k, v in chan.most_common())]
     if codes:
-        out.append("  政策族(field ∈ "
+        out.append("  政策族(处罚句 / 违禁码 / field ∈ "
                    + "/".join(sorted(resources.WALMART_ERR_FIELD_POLICY))
                    + " 且 status=failed)逐条归类:"
                    + "  ".join(f"{k}×{v}" for k, v in codes.most_common()))

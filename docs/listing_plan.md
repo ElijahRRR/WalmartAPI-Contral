@@ -341,8 +341,16 @@ UPC 撞库(运气问题,重试自愈)。所有者判断"上架这块复杂、先
       删除史,product_risk 只是查询档案 + unexplained_missing 报警);
       **失败反哺拦截闭环**(所有者 2026-08-12):上架回执命中三违禁码 →
       自动入 asin_blacklist B=禁售(feed_track 收口,幂等)→ 黑名单闸
-      上架前拦截,同一产品不再烧 UPC/配额;其余 DATA_ERROR 只入事件
-      不入黑名单(可修复类,入了会误杀重上架——与"防呆不看删除史"同源);
+      上架前拦截,同一产品不再烧 UPC/配额;
+      ⚠ **2026-12-22 换判据**(所有者:「上架被沃尔玛拒绝时,沃尔玛会给出具体
+      理由(等同于在线产品的报错原因),经过相关分类进入产品事件后是可以及时
+      拦截掉的」):不再认三个写死的错误码(沃尔玛对同一条政策每次给不同的码),
+      改为该 SKU **全部**报错过 `error_taxonomy.classify_feed_errors` → 理由明确的
+      写 `problem_categorized` 事件(detail 带 `feed_id`)→ 够格永久拉黑的进
+      asin_blacklist、IP/品牌类收品牌 → 上架表终态 PROHIBITED,不再重提
+      (`feed_track.record_rejects` 一处)。字段校验 / UPC 撞库 / 审查中照旧只入
+      `list_feed_failed` 事件,不拉黑;改码回执与整 feed 拒收不参与。存量补账 =
+      `feed_reject_backfill`;
       **入库/审核两类事件未接**(等二期审核服务,见 docs/backlog.md 第三节)
 
 ### L3 自愈链(依赖 L2)——**暂缓**(所有者定稿 2026-08-07:暂时不用做,以后需要了再做)

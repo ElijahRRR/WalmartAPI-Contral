@@ -123,6 +123,8 @@ slow_hash 一变、库里 approved 翻回 pending,表上仍是 pass,审核不领
 | 3 | 文案自述专利 | `phase0_patent_claim` | -100 | 正则 | "patented / 专利保护"等;漆皮(patent leather)豁免 |
 | **4** | **Made in USA 声明**(C 批自 L2 R10 迁入) | `phase0_made_in_usa` | **-100** | 正则 | 扫**标题 + 全部五点 + 长描述**;`not made in` 否定式排除;`usa` 必须独立成词 |
 | 5 | 品牌黑名单 | `phase0_brand_blacklist` | -100 | `catalog.brand_blacklist` | `brand` 字段**精确等值**(不是子串) |
+| **6** | **PFAS 类「不含」宣称**(2026-12-22) | `phase0_pfas_claim` | **-100** | `services/pfas_claims` | 官方第 27 节逐字禁 "PFAS-Free / PFOA-Free / PFOS-Free / PTFE-Free or other similar claim" **这句话本身**,与商品是什么无关。扫**标题 + 全部五点 + 全部长描述**,认宣称句式不认裸词(生料带、"Removes PFAS"、"not PFAS-free" 不命中;说水不含的 "drinking water free of PFAS" 照拦)。在架的品命中照样判拒、当天进删除(所有者 2026-12-24)。同一判据在上架侧再把两道:源文案(`list_new._gate_by_row`)与一致化之后的整份载荷(LLM 会自己编 "PFAS-free",审核时还不存在) |
+| **7** | **粗口**(2026-12-22) | `phase0_profanity` | **-100** | `services/profanity` | 四个词族的明写、打码、省字母(`Sh*t`、`FCK`)。拆字、谐音、只留首字母(`F-Caw-F`、`F This S`)与 bitch 这类有正经词义的不认,交 L3 看整句。扫**标题 + 全部五点 + 全部长描述**;书与影音类目跳过(`_MEDIA_TOPS`,政策对它们有豁免)。政策原文允许打码写法,**实际照样成批下架**(规格 §8.15 末尾的表),所以一起拦。在架命中同第 6 条 |
 | **软** | **品牌黑名单扫文案**(C 批自 L2 R4 迁入) | `phase0_brand_mention` | **0** | `catalog.brand_blacklist`(Aho-Corasick) | **只扫 `title`**(2026-09-03 `c.2026-09-03.4` 收窄,原来是 title + 全部五点 + 长描述):词表 4.2 万条里混着 corner / life / wooden 这类通用词,扫描述等于把送进 L3 的品牌词清单(**≤10 个**)灌满噪声,真正长在品牌位上的词反而挤不进去。代价:只在描述/五点里出现的品牌从此不进证据。⚠ 商标符号那条**不动**(照旧 title + 五点前 5 + 描述前 1000 字符),两条规则的扫描面故意不同;命中后手动查词边界;自品牌**精确等值**豁免;同一品牌只报第一次 |
 
 规则 5 与软规则是**同一份数据的两种判法**(所有者定稿 §10:黑名单能力只在
@@ -139,6 +141,7 @@ L0 一处实现、一份数据):`brand` 字段等值 = 硬拒;文案里提到 = 
 每条硬拒规则在 `hit.detail["category"]` 里**自报类别**(2026-09-02 B1,§7.2):
 黑名单三码 = `内部黑名单`(类目那条若行内 `walmart_policy` 能对到政策表则用
 该政策)、商标符号 / 专利自述 / 品牌黑名单 = `Intellectual Property`、
+PFAS 类「不含」宣称 = `PFAS Chemicals`、粗口 = `Offensive Content`、
 Made in USA = `Product claims`(官方第 29 节的 Made in the USA 专段;
 旧 R10 写死的 `Made in USA claims` 是自造名,政策表里没有那一行)。
 
@@ -254,7 +257,7 @@ R1 共用一道闸:**上游已判死**(任一 L1 hit `penalty<0`,如出版物硬
 | R3 类目需证书(硬/软) | `cat_requires_cert_hard` / `_soft` | **删**。本 PT 的 `requirements` 一行随产品进 L3(§5.2,B1 已落地),由 LLM 判"这个**具体产品**要不要这张证" |
 | R4 品牌黑名单扫文案 | `title_desc_blacklist` | **迁 L0** 软证据 `phase0_brand_mention`(§2) |
 | R5 USPTO 在效商标 | `trademark_live` | **删**。默认关、覆盖率 2.6 万/1400 万;`_R5_SQL` / `load_nice_mapping` / `refdata/audit/pt_nice_class.yaml` 一并删,`registry/db.uspto_conn` 留着等"按新流程重建" |
-| R7 促销宣称 | `content_promotional` | **删**。判据属沃尔玛 Content Standards,官方全文 2026-09-02 已整段进 L3 前缀 |
+| R7 促销宣称 | `content_promotional` | **删**。判据属沃尔玛 Content Standards,官方全文 2026-09-02 已整段进 L3 前缀。⚠ 那两页管的是文案怎么写,2026-12-22 起提示词写明不作 D 类依据:促销词不会单独让商品被拒 |
 | R8 敏感/严格合规 | `walmart_strict_sensitive` | **删**。Offensive Content 政策全文(第 25 节)+ 武器族已进政策表 |
 | R10 Made in USA | `made_in_usa_claim` | **迁 L0** 硬拒 `phase0_made_in_usa`(§2) |
 | `_infer_walmart_policy` 四张字面量表 | — | **删**。政策名是全链唯一键,只许规则自报或 L3 输出,不许由类目/PT 名/认证词推断(§7.1 零推断) |
@@ -365,7 +368,7 @@ R3 是分两步走完的,记在这里是因为**它是"代码判确定性、语�
 
 | 段 | 内容 | 来源 |
 |---|---|---|
-| S1 | 指令:判据只认末尾原文、`policy` 逐字抄枚举、`detail` 的写法、品牌证据怎么判、本 PT 准入要求怎么判、严格 JSON | 代码字面量(`_S1`) |
+| S1 | 指令:判据只认末尾原文、先定本体再判五类命中(A 品类 / B 特征 / C 缺证判的是本体,D 判写的话与印的字,规格 §8.15;E 判拿别人的名字或形象当卖点,§8.16)、`policy` 逐字抄枚举、`detail` 的写法、品牌证据怎么判、本 PT 准入要求怎么判、严格 JSON | 代码字面量(`_S1`) |
 | S2 | 候选类别清单 | `SELECT category_en … ORDER BY category_en` + `registry.resources.AUDIT_NONPOLICY_CATEGORIES` + `none` |
 | S3 | 分隔段(自称的篇数 = S4 实际渲染出的篇数) | 代码字面量(`_S3`) |
 | S4 | **44 篇官方英文全文**,每篇 `## 类别名` + 喂入版正文 | `SELECT id, category_en, full_policy … WHERE full_policy IS NOT NULL ORDER BY id`,经 `services/policy_feed.render_feed_text` 渲染 |
@@ -382,7 +385,7 @@ R3 是分两步走完的,记在这里是因为**它是"代码判确定性、语�
   不加锁就是每个线程各渲染一遍 44 篇全文)。
 - **篇数按真正渲染出来的段数填**,不是政策表行数,也不能数 `## ` ——
   官方正文自己带 `## Overview` 一类小标题(实测 251 个),数出来的是假数。
-- 体量:S1+S3 约 2.6K 字符,S4 约 21 万字符 ⇒ 整段 system prompt ≈ 6 万 token。
+- 体量:S1+S3 约 12.5K 字符(`c.2026-12-24.1`),S4 约 21 万字符 ⇒ 整段 system prompt ≈ 6 万 token。
 
 **prompt 前缀缓存契约**:messages 恒为 `[system, user]`,system prompt 对**同一轮
 的所有产品**逐字节相同,进程内只构造一次。任何把产品信息拼进 system 的写法都会
@@ -507,7 +510,12 @@ pending **不写 llm_cache**。
 ## 6. L4 —— 视觉审核(LLM 多图,默认关)
 
 **只对当前 verdict 仍为 pass 的产品跑**,且**只能把 pass 翻成 reject**
-(它根本不对 reject 产品运行)。开关:`-p l4=on`。
+(它根本不对 reject 产品运行)。开关:`-p l4=on`(全看)/ `-p l4=risk`(2026-12-22:只看
+`audit_l4.needs_vision` 挑中的 —— 类目可印图案,或标题在暗示;在架品约两成)。其他取值报错。
+
+判八类:大牌标志、®/™ 角标、影视动漫角色、球队学校、名人、冒犯内容、外观撞款、图上露出的
+违禁用途(`prohibited_use`)。模型先把商品上印的字抄进 `visible_text`(判拒时随命中明细留存,
+拿来查误判是不是读错了字;放行的不留)。
 
 图片来源:主源 `catalog.products.slow -> 'images'`(采集契约 v1 里 slow 是顶层必填段,
 product_ingest 落进来;首图=主图);主源无图才回落最新一条含图快照的
@@ -554,12 +562,14 @@ pass → 类别 NULL;pending → 类别 NULL(待定原因写在**具体内容**�
 | `phase0_lark_blacklist_amazon_cat` / `phase0_forbidden_category` | 黑名单行的 `walmart_policy` 能 `policy_names.resolve` 到政策表 → 该政策;否则 `内部黑名单` |
 | `phase0_brand_blacklist` / `phase0_trademark_symbol` / `phase0_patent_claim` | `Intellectual Property` |
 | `phase0_made_in_usa`(C 批自 L2 R10 迁入) | `Product claims` |
+| `phase0_pfas_claim`(2026-12-22) | `PFAS Chemicals` |
+| `phase0_profanity`(2026-12-22) | `Offensive Content` |
 | `publication_pt_forbidden`(L1) | `类目准入` |
 | `cat_access_blocked` / `cat_zh_blocked`(L2 R1) | `类目准入` |
 | L3 reject | LLM 输出的 `policy`(解析层已对枚举校验) |
 
-规则代码里写死的政策名只有两个(`registry.resources.AUDIT_IP_POLICY` 与
-`AUDIT_PRODUCT_CLAIMS_POLICY`;回放评估另有 `AUDIT_CONTENT_POLICIES` 两条走
+规则代码里写死的政策名只有四个(`registry.resources.AUDIT_IP_POLICY`、
+`AUDIT_PRODUCT_CLAIMS_POLICY`、`AUDIT_PFAS_POLICY` 与 `AUDIT_OFFENSIVE_POLICY`;回放评估另有 `AUDIT_CONTENT_POLICIES` 两条走
 同一道闸),`audit_rules.load_context` 装配时对表解析一次:解析不到、或与表内
 拼写不同,**启动即 RuntimeError**(表改名而代码没跟上时,静默的后果是那几条
 硬拒一直往库里写一个表里不存在的类别名,而三处口径对不上都不会红)。
@@ -583,6 +593,8 @@ Products,这是什么意思」)。
 > | 规则 | 现状 |
 > |---|---|
 > | `l4_vision_violation`(L4 视觉,-100) | 拒了但没类别。**§二 的类别表没有它**:"图上有什么"映到哪条政策要所有者裁决,**不许替它编一个**;L4 默认关(`-p l4=on` 才跑),面很小 |
+>
+> ⚠ `-p l4=risk` 一开,这个缺口的面就不小了:先定映射再长期开。
 >
 > 已消化:`cat_requires_cert_hard`(R3 硬拒)整条删除、`made_in_usa_claim`
 > (R10)迁进 L0 并自报 `Product claims`。
@@ -673,8 +685,9 @@ L3 的 system prompt**(§5.1),由 LLM 拿产品正文与原文条款逐条核对
 不再由 L2 的 `_infer_walmart_policy` 用类目关键词推一个政策标签当上下文
 (那张表已于 2026-09-03 C 批随 R3/R5/R7/R8 一起删除)。
 
-**代码里现在只写死两个政策名**:`Intellectual Property`(品牌/商标/专利三条
-硬拒 + L3 品牌翻拒)与 `Product claims`(L0 的 Made in USA)。两个都在装配期
+**代码里现在只写死三个政策名**:`Intellectual Property`(品牌/商标/专利三条
+硬拒 + L3 品牌翻拒)、`Product claims`(L0 的 Made in USA)、`PFAS Chemicals`
+(L0 的 PFAS 类「不含」宣称)与 `Offensive Content`(L0 的粗口)。四个都在装配期
 对表(§7.2),其余一律来自政策表实时集合或 LLM 的结构化输出。
 
 ---
@@ -722,7 +735,7 @@ python cli.py audit_why -p asins=B0XXXXXXXX
 瘦身后的链路:
 
 ```
-L0  库黑名单精确拦截(卖家/ASIN/亚马逊类目/品牌)+ 商标符号 + 专利自述 + Made in USA → 硬拒即终止
+L0  库黑名单精确拦截(卖家/ASIN/亚马逊类目/品牌)+ 商标符号 + 专利自述 + Made in USA + PFAS 类「不含」宣称 + 粗口 → 硬拒即终止
     + 品牌黑名单文案扫描 → 0 分证据,不终止
 L1  定 PT(是什么;LLM 只在候选 rerank 出场)
 L2  = R1 白名单准入(能不能;代码查表,确定性)

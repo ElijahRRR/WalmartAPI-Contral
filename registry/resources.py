@@ -341,7 +341,9 @@ BLACKLIST_LABEL_ORDER = (
 
 # feed 报错的政策族锚:field 稳定、error_code 一次性(生产实证:Offensive 171 次
 # 散在 35 个互不相同的码上)。QARTH/OFFER/sku 等多义 field 不入此集合。
-WALMART_ERR_FIELD_POLICY = frozenset({"Defects Platform", "RNA"})
+# `RNA Post Publish` 是 2026-12-22 用一个月的真实回执重放补上的:196 条全是政策 / 知产拒,
+# 不登记时「知产或品牌疑虑」那 15 条会漏(正文写的是 removed,不是 prohibited)。
+WALMART_ERR_FIELD_POLICY = frozenset({"Defects Platform", "RNA", "RNA Post Publish"})
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1050,7 +1052,46 @@ def llm_price_tier(dt) -> str:
 # 2026-09-02 提版两次(政策表官方同步 v1 + 第三步 B1 批),2026-09-03 第三步
 # C 批 + 人工验收回改提示词各提一次,验收跑完补修品牌段、再按所有者反馈
 # 调品牌判定顺序与 L0 扫描面,各提一次。提版即触发 mode=stale 版本重审。
-AUDIT_RULES_VERSION = "c.2026-09-03.6"
+AUDIT_RULES_VERSION = "c.2026-12-24.1"
+# c.2026-12-24.1  **L3 的 D 类放开「给体重大的人用」这种说法**(所有者批准上架文案清洗,
+#                 `services/listing_copy`)。只改 `audit_l3._S1` 一条:`chair for heavy
+#                 people` 从「算」改成「不算」—— 上架时这句会被改成 big and tall,改字
+#                 就能卖;拿体型打趣、贬低人的照旧算。固定考卷里 6 条同类题的答案一并改,
+#                 回放考卷时不再查考卷自己的 ASIN 黑名单记录(查了就全停在 L0)。
+# c.2026-12-22.3  **拿 1,235 件真实违规逐件归因的结果改审核**(规格 §8.16)。四处:
+#                 ① L0 加第 7 条硬拒 `phase0_profanity`:四个词族的明写、打码、省字母
+#                 (`services/profanity`;拆字、谐音、只留首字母归 L3);书与影音类目
+#                 跳过;
+#                 ② `audit_l3._S1` 加 E 类「拿别人的名字或形象当卖点」(片名、歌手、
+#                 球队、只写主角名或台词),给了不算的几种(适配、泛称、同形词);
+#                 ③ `_S1` 改 A/B/D:A 类自加免责不改变本体、只说 restricted 没写条件的不算;
+#                 B 类战术装具与儿童年龄段写明两头;D 类撤掉「打码可放行」「俗语可
+#                 放行」对强脏字的豁免,补体型调侃、打人打趣、含蓄性暗示、枪形与血手印;
+#                 ④ `audit_l4` 提示词重写判据:粗口与手势、反对政治人物、角色按「认不
+#                 认得出」判、本体与道具分开、新增第 8 类 `prohibited_use`,并先抄
+#                 图上的字(`visible_text`);输出上限 1024 → 2048。
+#                 L3 system prompt 变了,旧 llm_cache 全部不命中,首轮按全价计费。
+#                 L4 仍默认关;`-p l4=risk` 只看 `audit_l4.needs_vision` 挑中的。
+# c.2026-12-22.2  **L3 提示词加 D 类:写的话、印的字本身违禁**(所有者拍板,规格 §8.15)。
+#                 A/B/C 判的都是商品本体,而有一批政策禁的是内容(粗口、辱骂、治病
+#                 宣称、仇恨符号):木质门牌 B0D8HZNG29 本体合规、牌面印粗口,L3 放行,
+#                 沃尔玛以 Offensive Content 下架。(放行的原因是读提示词推断的,没用
+#                 生产模型重放证实。)只动 `audit_l3._S1`:
+#                 ①「先定本体」一节加 D 类这个出口;② 新增 D 类一节(两样都拿得出
+#                 才拒,带八道刹车,刹车只管 D 类);③ C 类补一句「写的是内容怎么写才
+#                 可以的,不归 C 类」;④ 输出里 detail 可标 D、product_is 带上印字、
+#                 policy_quote 允许「父句 + 子项」。规则代码与词表没动。
+#                 部落名(Aztec / Navajo 等)**当花纹名用也拒**:所有者同日定的口径。
+#                 ⚠ D 类判拒与 A/B/C 一样,**在架的品会建删除建议**;每天 13:00 的
+#                 在架扫描只跑 L0,所以存量不会一次性清,只在被重审到时才判。
+#                 **缓存**:system prompt 变了,L3 旧缓存不再命中;重审到哪件付哪件。
+# c.2026-12-22.1  **L0 加一条硬拒:PFAS 类「不含」宣称**(`phase0_pfas_claim`,
+#                 判据 `services/pfas_claims`)。政策 27 号页 Prohibited 列逐字禁的是
+#                 "PFAS-Free / PFOA-Free / PFOS-Free / PTFE-Free or other similar
+#                 claim" 这句话本身,与商品是什么无关,L3 的判法(先定本体再套政策)
+#                 判不出来。排在硬规则最后:别的理由先认走。
+#                 在架的品命中照样判拒、当天进删除(所有者 2026-12-24)。
+#                 **缓存**:system prompt 与 L3 输入一字未动,LLM 缓存不受影响。
 # c.2026-09-03.5  **修品牌误伤:命中的是「词」,不是「品牌」**(所有者点破,
 #                 规格 §八.9)。`.4` 之后回放实测**正例误伤 4.0% > 旧链 2.8%**,
 #                 底线不达标;逐条看全是品牌翻拒,而且多数是**别人名字里碰巧
@@ -1332,6 +1373,18 @@ AUDIT_IP_POLICY = "Intellectual Property"
 # `Made in USA claims` 是**自造名**,政策表里没有这一行,拿它当类别落库就是
 # 全链唯一键上多出一个谁也 join 不上的串。同 AUDIT_IP_POLICY 一道装配期对表。
 AUDIT_PRODUCT_CLAIMS_POLICY = "Product claims"
+
+# PFAS 类「不含」宣称硬拒(2026-12-22)判的政策类别:官方第 27 节
+# (`refdata/policy_pages/en/27-pfas-chemicals.md`)。同上一道装配期对表。
+AUDIT_PFAS_POLICY = "PFAS Chemicals"
+
+# 粗口字面硬拒(2026-12-22,`services/profanity`)判的政策类别:官方第 25 节
+# (`refdata/policy_pages/en/25-offensive-content.md`)。同上一道装配期对表。
+AUDIT_OFFENSIVE_POLICY = "Offensive Content"
+
+# 固定考卷(`audit_replay -p set=labeled`):逐件看过图文、写明原因的真实下架品
+# + 同期在架没出过事的对照品。文件在 `refdata/audit/`,表头见 audit_replay
+AUDIT_LABELED_SET = "labeled_2026q4.tsv"
 
 # 内容族两页(2026-09-02 A 批随政策表进库,id 43/44)。沃尔玛下架原因里的
 # CONTENT 码(`content policy` / `authenticity claims` / 图片不合标准)指的

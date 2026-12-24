@@ -197,6 +197,9 @@ GROUP BY store, sku
 # ⚠ 先 DISTINCT ON 取每个 (店, SKU) 最近一条的 detail,**再**算签名(2026-09-26 全仓慢查询
 #   排查):此前对全部历史归类事件逐条拆 atoms 再挑最新,账本越长越慢(沙箱 200 万事件
 #   3.2 秒 → 0.8 秒,结果逐行相同)。
+# ⚠ 只看**在线报错**那一类归类事件(detail 没有 feed_id):上架回执也写同名事件
+#   (services/feed_track.record_rejects),拿它当"上次归类"的话,上架被拒过、后来又
+#   上去再被下架的品,第二次的在线报错会因为"码没变"而不入账。
 _SQL_LAST_CAT = """
 SELECT store, sku,
        coalesce((SELECT string_agg(DISTINCT x->>'code', ',' ORDER BY x->>'code')
@@ -207,13 +210,14 @@ SELECT store, sku,
 FROM (
     SELECT DISTINCT ON (store, sku) store, sku, detail FROM (
         SELECT e.store, e.sku, e.detail, e.occurred_at
-        FROM catalog.product_events e WHERE e.event = %(ev)s::text
+        FROM catalog.product_events e
+        WHERE e.event = %(ev)s::text AND e.detail->>'feed_id' IS NULL
         UNION ALL
         SELECT a.store, a.sku, e.detail, e.occurred_at
         FROM catalog.sku_aliases a
         JOIN catalog.product_events e
           ON e.store = a.store AND e.sku = a.alias_sku
-        WHERE e.event = %(ev)s::text
+        WHERE e.event = %(ev)s::text AND e.detail->>'feed_id' IS NULL
     ) t
     ORDER BY store, sku, occurred_at DESC
 ) last
@@ -345,11 +349,11 @@ def plan(items, inflight, stubborn=frozenset(),
         it["category"], it["cat_name"] = res.code, res.name
         it["unlisted_term"] = res.unlisted_term
         it["policy_name"] = res.policy_name
-        it["atoms"] = [{"code": c, "policy_name": pn, "text": t}
-                       for c, pn, t in res.atoms]
+        it["event_detail"] = error_taxonomy.event_detail(res, it["reasons"])
+        it["atoms"] = it["event_detail"]["atoms"]
         it["cat_sig"] = ",".join(sorted({c for c, _ in res.atom_codes}))
         it["unknown"] = list(res.unknown)
-        it["recoverable"] = error_taxonomy.is_recoverable_only(res)
+        it["recoverable"] = it["event_detail"]["recoverable"]
         if res.unknown:
             n["unknown"] += 1
         if it["recoverable"]:
@@ -525,10 +529,8 @@ def _record_categories(conn, items: list[dict], last_cat: dict) -> int:
          #   截断属于展示层,不属于账本(同 services/blacklist 头注的考古结论)。
          # atoms / recoverable(2026-09-10):逐原子 (码/政策名/原文) 与走向,
          #   读侧不必再拆原文重判;_SQL_LAST_CAT 拿 atoms 的码集合当签名。
-         "detail": {"category": it["category"], "name": it["cat_name"],
-                    "reason": it["reasons"] or None,
-                    "atoms": it["atoms"],
-                    "recoverable": it["recoverable"]}}
+         #   形状唯一出处 `error_taxonomy.event_detail`(上架回执那条也写它)。
+         "detail": it["event_detail"]}
         for it in fresh])
     return len(fresh)
 

@@ -146,12 +146,13 @@ def audit_seed_file(name: str) -> Path:
     """输入:审核规则种子文件名 → 输出:refdata/audit/ 下的绝对路径
     (进 git 的只读参考资料,批次 A 迁入)。
 
-    ⚠ **当前零消费方**(2026-09-03 C 批起):三份种子 yaml 随各自的规则依次
+    消费方只有一处:`audit_replay -p set=labeled` 的固定考卷(2026-12-22)。
+    审核规则自己不读这里 —— 2026-09-03 C 批起三份种子 yaml 随各自的规则依次
     下线 —— forbidden_categories_zh_seller.yaml(2026-08-20,13 条 L1
     excluded + 18 条 R2 禁售大类,与 R1 类目准入白名单讲同一件事)、
     nrtl_small_parts.yaml(2026-08-21 随 R3 收敛)、pt_nice_class.yaml
-    (2026-09-03 随 R5 USPTO 商标整条删除)。目录里只剩
-    `l3_keywords.yaml`,它是**参考资料**、代码从不加载(见该文件头注)。
+    (2026-09-03 随 R5 USPTO 商标整条删除)。同目录的
+    `l3_keywords.yaml` 是**参考资料**、代码从不加载(见该文件头注)。
 
     函数保留:审核规则代码取 refdata/audit 下的文件一律经此函数
     (铁律 3:路径不散落在 services),下一份种子文件照走这里。

@@ -74,7 +74,8 @@ def test_it_does_not_even_import_the_writing_channels():
     # audit_store 只准用来渲染"具体内容"那一格,不准落库
     assert "audit_store.conclusion_detail(" in src
     assert "write_conclusion" not in src and "persist_run" not in src
-    assert "run_l4=False" in src            # L4 默认关(批复 #2)
+    assert "run_l4=bool(l4)" in src         # L4 默认关(批复 #2),`-p l4=` 才开
+    assert ar._parse_params({}).l4 == ""
 
 
 def test_the_docstring_discloses_the_llm_cache_write():
@@ -925,13 +926,19 @@ def test_content_family_names_are_guarded_against_the_policy_table():
     assert resources.AUDIT_IP_POLICY in names
     # 2026-09-03 C 批:L0 的 Made in USA 也自报一个写死的政策名,同一道闸
     assert resources.AUDIT_PRODUCT_CLAIMS_POLICY in names
+    assert resources.AUDIT_PFAS_POLICY in names      # 2026-12-22 PFAS 宣称硬拒
+    assert resources.AUDIT_OFFENSIVE_POLICY in names     # 2026-12-22 粗口硬拒
     ok = frozenset({resources.AUDIT_IP_POLICY,
+                    resources.AUDIT_OFFENSIVE_POLICY,
                     resources.AUDIT_PRODUCT_CLAIMS_POLICY,
+                    resources.AUDIT_PFAS_POLICY,
                     *resources.AUDIT_CONTENT_POLICIES})
     ru.check_rule_policies(ok)                       # 对得上:不抛
     # 43 那一页在表里被改成了别的拼写 → 装配即炸,并点名该改哪个常量
     drifted = frozenset({resources.AUDIT_IP_POLICY,
+                         resources.AUDIT_OFFENSIVE_POLICY,
                          resources.AUDIT_PRODUCT_CLAIMS_POLICY,
+                         resources.AUDIT_PFAS_POLICY,
                          "Content standards overview (renamed)",
                          resources.AUDIT_CONTENT_POLICIES[1]})
     with pytest.raises(RuntimeError, match="AUDIT_CONTENT_POLICIES"):
@@ -1182,3 +1189,23 @@ def test_正例口径诊断_dry_run里也要有():
     assert "一条正例都没入选" not in "\n".join(full)
     # 没开天数闸(老 tag 重放)时整段不出,别加噪声
     assert ar.pos_scope_lines({"scanned": 5}) == []
+
+
+def test_固定考卷不查ASIN黑名单_否则考的是记忆不是判据():
+    """考卷里的商品大多已被拉黑:违规的会全算拦住,「改字能卖」的会全算误拒。"""
+    from services.audit_rules import AuditContext
+    ctx = AuditContext(phase0_sellers=frozenset({"S1"}), pt_meta={}, brand_blacklist={},
+                       phase0_asins=frozenset({"B0EXAM0001", "B0OTHER001"}),
+                       brand_mention_automaton=None)
+    got, n = ar.without_asin_memory(ctx, ["B0EXAM0001", "B0EXAM0002"])
+    assert n == 1 and got.phase0_asins == {"B0OTHER001"}
+    assert ctx.phase0_asins == {"B0EXAM0001", "B0OTHER001"}     # 原来那份不动
+    assert got.phase0_sellers == {"S1"}
+
+
+def test_考卷里改字能卖的都是该放行_且编号对得上产品表():
+    path = paths.audit_seed_file(resources.AUDIT_LABELED_SET)
+    with open(path, encoding="utf-8", newline="") as f:
+        rows = [r for r in ar.csv.DictReader(f, delimiter="\t") if r["group"] == "改字能卖"]
+    assert rows and all(r["expected"] == "pass" and not r["policy"] for r in rows)
+    assert all(len(r["asin"]) == 10 for r in rows)              # 订货号查不到产品,等于没考

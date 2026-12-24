@@ -18,8 +18,8 @@ from datetime import datetime, timezone
 
 from api import feeds
 from registry import db, resources
-from services import blacklist, product_events, runlock, store_retry, \
-    stores as stores_svc
+from services import blacklist, error_taxonomy, product_events, runlock, \
+    store_retry, stores as stores_svc
 
 logger = logging.getLogger("services.feed_track")
 
@@ -364,6 +364,20 @@ def receipt_blocked(conn, codes, store: str | None = None
 IN_FLIGHT_SQL = ("{t}.status = 'submitted' AND EXISTS (SELECT 1 FROM ops.feed_log l"
                  " WHERE l.feed_id = {t}.feed_id AND l.status IN ('pending', 'submitted'))")
 
+#: 整 feed 被拒收(feed 级 ERROR、零逐条明细)时 raw_status 记的字样
+FEED_REFUSED = "ERROR(整 feed 拒收)"
+#: 「这行是整 feed 拒收」的 SQL 判据(f = ops.feed_items):一条 feed 级报错摊给了
+#: 全 feed 每个 SKU,拿它归类等于一句话把几百个品一起永久拉黑。
+#: ⚠ raw_status 列 2026-09-25 才有,之前的行是 NULL:那批看 feed_log —— 整条失败
+#: (feedStatus=ERROR)的一律当拒收,分不清就不拿来拉黑
+FEED_REFUSED_SQL = (
+    f"(coalesce(f.raw_status, '') = '{FEED_REFUSED}' OR (f.raw_status IS NULL"
+    " AND EXISTS (SELECT 1 FROM ops.feed_log l"
+    " WHERE l.feed_id = f.feed_id AND l.status = 'failed')))")
+
+#: `poll_feed` 返回的 head 里多带的一个键:这条 feed 里政策拒的摘要(没有则缺键)
+REJECT_NOTE = "_reject_note"
+
 #: 明细里查无的 SKU 落账时 raw_status 记的字样(沃尔玛没给这一条,不是某个枚举值)
 _ABSENT = "明细缺席"
 
@@ -465,7 +479,8 @@ def poll_feed(store: dict, feed_id: str, *, age_h: float | None = None,
         # itemDetails 为空 ⇒ 回查预写的 SKU 列表逐个打 FEED_ERROR」),重写时丢了。
         # **有逐条明细的 ERROR feed 行为一字不变**:那种 feed 的真相在明细里。
         # 官方:「ERROR The feed failed as a whole. No items were processed.」
-        if not results and head.get("feedStatus") == "ERROR" and meta:
+        feed_level = not results and head.get("feedStatus") == "ERROR" and bool(meta)
+        if feed_level:
             head_errs = ingestion_errors(head)
             head_code = str(head_errs[0].get("code")
                             or head_errs[0].get("type") or "") if head_errs else ""
@@ -475,7 +490,7 @@ def poll_feed(store: dict, feed_id: str, *, age_h: float | None = None,
             for sku in meta:
                 results[sku] = ("failed", head_code)
                 descs[sku] = head_desc
-                raws[sku] = "ERROR(整 feed 拒收)"
+                raws[sku] = FEED_REFUSED
                 all_errs[sku] = head_errs
             logger.warning("feed %s 整条被拒(feedStatus=ERROR,itemsReceived=%s,"
                            "零明细):台账 %d 个 SKU 全部落 failed,回执 %s | %s",
@@ -496,8 +511,14 @@ def poll_feed(store: dict, feed_id: str, *, age_h: float | None = None,
             (st, code or None, descs.get(sku) or None, raws.get(sku) or None,
              settled_by[sku], feed_id, sku)
             for sku, (st, code) in land.items()])
-        # 报错明细同步落账(标准动作,不是排障时才拉;幂等)
-        _save_errors(cur, feed_id, store["name"], all_errs, meta)
+        fresh = {sku: v for sku, v in land.items()
+                 if sku in meta and meta[sku][2] == "submitted"}
+        # 报错明细同步落账(标准动作,不是排障时才拉;幂等)。**只写本轮刚落定的**:
+        # 在途也可能带报错(审查中),先写进去会占住 seq 0、把后来真正的拒绝理由
+        # 挡在外面 —— 黑名单(吃实时报错)说禁售,上架表(读这张表)说普通失败
+        _save_errors(cur, feed_id, store["name"],
+                     {s: e for s, e in all_errs.items()
+                      if s in fresh or (s in land and s not in meta)}, meta)
         # 台账里有、明细里查无:汇总终态 ⇒ missing;到期而汇总没收工 ⇒ overdue
         absent_status = "missing" if terminal else "overdue"
         cur.execute(_ABSENT_SQL.format(status=absent_status, by=by_head),
@@ -507,52 +528,36 @@ def poll_feed(store: dict, feed_id: str, *, age_h: float | None = None,
         # 删除的最终真相由 catalog_sync 观测核验)。
         # 入账白名单(所有者定稿 2026-08-07):改价/改库存/改标题/清库存等
         # 维护回执不进病历,流水已在 ops.feed_items——receipt_in_ledger 收口
-        fresh = {sku: v for sku, v in land.items()
-                 if sku in meta and meta[sku][2] == "submitted"}
         product_events.record_many(conn, [
             {"sku": sku, "store": store["name"],
              "event": f"{product_events.feed_kind(meta[sku][1])}_feed_{st}",
              "source": meta[sku][0] or "feed_poll",
-             "error_code": code or None, "detail": {"feed_id": feed_id}}
+             "error_code": code or None,
+             # 失败回执把沃尔玛的原话一起落账(2026-12-22):只有错误码的话,
+             # 查这个品「当时为什么被拒」得拿 feed_id 去翻 ops.feed_item_errors
+             "detail": ({"feed_id": feed_id, "reason": descs[sku]}
+                        if st == "failed" and descs.get(sku)
+                        else {"feed_id": feed_id})}
             for sku, (st, code) in fresh.items()
             if st in ("success", "failed")
             and product_events.receipt_in_ledger(
                 product_events.feed_kind(meta[sku][1]), meta[sku][0])])
-        # 违禁回执自动进 ASIN 黑名单(所有者 2026-08-12:上架失败事件要能
-        # 反哺"上架前拦截")。三违禁码 = 沃尔玛官方判定的政策违禁
-        # (Military/Law Enforcement、Firearm Accessories、General Prohibited),
-        # 2026-09-03 换轨后归新码 **POLICY**(旧码是 B=禁售;两者都在
-        # PERMANENT 里,拦截行为一字不变,变的只是码名统一到新表)。
-        # DO NOTHING 幂等 —— list_new/match_listing 的黑名单闸下次自动拦,
-        # 同一产品不再烧 UPC 与配额。
-        # 只收 kind=list(MP_ITEM)。⚠ **「sku=asin 约定」已随切码作废**:黑名单键
-        # 由 blacklist.record_asins 经登记簿按 (店,sku) 反查 —— 本函数只负责把
-        # store + sku 原样递过去,**不许在这里自己解 ASIN**(那就是第二份规则,
-        # conventions §六)。跟卖走 MP_ITEM_MATCH ⇒ kind=match ⇒ 天然不进这个桶,
-        # 其行内终态由跟卖表 F/J 列承担。
-        # ⚠ **改码失败不是政策违禁,不得反哺黑名单**(SKU 改造批次 3,O8):
-        # 形态 B 下 sku_migrate 走 MP_ITEM ⇒ kind=list ⇒ 正好命中这段反哺。
-        # 一次改码被拒若碰巧带上违禁码,会把一个**正在正常销售**的 ASIN 永久
-        # 拉黑(record_asins 是 PERMANENT),list_new/match_listing 的黑名单闸
-        # 下一轮就开始拦,而没有任何摘要会说是改码干的。既有工作流名一个都不
-        # 叫 sku_migrate ⇒ 改码前逐字节零行为变化。meta[sku][0] 是提交来源工作流。
-        # 只取本轮才落定的(fresh):终态残留的 feed 到期前每轮重读,上一轮已入
-        # 黑名单的不必每轮再报一遍「命中违禁」
-        prohibited = [
-            {"store": store["name"], "sku": sku, "category": "POLICY",
-             "reasons": f"上架回执违禁 {(code or '').strip()}|"
-                        f"{(descs.get(sku) or '')[:150]}"}
-            for sku, (st, code) in fresh.items()
-            if st == "failed"
-            and product_events.feed_kind(meta[sku][1]) == "list"
-            and meta[sku][0] != "sku_migrate"
-            and (code or "").strip() in resources.WALMART_ERR_PROHIBITED]
-        if prohibited:
-            n_bl = blacklist.record_asins(conn, prohibited, src="feed")
-            logger.warning("上架回执命中政策违禁 %d 个,新入 ASIN 黑名单 %d 个"
-                           "(POLICY=违反禁售政策,上架前拦截自此生效):%s",
-                           len(prohibited), n_bl,
-                           ",".join(p["sku"] for p in prohibited[:10]))
+        # 上架被拒的理由 = 在线产品的报错原因:归类 → 产品事件 → 黑名单
+        # (所有者 2026-08-12「上架失败事件要能反哺上架前拦截」;2026-12-22 换判据)。
+        # 只取本轮才落定的(fresh):终态残留的 feed 到期前每轮重读,上一轮已入账的
+        # 不必每轮再报一遍。
+        # ⚠ **整 feed 拒收不算**(feed_level):那是一条报错摊给了全 feed 每个 SKU,
+        # 拿它归类等于一句话把几百个品一起永久拉黑。原文上面那条 warning 已点名
+        rejects = [] if feed_level else [
+            {"store": store["name"], "sku": sku, "feed_id": feed_id,
+             "errs": all_errs.get(sku) or []}
+            for sku, (st, _code) in fresh.items()
+            if st == "failed" and is_listing(meta[sku][1], meta[sku][0])]
+        note, named, _brands = record_rejects(conn, rejects)
+        if note:
+            logger.warning("feed %s %s:%s", feed_id, note,
+                           ",".join(it["sku"] for it in named[:10]))
+            head = {**head, REJECT_NOTE: note}      # poll_all 摘要点名用
         if not execute:
             conn.rollback()         # 空跑:判据照算,台账一行不留
     if n_absent:
@@ -579,6 +584,95 @@ def poll_feed(store: dict, feed_id: str, *, age_h: float | None = None,
             feeds.mark_feed_done(feed_id, head.get("feedStatus") == "PROCESSED"
                                  or not terminal)
     return head, out
+
+
+def is_listing(feed_type: str, workflow: str | None) -> bool:
+    """输入:feedType + 提交来源工作流 → 输出:这条回执算不算「上架被拒」。
+
+    只收 kind=list(MP_ITEM)。跟卖走 MP_ITEM_MATCH ⇒ kind=match ⇒ 不进:跟卖行
+    没有 amz 侧身份,行内终态由跟卖表承担。
+    ⚠ **改码(sku_migrate)必须排除**(SKU 改造批次 3,O8):形态 B 下它也走
+    MP_ITEM,一次改码被拒若碰巧带上政策原句,会把一个**正在正常销售**的 ASIN
+    永久拉黑,而没有任何摘要会说是改码干的。
+    """
+    return (product_events.feed_kind(feed_type) == "list"
+            and (workflow or "") != "sku_migrate")
+
+
+def record_rejects(conn, rejects: list[dict]
+                   ) -> tuple[str, list[dict], list[str]]:
+    """输入:连接 + 上架被拒的行 [{store, sku, feed_id, errs, occurred_at?}]
+    (errs = 该 SKU 的全部 ingestionError)→ 输出:(摘要一句, 政策 / 内容类被拒的
+    item, 本次新进品牌黑名单的品牌)。
+
+    **上架被拒与在线报错走同一条路**(所有者 2026-12-22:「上架被沃尔玛拒绝时,
+    沃尔玛会给出具体理由(等同于在线产品的报错原因),经过相关分类进入产品事件后
+    是可以及时拦截掉的」):
+      ① 归类:`error_taxonomy.classify_feed_errors`(与 problem_scan 同一套码);
+      ② 落 `problem_categorized` 事件,形状同 problem_scan(`event_detail`),
+         多一个 `feed_id`(也是"这是上架回执、不是在线报错"的标记);
+      ③ 够格永久拉黑的进 ASIN 黑名单,IP / 品牌类顺带收品牌 —— 两个函数都是
+         在线那条链用的那两个,入选判据不在这里另写。
+    于是同店不再重提、别的店也拦得住(list_new 的黑名单闸读的是 PG,当场生效)。
+
+    ⚠ 此前认的是 `WALMART_ERR_PROHIBITED` 三个写死的错误码,而沃尔玛对同一条
+    政策每次给不同的码 ⇒ 除那三个以外的政策拒全部当成普通失败重试。2026-11
+    实证:木质门牌(Offensive Content)11-06、11-08 两次被明确拒绝,第三次仍提交。
+    ⚠ 字段校验 / UPC 撞库 / 审查中 不归这里:它们不说明这个产品不能卖。
+    `occurred_at` 只给历史回填(`feed_reject_backfill`)用,实时链路不传。
+    """
+    items: list[dict] = []
+    for r in rejects:
+        _channel, res = error_taxonomy.classify_feed_errors(r["errs"], "failed")
+        if res is None:
+            continue
+        # 理由只收归类用到的那几条:同一回执里的字段校验报错不是"被拒的理由",
+        # 混进来会让黑名单的 reason 读着像另一回事(全部报错在 ops.feed_item_errors)
+        # 正文为空(旧系统那三个码常这样)时至少留下错误码
+        reason = ("; ".join(tx for _c, _p, tx in res.atoms if tx)
+                  or ",".join(sorted({str(e.get("code") or "").strip()
+                                      for e in r["errs"]} - {""})))
+        items.append({"store": r["store"], "sku": r["sku"], "feed_id": r["feed_id"],
+                      "category": res.code, "unlisted_term": res.unlisted_term,
+                      "reasons": reason, "policy_name": res.policy_name,
+                      "occurred_at": r.get("occurred_at"), "unknown": res.unknown,
+                      "event_detail": {**error_taxonomy.event_detail(res, reason),
+                                       "feed_id": r["feed_id"]}})
+    if not items:
+        return "", [], []
+    product_events.record_many(conn, [
+        {"sku": it["sku"], "store": it["store"],
+         "event": product_events.PROBLEM_CATEGORIZED, "source": "feed_poll",
+         "detail": it["event_detail"], "occurred_at": it["occurred_at"]}
+        for it in items])
+    n_bl = blacklist.record_asins(conn, items, src="feed")
+    brands = blacklist.collect_brands(conn, items)
+    # 引擎的契约是「没认出来的原文不吞,调用方必须告警」(classify_reasons):
+    # 判据补不上,这类政策拒就一直照普通失败重试
+    unknown = [it for it in items if it["category"] == "OTHER"
+               and not error_taxonomy.is_permanent("OTHER", it["unlisted_term"])]
+    by: dict[str, int] = {}
+    for it in items:
+        if it in unknown:
+            continue
+        k = it["policy_name"] or resources.ERROR_CATEGORY_CODES[it["category"]]
+        by[k] = by.get(k, 0) + 1
+    parts = []
+    if by:
+        parts.append(f"上架被拒且理由明确 {sum(by.values())} 个("
+                     + ",".join(f"{k}×{n}" for k, n in
+                                sorted(by.items(), key=lambda kv: (-kv[1], kv[0])))
+                     + f"),已进产品事件;新入 ASIN 黑名单 {n_bl} 个、"
+                       f"品牌黑名单 {len(brands['gate_new'])} 个"
+                     + (f"({'、'.join(brands['gate_new'][:10])})"
+                        if brands["gate_new"] else ""))
+    if unknown:
+        texts = sorted({x for it in unknown for x in it["unknown"] or [it["reasons"]]})
+        logger.warning("上架政策拒里有判据不认识的措辞(去 error_taxonomy 补判据):%s",
+                       " | ".join(texts))
+        parts.append(f"沃尔玛拒绝理由未识别 {len(unknown)} 个(照普通失败重试,"
+                     f"措辞样本:{texts[0][:90]})")
+    return ";".join(parts), items, brands["gate_new"]
 
 
 def settle_unreadable(feed_id: str, cls: str, why: str, *,
@@ -868,6 +962,8 @@ def poll_all(stores_by_name: dict, execute: bool = True,
             for st in ("missing", "overdue", "unrecognized"):
                 if cnt.get(st):
                     parts += f",{RESULT_TEXT[st]} {cnt[st]}"
+            if head.get(REJECT_NOTE):
+                parts += f";⚠ {head[REJECT_NOTE]}"
             if terminal and not (cnt.get("overdue") or cnt.get("unrecognized")):
                 rec.update(state="settled", detail=f"已落定 {fs},{parts}")
             else:
@@ -1034,6 +1130,45 @@ def item_codes(feed_id: str) -> dict[str, set[str]]:
                     "WHERE feed_id = %s AND code IS NOT NULL", (feed_id,))
         for sku, code in cur.fetchall():
             out.setdefault(sku, set()).add(code.strip())
+    return out
+
+
+_VERDICT_SQL = f"""
+SELECT f.feed_id, f.sku, f.status, e.code, e.field, e.description
+FROM ops.feed_items f
+JOIN unnest(%s::text[], %s::text[]) AS t(feed_id, sku)
+  ON f.feed_id = t.feed_id AND f.sku = t.sku
+JOIN ops.feed_item_errors e ON e.feed_id = f.feed_id AND e.sku = f.sku
+WHERE NOT {FEED_REFUSED_SQL}
+ORDER BY f.feed_id, f.sku, e.seq
+"""
+
+
+def item_verdicts(pairs) -> dict[tuple[str, str], tuple[str, str, bool]]:
+    """输入:[(feed_id, SKU)] → 输出:{(feed_id, SKU): (通道, 归类码, 够不够格永久拉黑)}。
+
+    给上架表的回执投影用(`listing_sheet.classify_receipt`):政策拒与普通失败在
+    `ops.feed_items.error_code` 上分不开,要读 `ops.feed_item_errors` 的全部报错。
+    判据与落黑名单那条(`record_rejects`)是同一个函数,两处不会各说各的。
+    没有报错明细的、整 feed 拒收的(一条报错摊给全 feed)不出现,调用方按旧口径看码。
+    """
+    want = sorted({(f, s) for f, s in pairs if f and s})
+    if not want:
+        return {}
+    errs: dict[tuple[str, str], list[dict]] = {}
+    status: dict[tuple[str, str], str] = {}
+    with db.pg_conn() as conn, conn.cursor() as cur:
+        cur.execute(_VERDICT_SQL, ([f for f, _ in want], [s for _, s in want]))
+        for fid, sku, st, code, field, desc in cur.fetchall():
+            status[(fid, sku)] = st
+            errs.setdefault((fid, sku), []).append(
+                {"code": code, "field": field, "description": desc})
+    out = {}
+    for key, es in errs.items():
+        channel, res = error_taxonomy.classify_feed_errors(es, status[key])
+        out[key] = (channel, res.code if res else "",
+                    bool(res) and error_taxonomy.is_permanent(
+                        res.code, res.unlisted_term))
     return out
 
 

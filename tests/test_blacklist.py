@@ -177,7 +177,8 @@ def test_collect_brands_skips_processed_asins():
     """已处理 ASIN 跳过(历史 2,609 个已导入 ops.dedupe)——否则重复采。"""
     conn = _Conn(processed={"B0OLD"}, brands={"B0OLD": "Nike"})
     st = bl.collect_brands(conn, [_it("B0OLD", "BRAND")])
-    assert st == {"brand_new": 0, "brand_known": 0, "no_brand": 0, "skipped": 1}
+    assert st == {"brand_new": 0, "brand_known": 0, "no_brand": 0, "skipped": 1,
+                  "gate_new": []}
     assert conn.channel_rows == {} and conn.brand_rows == {} and conn.marked == []
 
 
@@ -325,7 +326,7 @@ def test_日常进口也盖新码章():
     assert row[9] == resources.ERROR_TAXONOMY_VERSION          # 盖当前版本章
     assert row[10] == "scan"                                   # 缺省进口 = problem_scan
     # 上架回执那条进口要自报身份
-    assert 'record_asins(conn, prohibited, src="feed")' in inspect.getsource(feed_track)
+    assert 'record_asins(conn, items, src="feed")' in inspect.getsource(feed_track)
     # SQL 列名与参数个数对齐(错位会把版本号写进 src_sku 之类,静默)
     cols = bl._ASIN_SQL.split("(", 1)[1].split(")", 1)[0].replace("\n", " ").split(",")
     assert len(cols) == bl._ASIN_SQL.count("%s") == 11

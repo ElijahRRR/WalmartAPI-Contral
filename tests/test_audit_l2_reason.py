@@ -477,6 +477,8 @@ def test_promotional_and_sensitive_words_are_judged_by_the_official_text_now():
     """R7/R8 的判据(#1 / best seller / premium quality / 冒犯性内容)属沃尔玛
     **Content Standards** 与 **Offensive Content**,官方全文 2026-09-02 已整段
     进 L3 前缀 —— 代码里那两份手工词表是第二份判据,C 批删。
+    (2026-12-22 起 L3 写明:冒犯性内容按 D 类判;内容标准两页管的是文案写法,
+    不作 D 类的依据。)
 
     先补后删的顺序不能反(§10:先换喂,后删 R7/R8)。
     """

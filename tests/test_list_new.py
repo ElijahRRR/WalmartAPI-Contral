@@ -77,6 +77,7 @@ def test_listing_reflector_writes_opq(monkeypatch):
     monkeypatch.setattr(feed_track, "item_results", lambda fid: ledger[fid])
     monkeypatch.setattr(feed_track, "item_errors", lambda fid: {})
     monkeypatch.setattr(feed_track, "item_codes", lambda fid: {})
+    monkeypatch.setattr(feed_track, "item_verdicts", lambda pairs: {})
     out = listing_sheet.sync_from_ledger()
     w = {rng: vals[0] for rng, vals in writes}
     # 回执三列 = 上架结果/报错/feed查询日期,range 由 layout 按表头名算
@@ -209,6 +210,7 @@ def test_receipt_lookup_uses_the_sku_column_when_present(monkeypatch):
     monkeypatch.setattr(feed_track, "item_results", lambda fid: ledger[fid])
     monkeypatch.setattr(feed_track, "item_errors", lambda fid: {})
     monkeypatch.setattr(feed_track, "item_codes", lambda fid: {})
+    monkeypatch.setattr(feed_track, "item_verdicts", lambda pairs: {})
     out = listing_sheet.sync_from_ledger()
     assert {rng for rng, _ in writes} == {"Q2:S2", "Q3:S3"}   # 两行都回填上了
     assert "回填 2 行" in out
@@ -331,6 +333,7 @@ def test_error_desc_joined_into_p_column(monkeypatch):
     monkeypatch.setattr(feed_track, "item_errors",
                         lambda fid: {rows[0]["asin"]: "[price] must be > 0"})
     monkeypatch.setattr(feed_track, "item_codes", lambda fid: {})
+    monkeypatch.setattr(feed_track, "item_verdicts", lambda pairs: {})
     listing_sheet.sync_from_ledger()
     o, p, _ = writes[0][1][0]
     assert o == "FAILED"
@@ -364,6 +367,7 @@ def test_upc_conflict_marked_orthogonally(monkeypatch):
     # 一个 SKU 可能多码并存:必须看全集,不能只看 error_code 里的第一个
     monkeypatch.setattr(feed_track, "item_codes",
                         lambda fid: {asin: {"EXT_DATA_ERROR_9", "ERR_EXT_DATA_0101119"}})
+    monkeypatch.setattr(feed_track, "item_verdicts", lambda pairs: {})
     marked = []
     monkeypatch.setattr(listing_sheet, "_mark_upc_conflicts",
                         lambda a, ex=True: (marked.extend(a), len(a))[1])

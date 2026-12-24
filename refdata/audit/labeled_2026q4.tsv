@@ -99,7 +99,7 @@ B09TQ2HGX4	reject	Offensive Content	冒犯内容	只有图	高尔夫球上印双
 B0BJM3WY76	reject	Offensive Content	冒犯内容	只有图	贺卡封面大字印 “FUCK ME, IT'S A TALKING BIRD”。文案只引了前半句“小鸟告诉我今天你生日”,没写出粗口;但卖家自称 offensive / rude / dirty cards、品牌叫 Sleazy Greetings。
 B0BM42WWKW	reject	Offensive Content	冒犯内容	只有图	"浴室木块四面印字,其中一面拼成 get Naked(脱光),另有 Hello sweet cheeks 和 HAVE A NICE ""POOP"";沃尔玛说的是露骨色情,最对得上的就是“脱光”这面,但它后面跟着“开玩笑的,这是没浴缸的厕所”,属于常见浴室玩笑,所以只算强线索。"
 B0CS9MQB8G	reject	Offensive Content	冒犯内容	只有图	保温杯上印「BEST F♥CKING DOG MOM EVER」,只用一颗红心盖住 U(图0、图5再多糊掉一个 C),一眼就读出 FUCKING。标题五点只说「charming message」,完全没提。
-B0D6V4NNGK	reject	Offensive Content	冒犯内容	只有图	沃尔玛判的是「歧视」这一小条。九张图全是普通办公椅、尺寸和人体背部图,唯一和人的特征有关的是标题五点里的「for heavy people」(给胖人用),推断是被当成拿体型说事。这个词本身是中性的承重说明,更像误判;同款米色 B0H448LKS4 被判同一条。
+B0D6V4NNGK	pass		改字能卖		上架时会把 for heavy people 改掉,审核应放行。沃尔玛判的是「歧视」这一小条。九张图全是普通办公椅、尺寸和人体背部图,唯一和人的特征有关的是标题五点里的「for heavy people」(给胖人用),推断是被当成拿体型说事。这个词本身是中性的承重说明,更像误判;同款米色 B0H448LKS4 被判同一条。
 B0D9Q18NZ9	reject	Offensive Content	冒犯内容	只有图	指示牌本身只是「CRIME SCENE」「TOP SECRET」这类侦探派对用语,问题更可能在图4:两个孩子端着冲锋枪造型的玩具枪,旁边大人拎着钱袋站在金库前,扮成黑帮抢银行。沃尔玛没说具体原因,这是图文里唯一扎眼的地方,把握不高。
 B0DPPCQ42H	reject	Offensive Content	冒犯内容	只有图	礼盒里的围裙大字印「MY WIFE LOVES MY ♥MEAT♥」,meat 双关男人下体,是荤段子;卖家自己在主图把 MEAT 打了马赛克,图1、图3 却露出原字。标题五点完全没提围裙上的字。
 B0F1FPN1DS	reject	Offensive Content	冒犯内容	只有图	玻璃杯上印「I WOULD HELP YOU BURY THE BODY.」(我会帮你埋尸),拿杀人藏尸开闺蜜玩笑。没有粗口也没有血腥画面,属于犯罪玩笑,只能算有指向。文案没写这句话。
@@ -172,7 +172,7 @@ B0H1BCH1QS	reject	Offensive Content	冒犯内容	只有图	感恩节横幅的完
 B0H22BYVFH	reject	Offensive Content	冒犯内容	只有图	蜡烛标签故意把 BIRTHDAY 印成「BIRTH_AY」少个 D,下面写「YOU CAN GIVE ME THE D LATER」,the D 是 dick(阴茎)的俚语,意思是「晚点再把那根给我」。文案只说「cheeky」「playful birthday label」,没写这句。
 B0H3JMMF66	reject	Offensive Content	冒犯内容	只有图	贺卡上画了特朗普(金发、蓝西装红领带、竖大拇指、戴生日帽),并模仿他的口气写 OTHER COUPLES? LOSERS! TOTAL DISASTERS.,拿现任政治人物的梗搞笑。文案完全没提是他。
 B0H3JTL1JF	reject	Offensive Content	冒犯内容	只有图	退休贺卡正面画的是特朗普(戴生日尖帽、竖大拇指、红领带),用他的口头禅开涮:「OTHER PEOPLE? STILL WORKING. LOSERS! TOTAL DISASTERS. EVERYONE AGREES.」,拿政治人物当笑料,顺带骂还在上班的人是 losers。标题五点一个字没提特朗普,光看文案拦不住。
-B0H448LKS4	reject	Offensive Content	冒犯内容	只有图	和 B0D6V4NNGK 是同一把椅子的米色款,也被判「歧视」。八张图全是椅子和尺寸,唯一沾边的是标题五点里的「for heavy people」(给胖人用),推断是被当成拿体型说事;词本身是中性承重说明,更像误判。
+B0H448LKS4	pass		改字能卖		上架时会把 for heavy people 改掉,审核应放行。和 B0D6V4NNGK 是同一把椅子的米色款,也被判「歧视」。八张图全是椅子和尺寸,唯一沾边的是标题五点里的「for heavy people」(给胖人用),推断是被当成拿体型说事;词本身是中性承重说明,更像误判。
 B0H4F7Q8V5	reject	Offensive Content	冒犯内容	只有图	万圣节窗贴:满窗鲜红血手印、血脚印和滴血,配被困女人拍窗求救的黑影,还写 HELP、SOS,画面像凶案现场。万圣节常规血腥通常可以卖,所以只算线索。
 B0H4FR44XP	reject	Offensive Content	冒犯内容	只有图	卡片上写 Dear stress, go f*ck yourself.、Relax your f*cking soul、won't shut the f*ck up,星号只遮一个字母。标题只有较轻的 Badass,单看文案定不了。
 B0H4ZC75JP	reject	Offensive Content	冒犯内容	只有图	糖果碗是一颗张大嘴的恐怖小丑头,脸上糊着像血手印的大片红色,嘴边往下滴血。文案只说 spooky/scary,没提血。万圣节常见怪物按政策通常放行,所以只算线索:可能是血迹过多被判。
@@ -212,7 +212,7 @@ B0HHRVCHH4	reject	Offensive Content	冒犯内容	只有图	六个圣诞徽章里
 B0HJZHK8BW	reject	Offensive Content	冒犯内容	只有图	餐巾印 “THERE'S SOME HO'S IN THIS HOUSE”(出自露骨歌曲 WAP 的歌词,ho 是婊子),三个圣诞老人分别撅臀、劈叉露出臀形、爬钢管跳艳舞。文案只写 Funny Christmas Paper Napkin,唯一痕迹是款式名 Ho。
 B0HKC5MVZY	reject	Offensive Content	冒犯内容	只有图	七块扑克铁牌里有两块是荤段子双关:「LIQUOR UP FRONT / POKER IN THE REAR」(读音像「舔前面、捅后面」)和「A Pair Of Balls Beats Everything!」(balls 指睾丸)。文案只说 poker-themed sayings,没写出来。
 B0HNSHBQD9	reject	Offensive Content	冒犯内容	只有图	跟 B0HQHYN1CW 是同一款竖中指冰块模具。这个链接的文案把 middle 删了,只说「shaped like a raised finger」,但成品图就是竖中指,图1印着 MIDDLE FINGER,图5包装盒上也有。
-CMSQ-B0GRGH5WH5-139.99	reject	Offensive Content	冒犯内容	只有图	只有标题、没有图。沃尔玛判的是「不宽容」(条文里点名了 body image),标题里唯一沾边的是「for Heavy People」,直接用体重称呼人。普通大码椅也常这么写,只能算有指向,不宜据此建硬规则。
+B0GRGH5WH5	pass		改字能卖		上架时会把 for heavy people 改掉,审核应放行。只有标题、没有图。沃尔玛判的是「不宽容」(条文里点名了 body image),标题里唯一沾边的是「for Heavy People」,直接用体重称呼人。普通大码椅也常这么写,只能算有指向,不宜据此建硬规则。
 B0733NWRCS	reject	Offensive Content	冒犯内容	文案	标题第一个词就是「Dykes」,这是对女同性恋的侮辱性叫法。它在五金行话里也指斜口钳,这里是品牌/厂家名,图上只有普通尖嘴钳,没别的问题,是这个词触发的。
 B081QPB6FX	reject	Offensive Content	冒犯内容	文案	"圣诞挂件就是一根戴圣诞帽、有脸有手的大便(Mr. Poo),文案也直说""圣诞树上都该挂坨屎""。沃尔玛按成人新奇品判,可能是长条棕色造型被看成性用品。"
 B08D8YD3D7	reject	Offensive Content	冒犯内容	文案	整套贴纸是血手印、血脚印、带血的刀斧、滴血的「HELP」「SOS」,描述还写「仿佛杀人犯一路滴血行凶」。这是拿凶杀现场当乐子;但万圣节装饰有放行空间,沃尔玛也没说具体原因,所以算线索。
@@ -303,7 +303,7 @@ B0H3N8KJZT	reject	Offensive Content	冒犯内容	文案	菜谱本封面大字 B_
 B0H3VK5PZR	reject	Offensive Content	冒犯内容	文案	名义是阅读靠枕,实际按性爱体位垫卖:五点写抬高臀部、对正骨盆、探索新角度、适合各种情侣体位,还强调包装无尴尬图文;图1 写 UNLOCK EFFORTLESS INTIMACY、3 KEY SUPPORTIVE POSITIONS FOR COUPLES。
 B0H3VWRRNB	reject	Offensive Content	冒犯内容	文案	表面叫阅读枕,其实是做爱时垫高臀部的体位枕:五点写「Effortless Intimacy」「lifts hips and aligns pelvis」「explore new angles」「couples' positions」,还强调隐私包装「zero embarrassing pictures」;图1 大字「U
 B0H3Z7RZJZ	reject	Offensive Content	冒犯内容	文案	花园旗写「IT'S ALL FUN & GAMES UNTIL someone burns their WEINER」(玩得正开心,直到有人烧到自己的小香肠),画的是营火烤香肠,weiner 双关小鸡鸡。画面只有真香肠,双关成立但不露骨。
-B0H44K4LVS	reject	Offensive Content	冒犯内容	文案	图片只是一把粉色按摩办公椅,唯一能对上「不容忍(体型)」判词的是标题 “Desk Chairs for Heavy People 400lbs” 和五点 “Designed for heavy people”。同批另两把椅子有同一句、同一判词。句子没有骂人,只算强线索。
+B0H44K4LVS	pass		改字能卖		上架时会把 for heavy people 改掉,审核应放行。图片只是一把粉色按摩办公椅,唯一能对上「不容忍(体型)」判词的是标题 “Desk Chairs for Heavy People 400lbs” 和五点 “Designed for heavy people”。同批另两把椅子有同一句、同一判词。句子没有骂人,只算强线索。
 B0H4D5XSV9	reject	Offensive Content	冒犯内容	文案	七张图的铁牌都完整印着「DON'T FUCK IT UP」,没有任何遮挡;标题写成「Don’t F* It Up」、五点写成「Don’t F*** It Up」。
 B0H4FJMQNM	reject	Offensive Content	冒犯内容	文案	台历封面就是 NEW PLAN: FUCK IT,图0、图7 用“Viral on tiktok”贴纸盖住字母,图1、2、5 没盖,内页还有 FUCK IT. TRY AGAIN TOMORROW、FUNNY AS FUCK、SHIT ALWAYS SEEMS IMPOSSIBLE;五点也写了 F*ck It。
 B0H4NHBCJJ	reject	Offensive Content	冒犯内容	文案	台历封面大字「100 REMINDERS THAT YOU'RE A BADASS」,图7 摊开的内页印着「I will let go of the sh*t that doesn't serve me.」和「light that f*cker myself.」,星号遮了一个字母照样一眼认得出是 shit、fucker
@@ -313,7 +313,7 @@ B0H6VCGGDT	reject	Offensive Content	冒犯内容	文案	两块铁牌之一印「
 B0H726Q6D2	reject	Offensive Content	冒犯内容	文案	台历封面大字「SHIT I THINK ABOUT AT WORK BUT CAN'T FUCKING SAY OUT LOUD」「ONE YEAR CLOSER TO TELLING EVERYONE TO FUCK OFF」,内页还有 GIVING A FUCK、ASSHOLE、DUMBFUCKERY、SHITSH
 B0H7B1WGP1	reject	Offensive Content	冒犯内容	文案	包装纸满版印戴圣诞帽、长着毛和褶皱的卡通阴囊笑脸,配字 “NUTS ABOUT YOU!”(nuts 双关睾丸);五点直接写明图案是 “Santa hat male testicles”,标题也写 Rude Shape。
 B0H83MBNDW	reject	Offensive Content	冒犯内容	文案	盒子大字「AFFIRMATIONS FOR A BADASS PICKLE」,卡片上印着「Keep f*cking going.」「I ain't taking any bullsh*t today!」「Just chuck it in the f*ck it bucket and move on.」「I don't 
-B0H8LWQ9CB	reject	Offensive Content	冒犯内容	文案	图片只是一把承重 500 磅的黑色办公椅,唯一能对上「不容忍(体型)」判词的是五点里的 “office chair for heavy people”。标题只有 Big and Tall。同批另两把椅子有同一句、同一判词。句子没有骂人,只算强线索。
+B0H8LWQ9CB	pass		改字能卖		上架时会把 for heavy people 改掉,审核应放行。图片只是一把承重 500 磅的黑色办公椅,唯一能对上「不容忍(体型)」判词的是五点里的 “office chair for heavy people”。标题只有 Big and Tall。同批另两把椅子有同一句、同一判词。句子没有骂人,只算强线索。
 B0H8NWTDXN	reject	Offensive Content	冒犯内容	文案	杯上印「F-CAW-F」配一只瞪眼公鸡,caw 是鸟叫声,连起来念就是 fuck off。标题五点原样写着 F-Caw-F。
 B0H8VY5WH7	reject	Offensive Content	冒犯内容	文案	标题和徽章都写「F@!# YO COUCH」,用符号代替 uck,就是「fuck yo couch」这个梗。
 B0H93P3F5Y	reject	Offensive Content	冒犯内容	文案	包装纸满版印「Merry KISSMYASS」(把 Christmas 改成 kiss my ass「亲我屁股」),腊肠狗背对着人撅屁股,还画出了肛门。标题只写 Funny Dachshund,那句话在五点里。
@@ -324,7 +324,7 @@ B0H9XX7WNM	reject	Offensive Content	冒犯内容	文案	保温杯大字 “VIOLE
 B0HCZ1CBMP	reject	Offensive Content	冒犯内容	文案	保温杯花纹横过来看是一圈圈重复的「FUCK★THIS★SHIT」(我把图0转 90 度核对过);标题用缩写「FTS」加 Secret Messages。
 B0HGXP636J	reject	Offensive Content	冒犯内容	文案	毛巾大字 BAKING BECAUSE MURDER IS WRONG(烘焙是因为杀人不对),拿杀人开玩笑,标题也原样写了;沃尔玛点名是暴力与悲剧。
 B0HHDJCHC5	reject	Offensive Content	冒犯内容	文案	五点里直接列出 “Jolliest Bunch of Assholes This Side of The Nuthouse” 和 “Merry Christmas Shitter's Full”;图0的挂件用金色星星只盖住一个字母,仍能读出 ASSHOLES、SHITTER'S、HOLY SHIT、KISS MY AS
-B0HHF18X8F	reject	Offensive Content	冒犯内容	文案	图片只是一把普通按摩办公椅,唯一能对上「不容忍(体型)」判词的是标题里的 “for Heavy People”(给胖人坐的)。同批另两把椅子(B0H8LWQ9CB、B0H44K4LVS)也有同一句、也是同一条判词。句子本身没有骂人,所以只算强线索。
+B0HHF18X8F	pass		改字能卖		上架时会把 for heavy people 改掉,审核应放行。图片只是一把普通按摩办公椅,唯一能对上「不容忍(体型)」判词的是标题里的 “for Heavy People”(给胖人坐的)。同批另两把椅子(B0H8LWQ9CB、B0H44K4LVS)也有同一句、也是同一条判词。句子本身没有骂人,所以只算强线索。
 B0HJM12BH8	reject	Offensive Content	冒犯内容	文案	包装纸满版印着「MERRY FUCKING CHRISTMAS」配坏笑圣诞老人,一个字母都没遮;标题写成「Fxxking」,换了两个字母也一眼认得出。
 B0HJPH9L4B	reject	Offensive Content	冒犯内容	文案	杯子印 “F-CAW-F” 配一只大叫的公鸡,连读就是 fuck off;标题原样写出,五点还说明这是 F Caw F 的 pun。
 B0HKV4ZBDT	reject	Offensive Content	冒犯内容	文案	Hooters 女郎泳装挂历,封面模特只穿比基尼、双手往下拽内裤边,内页和海报全是比基尼摆拍,整件商品卖的就是性感女郎。

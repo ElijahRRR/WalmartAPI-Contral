@@ -16,7 +16,9 @@
 写明具体原因与「光看文案能不能拦」;看不出原因的、像沃尔玛误判的**不在里面**。
 ⚠ 正例里剔掉过新版判拒且认定是漏网真违规的几件,拿它比新旧两版略偏向新版。
 与随机抽样互补:随机抽样回答「整体准不准」,但里面混着误判和看不出的,召回天然上不去;
-固定考卷回答「**该拦的这几百件,现在拦得住几件**」。
+固定考卷回答「**该拦的这几百件,现在拦得住几件**」。考卷里的 ASIN 回放时不查 ASIN
+黑名单(它们大多已被拉黑,查了就全停在 L0,考不到判据)。分组「改字能卖」是该放行的:
+沃尔玛下架过,但上架文案清洗会把那句话改掉。
 每次都是同一批,报告按分组报召回(「文案」组归 L0/L3 管,「只有图」组不开 L4 恒为 0)。
 
 **它回答一个问题**:换了判据之后,这条链对"沃尔玛已经裁决过的商品"判得对不对,
@@ -67,7 +69,7 @@ import logging
 import random
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 from api import llm as _llm
@@ -712,6 +714,16 @@ def labeled_samples(path, policy_names) -> list:
     return out
 
 
+def without_asin_memory(ctx, asins) -> tuple:
+    """输入:判定 ctx + 考卷 ASIN → 输出:(ASIN 黑名单里去掉它们的 ctx 副本, 去掉几条)。
+
+    考卷里的商品大多已被拉黑。不去掉的话停在 L0 那一步:违规的全算「拦住了」,
+    该放行的全算误拒,提示词改好改坏一个字都考不出来。只动内存里这份,不碰库。
+    """
+    known = ctx.phase0_asins & frozenset(asins)
+    return replace(ctx, phase0_asins=ctx.phase0_asins - known), len(known)
+
+
 def _load_products(conn, asins: list) -> dict:
     """输入:连接 + asin → 输出:{asin: ProductInfo}(行的形状与生产候选同源)。"""
     if not asins:
@@ -956,7 +968,8 @@ def report(rows: list, meta: dict, limit: int = 15) -> tuple[list, list]:
     labelled = [r for r in neg if r["expected_category"]]
     judged = [r for r in rows if r["got_verdict"]]
     origin = (f"**固定考卷** {meta['labeled']} 条(库里没有的 {meta.get('absent', 0)} 条"
-              f"不参加);L4 看图 {meta.get('l4') or '没开'}" if meta.get("labeled")
+              f"不参加;{meta.get('unlisted', 0)} 条在 ASIN 黑名单里,回放时不看这条记录);"
+              f"L4 看图 {meta.get('l4') or '没开'}" if meta.get("labeled")
               else "样本取自 run_tag 既有行(**未重新抽样**,与上一次同 tag 的报告"
               "逐条可比)" if meta.get("reused")
               else f"样本本轮抽样(seed={meta['seed']};每类封顶 {meta['cap']})")
@@ -1191,6 +1204,9 @@ def run(params: dict) -> str:
         # 固定考卷每次都从文件读:它本来就不变,不必靠 tag 锁样本
         fixed = (labeled_samples(paths.audit_seed_file(resources.AUDIT_LABELED_SET),
                                  policy_names) if opts.labeled else [])
+        unlisted = 0
+        if fixed:
+            ctx, unlisted = without_asin_memory(ctx, [s.asin for s in fixed])
         stored = fixed or _stored_samples(conn, opts.tag)
         neg_stats: dict = {}
         pos_stats: dict = {}
@@ -1264,7 +1280,8 @@ def run(params: dict) -> str:
             lines += pos_scope_lines(pos_stats)      # 与 report() 同一份
             if opts.labeled:
                 lines.append(f"固定考卷 {len(fixed)} 条,其中 {absent} 条"
-                             f"在 catalog.products 里没有(或没标题),不参加本轮")
+                             f"在 catalog.products 里没有(或没标题),不参加本轮;"
+                             f"{unlisted} 条在 ASIN 黑名单里,回放时不看这条记录")
             if opts.l4:
                 lines.append(f"L4 看图:{opts.l4}(⚠ 上面的预估成本**不含**看图费用)")
             if opts.conn_note:
@@ -1299,7 +1316,7 @@ def run(params: dict) -> str:
     meta = {"tag": opts.tag, "seed": opts.seed, "cap": cap,
             "elapsed": elapsed, "neg_stats": neg_stats, "pos_stats": pos_stats,
             "cost_lines": cost_lines, "reused": bool(stored),
-            "labeled": len(fixed), "absent": absent, "l4": opts.l4,
+            "labeled": len(fixed), "absent": absent, "unlisted": unlisted, "l4": opts.l4,
             "pos_wanted": opts.pos}          # 要了却没抽到 → 首行点名
     summary, full = report(rows, meta)
     paths.reports_dir().mkdir(parents=True, exist_ok=True)

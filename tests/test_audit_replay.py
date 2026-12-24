@@ -1189,3 +1189,23 @@ def test_正例口径诊断_dry_run里也要有():
     assert "一条正例都没入选" not in "\n".join(full)
     # 没开天数闸(老 tag 重放)时整段不出,别加噪声
     assert ar.pos_scope_lines({"scanned": 5}) == []
+
+
+def test_固定考卷不查ASIN黑名单_否则考的是记忆不是判据():
+    """考卷里的商品大多已被拉黑:违规的会全算拦住,「改字能卖」的会全算误拒。"""
+    from services.audit_rules import AuditContext
+    ctx = AuditContext(phase0_sellers=frozenset({"S1"}), pt_meta={}, brand_blacklist={},
+                       phase0_asins=frozenset({"B0EXAM0001", "B0OTHER001"}),
+                       brand_mention_automaton=None)
+    got, n = ar.without_asin_memory(ctx, ["B0EXAM0001", "B0EXAM0002"])
+    assert n == 1 and got.phase0_asins == {"B0OTHER001"}
+    assert ctx.phase0_asins == {"B0EXAM0001", "B0OTHER001"}     # 原来那份不动
+    assert got.phase0_sellers == {"S1"}
+
+
+def test_考卷里改字能卖的都是该放行_且编号对得上产品表():
+    path = paths.audit_seed_file(resources.AUDIT_LABELED_SET)
+    with open(path, encoding="utf-8", newline="") as f:
+        rows = [r for r in ar.csv.DictReader(f, delimiter="\t") if r["group"] == "改字能卖"]
+    assert rows and all(r["expected"] == "pass" and not r["policy"] for r in rows)
+    assert all(len(r["asin"]) == 10 for r in rows)              # 订货号查不到产品,等于没考

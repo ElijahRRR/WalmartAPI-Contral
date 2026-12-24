@@ -27,7 +27,7 @@ import logging
 import re
 from datetime import datetime, timezone
 
-from services import pfas_claims
+from services import listing_copy, pfas_claims
 
 logger = logging.getLogger("services.mp_mapper")
 
@@ -228,8 +228,9 @@ def force_amazon_copy(attrs: dict, product: dict,
     文案强制用亚马逊原文的属性。
 
     移植自旧 auto_listing/mapper.force_amazon_copy(2026-08-09 补迁):
-    **LLM 不重写文案,只做结构化字段映射**——文案与亚马逊保持一致,仅去品牌名
-    与截长度。品牌名来自采集数据(Unbranded/Generic 之类噪声词不参与)。
+    **LLM 不重写文案,只做结构化字段映射**——文案与亚马逊保持一致,仅去品牌名、
+    截长度,以及 `listing_copy` 那几条改字(premium quality、叫买家去亚马逊等)。
+    品牌名来自采集数据(Unbranded/Generic 之类噪声词不参与)。
 
     productName ← title;keyFeatures ← bullet_points;shortDescription ← 卖点拼接。
     ⚠ keyFeatures 部分 PT 的 minItems 已提到 4~6(EXT_DATA_ERROR_55506974520167):
@@ -244,9 +245,12 @@ def force_amazon_copy(attrs: dict, product: dict,
                           a.get("manufacturer")) if b]
     attrs = dict(attrs)
 
-    title = _clean_copy(product.get("title") or a.get("title"), brands)
-    long_text = (a.get("description") or a.get("long_description")
-                 or a.get("product_description") or "")
+    title = listing_copy.clean_title(
+        _clean_copy(product.get("title") or a.get("title"), brands))
+    # 先剥标签再按句清洗:`<img src=https…>` 会让整行被当成带网址的句子删掉
+    long_text = listing_copy.clean_long(_HTML_TAG.sub(" ", str(
+        a.get("description") or a.get("long_description")
+        or a.get("product_description") or "")))
     if title:
         attrs["productName"] = title[:199]
     else:
@@ -259,7 +263,8 @@ def force_amazon_copy(attrs: dict, product: dict,
         bullets = [b.strip() for b in bullets.split("\n") if b.strip()]
     cleaned = []
     for b in bullets if isinstance(bullets, list) else []:
-        c = _clean_copy(b, brands) if isinstance(b, str) else ""
+        c = (listing_copy.clean_line(_clean_copy(b, brands))
+             if isinstance(b, str) else "")
         if c:
             cleaned.append(c[:500])
     if len(cleaned) < min_features:     # 拆句补齐(少于 minItems 会被拒)
@@ -281,6 +286,34 @@ def force_amazon_copy(attrs: dict, product: dict,
     if paragraph:
         attrs["shortDescription"] = paragraph[:4000]
     return attrs
+
+
+def copy_edits(product: dict) -> list[str]:
+    """输入:产品数据 → 输出:`listing_copy` 改了标题或五点的哪几处(凑数用的详情不算)。"""
+    a = (product or {}).get("attrs") or {}
+    title = str(product.get("title") or a.get("title") or "")
+    bullets = a.get("bullet_points") or []
+    if isinstance(bullets, str):
+        bullets = bullets.split("\n")
+    n = sum(listing_copy.clean_line(b) != b for b in bullets if isinstance(b, str))
+    return (["标题"] if listing_copy.clean_title(title) != title else []) \
+        + ([f"五点 {n} 条"] if n else [])
+
+
+def _reword(value, meta):
+    """输入:LLM 填的值 + 该字段 schema → 输出:换掉犯规写法的值(带枚举的字段不动)。
+
+    LLM 读的是亚马逊原文,材质、卖点这类字段会照抄「Faux Cashmere」。
+    """
+    meta = meta if isinstance(meta, dict) else {}
+    if isinstance(value, str):
+        return value if "enum" in meta else listing_copy.clean_words(value)
+    if isinstance(value, list):
+        return [_reword(x, meta.get("items")) for x in value]
+    if isinstance(value, dict):
+        sub = meta.get("properties") or {}
+        return {k: _reword(x, sub.get(k)) for k, x in value.items()}
+    return value
 
 
 def material_gap(spec: dict | None, product: dict) -> str | None:
@@ -376,6 +409,7 @@ def finalize_visible(pt: str, llm_attrs: dict, spec: dict | None,
     for k in SYSTEM_OWNED_FIELDS + VISIBLE_LLM_SKIP:
         attrs.pop(k, None)
     props = (spec or {}).get("properties") or {}
+    attrs = {k: _reword(v, props.get(k)) for k, v in attrs.items()}
     # 文案强制用亚马逊原文(去品牌名);无产品数据时保持旧行为。
     # keyFeatures 下限按该 PT spec 的 minItems(旧 enforce_copy_limits 语义)
     if product:

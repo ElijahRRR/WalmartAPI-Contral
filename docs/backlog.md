@@ -622,7 +622,7 @@ https://developer.walmart.com/us-marketplace/reference/post_v3-feeds-feedtype-pr
 0. **PR #165 先验收再合并**:PFAS 类「不含」宣称(这个月 94 件)、上架被明确拒绝的不再重提(1,112 次)、
    粗口硬拒与 L3/L4 新读法都在那条分支里,合并前线上一条都没生效。`feed_reject_backfill` 会按现有规则
    把牌子写进拦截表,**真跑之前先定下面第 2 条**。
-1. **上架文案清洗**(小):标题去掉 `clearance`、单数 `must have`、`deal`、`$`、`premium quality`、
+1. ✅ **上架文案清洗**(2026-12-24 已做,`services/listing_copy`,做法与读数见 §20.2):标题去掉 `clearance`、单数 `must have`、`deal`、`$`、`premium quality`、
    `for heavy people`;五点里提到亚马逊的那一句整句删;五点不够拿详情凑数时不要带图片链接和销量排名
    (`_sentences` 先抹掉换行再按换行切,那一刀从没生效)。都在 `mp_mapper`,做成一个改动。
    · 依据:政策页 `refdata/policy_pages/en/44-product-details-policy.md` 点名禁 `clearance`、
@@ -760,9 +760,15 @@ https://developer.walmart.com/us-marketplace/reference/post_v3-feeds-feedtype-pr
 - **「拒」还是「改字再上」缺一句通用判据**(待所有者定)。现在三处各判各的:L0 对 PFAS / 美国制造是拒;
   #165 的 L3 自检写「拿掉这句就能卖 → 算违规」;§19 第 1 条是清洗后再卖。建议判据:**这句话是对商品的
   宣称、图片包装上多半也有 → 拒;只是文案措辞、图上不会有 → 改字再上**。以后新词照这句归位。
-- **清洗的做法更正**(改 §19 第 1 条):只做一份、放上架出口,出口再用同一份词表查一遍成品标题;
-  **审核继续读原文**(改读清洗后的文案,会让 L0 / L3 再也看不到原话)。L3 碰到「改字能卖」的判通过并
-  打标记。`child seat` 从清单拿掉(5 条是同牌、同店、同一天,等于产品名单)。
+- ✅ **上架文案清洗已做**(2026-12-24,所有者批准):判据 `services/listing_copy`,接在
+  `mp_mapper.force_amazon_copy`(标题、五点、凑数用的详情)与 LLM 填的属性(材质栏会照抄 Faux Cashmere);
+  上架摘要报「文案改字:N 行」。重放:58,441 条标题改 185 条,12,057 件五点改 475 件
+  (多数是 premium quality → quality),再洗一遍不会接着变。L3 的 heavy people 同批放开。
+  ⚠ 有 4 件原来靠排名行(`#1,049,120 in Home & Kitchen`)、图片链接凑卖点条数,现在凑不够、不上架。
+  沃尔玛放不放只能上线后看:盯 `Offensive Content, Intolerance`、`Cashmere claims`、没说原因的内容问题
+  三种报错在**新提交的**商品上还有没有。
+- **清洗的做法更正**(改 §19 第 1 条):只做一份、放上架出口;
+  **审核继续读原文**(改读清洗后的文案,会让 L0 / L3 再也看不到原话)。L3 碰到「改字能卖」的判通过。`child seat` 从清单拿掉(5 条是同牌、同店、同一天,等于产品名单)。
 - **清洗的收益更正**:每月稳定发生的是 `premium quality` 19、`on Amazon` 55、`for heavy people` 11、
   `faux cashmere` 8,共 93 条。12-09 那批 127 条(clearance 75、must have 39、`$` 9、deal 4)是一次性
   清查,而且沃尔玛是**按词扫、不看意思**:clearance 约一半是「间隙」,`$` 9 条里 8 条是商品内容(面值、
@@ -837,7 +843,8 @@ https://developer.walmart.com/us-marketplace/reference/post_v3-feeds-feedtype-pr
   自愈态今天同样会被删,要不要一起改。
 - **羊绒 10 条没人接**:沃尔玛原文禁的是「羊绒宣称」,有全文的 9 件全带 cashmere(8 件写 faux cashmere);
   正常品全文 4/5,645。它被 `restricted to certain sellers` 截成「要审批」并永久拉黑了 ASIN,其实改一个词
-  就能卖。做成字面规则还是上架前去词,按 §20.2 那句判据定;10 个 ASIN 撤不撤回一起定。
+  就能卖。✅ faux cashmere 上架前换成 plush(2026-12-24);光写 cashmere 的是在宣称材质,不改。
+  10 个 ASIN 撤不撤回待定。
 - 两张准入表(审核用 `audit.walmart_pt_meta`、上架用 `catalog.risk_product_types`)口径不同,没人对过账。
 - 不做:提前猜「沃尔玛会把这件改放进受限类型」(三种办法 0~26 件,准确率 15~23%);拿标题里的黑名单
   品牌词当闸(正常品 93.6% 命中);给 L3 加「这个类型常被改放」的提醒(L3 只有 pass / reject,没有转人工)。
@@ -893,8 +900,9 @@ https://developer.walmart.com/us-marketplace/reference/post_v3-feeds-feedtype-pr
 
 ### 20.7 拿真实数据调教:现在的考卷算不出误拒率
 
-- 固定考卷 1,392 条:违规 793、正常 599。**599 条正常品全来自三家被停权的店**,在架最长 107 天、满
-  180 天的 0 条 —— 它算不出误拒率。
+- 固定考卷 1,392 条:违规 787、改字能卖 6(heavy people,2026-12-24 起算该放行)、正常 599。**599 条正常品全来自三家被停权的店**,在架最长 107 天、满
+  180 天的 0 条 —— 它算不出误拒率。回放时已不查考卷自己的 ASIN 黑名单记录(2026-12-24 修),
+  在这之前跑出来的读数作废:多数题停在 L0,没考到提示词。
 - **取一份固定的正常品对照清单,只取一次、各层共用**(改提示词用、看图量测也用)。先跑
   `audit_replay --dry-run` 看够天数的有多少;最早的提交是 2026-08-18,满 180 天要到 2027-02,不够就按
   现有最长的取并写明天数。
@@ -932,7 +940,7 @@ https://developer.walmart.com/us-marketplace/reference/post_v3-feeds-feedtype-pr
 2. 「正在审核」改成等待、不删不拉黑 —— 改 2026-09-10 定稿;已认出的 `currently under review` 要不要一起。
 3. 包类三个类型判否 + 粘贴表对带「上架记录回测」的行要不要默认不动(改 2026-08-20「允许翻」);
    亚马逊类目黑名单加不加那两支;服饰鞋包、首饰手表两个大类要不要先判。
-4. 玩具类型在类目表里该是什么值;羊绒做成拒还是去词、10 个 ASIN 撤不撤回。
+4. 玩具类型在类目表里该是什么值;羊绒那 10 个 ASIN 撤不撤回。
 5. 看图提示词里的点名例子删不删;看图失败算不算「这一轮不上」;判拒写类别。
 6. 选类型提示词解冻;字典外回落那条兜底改不改。
 7. 要不要有「转人工」这一档。

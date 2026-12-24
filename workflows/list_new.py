@@ -625,6 +625,7 @@ def _map_llm(conn, pt: str, spec, product: dict,
       ③ 都不中才真打 LLM。
     stats 计四类(cache/reuse/reuse_miss/llm),预备期摘要必须亮出来——
     二级是兜底式优化,静默常态化 = 它在替 LLM 说话而没人知道。
+    另记 `reworded`:`services/listing_copy` 改了字的行数(改字不拦行)。
     """
     messages = mp_mapper.build_llm_messages(pt, spec, product,
                                             ospec=pt_spec.orderable_spec())
@@ -658,6 +659,10 @@ def _map_llm(conn, pt: str, spec, product: dict,
     visible = mp_mapper.finalize_visible(pt, raw_v, spec,
                                          images=product.get("images"),
                                          product=product)
+    edits = mp_mapper.copy_edits(product)
+    if edits:
+        _bump(stats, "reworded")
+        logger.info("%s 文案改字:%s", meta["asin"], "、".join(edits))
     return visible, pfas_claims.drop_claims(raw_o)[0]
 
 
@@ -2190,6 +2195,8 @@ def run(params: dict) -> str:
             if st.get(k))
         if llm_line:
             lines.append(f"  LLM 取数:{llm_line}")
+        if st.get("reworded"):
+            lines.append(f"  文案改字(改字不拦行):{st['reworded']} 行")
 
     by_store2: dict[str, list[dict]] = {}
     for r in prep_ok:

@@ -267,10 +267,10 @@ A/B/C 都放行之后,**每件商品都要**再把标题、五点、描述读一
   可以卖,**实际照样成批下架,这一句不许拿来放行**;`policy_quote` 抄
   `Items containing profanity or recognizably vulgar language`。
   damn / hell / crap 这类弱脏字 → 不算;badass、smartass 印在商品上或当标题卖点 → 算;
-- **拿体型、年龄、残疾、精神状况称呼或打趣一类人**(`for heavy people`)→ 算,哪怕本意
-  是讲承重;`policy_quote` 抄 `Items mocking or conveying intolerance of individuals
-  based on their physical appearance`。写成参数的(承重 500 lbs、big and tall)、过生日的人
-  拿自己变老自夸的 → 不算;
+- **拿体型、年龄、残疾、精神状况打趣、贬低一类人** → 算;`policy_quote` 抄
+  `Items mocking or conveying intolerance of individuals based on their physical
+  appearance`。只是说给谁用、能承重多少的(`chair for heavy people`、承重 500 lbs、
+  big and tall)→ 不算,上架时系统会改掉这个说法;过生日的人拿自己变老自夸的 → 不算;
 - **性的意思说得含蓄也算**(couple、intimate moments、messy play 凑在一起讲的是那件事;
   印的话夸对方的屁股、胸);
 - **仇恨符号不止 `such as` 列的那几个**:通行认知里被极端团体拿来当标志的旗帜、图案、

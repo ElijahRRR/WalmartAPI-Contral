@@ -438,6 +438,14 @@ TITLE_MISMATCH_DELETE = False
 # 改价 / 改库存**照常**:它们是 offer 级,永远归卖家,生产一直正常。
 TITLE_SYNC = False
 
+def _title_attrs(slow: dict) -> dict:
+    """输入:products.slow → 输出:只留去品牌要用的字段。
+
+    五点和详情不带:每个在架行一天算三次,连它们一起清洗要慢好几倍,算完还丢掉。
+    """
+    return {"manufacturer": slow.get("manufacturer")}
+
+
 def processed_title(slow) -> str:
     """输入:products.slow → 输出:过完上架文案处理的标题(去品牌/去符号/截 199)。
 
@@ -452,7 +460,7 @@ def processed_title(slow) -> str:
     if not t or str(t).strip() in TITLE_PLACEHOLDERS:
         return ""
     return mp_mapper.force_amazon_copy(
-        {}, {"title": t, "brand": slow.get("brand"), "attrs": slow}
+        {}, {"title": t, "brand": slow.get("brand"), "attrs": _title_attrs(slow)}
     ).get("productName") or ""
 
 
@@ -475,7 +483,7 @@ def main_processed_title(slow) -> str:
         return ""
     return mp_mapper.force_amazon_copy(
         {}, {"title": t[: -len(tail)], "brand": slow.get("brand"),
-             "attrs": slow}
+             "attrs": _title_attrs(slow)}
     ).get("productName") or ""
 
 

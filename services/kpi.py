@@ -76,23 +76,40 @@ def store_activity(store_status) -> str:
 # workflows/problem_scan._SQL_STATUS、workflows/list_new._SQL_INACTIVE(历史存量,
 # 待迁);内嵌在大 SQL 里的 CTE 另有 services/maintenance_intents 两处、
 # workflows/product_refresh 一处(调不了 Python,留着)。**新代码一律调
-# latest_store_status**,别再抄一份
+# latest_status / latest_store_status**,别再抄一份
 _SQL_LATEST_STATUS = """
-SELECT DISTINCT ON (store) store, store_status
+SELECT DISTINCT ON (store) store, store_status, payment_status
 FROM ops.store_kpi_daily ORDER BY store, data_date DESC
 """
 
 
-def latest_store_status(conn) -> dict[str, str]:
-    """输入:连接 → 输出:{店: 最近一次 KPI 观测的店铺状态(strip+upper,空 = 没拿到)}。
+def latest_status(conn) -> dict[str, tuple[str, str]]:
+    """输入:连接 → 输出:{店: (店铺状态, 支付状态)},都取最近一次 KPI 观测(strip+upper,空 = 没拿到)。
 
-    「每店最新一行」的 Python 侧唯一公开取数口;判活/判死用 store_activity,
-    判终局用 terminated_stores —— 别在调用方各写一遍 upper() 比较。
+    「每店最新一行」的 Python 侧唯一取数口;判活/判死用 store_activity,判终局用 terminated_stores,
+    判还该不该往这家店上货用 off_sale —— 别在调用方各写一遍 upper() 比较。
     """
     with conn.cursor() as cur:
         cur.execute(_SQL_LATEST_STATUS)
         rows = cur.fetchall()
-    return {store: str(st or "").strip().upper() for store, st in rows}
+    return {store: (str(st or "").strip().upper(), str(pay or "").strip().upper()) for store, st, pay in rows}
+
+
+def latest_store_status(conn) -> dict[str, str]:
+    """输入:连接 → 输出:{店: 最近一次 KPI 观测的店铺状态(strip+upper,空 = 没拿到)}。`latest_status` 只留店铺状态那一半。"""
+    return {store: st for store, (st, _pay) in latest_status(conn).items()}
+
+
+def off_sale(store_status, payment_status) -> str | None:
+    """输入:店铺状态、支付状态 → 输出:这家店为什么不该再往里上货(「店铺状态 X」/「支付状态 X」);两个都没问题 = None。
+
+    标准选品技能 A1 的口径:店铺状态和支付状态都要 ACTIVE。空 = 没拿到,不算停(判不准就判活,见 store_activity 头注)。
+    只回答「本周给不给这家店补货」;哪几天算停售另看日报(`store_review.stop_days`):支付状态掉了以后店可能还在出单。
+    """
+    for name, value in (("店铺状态", store_status), ("支付状态", payment_status)):
+        if store_activity(value) == "inactive":
+            return f"{name} {str(value).strip().upper()}"
+    return None
 
 
 def terminated_stores(conn) -> set[str]:

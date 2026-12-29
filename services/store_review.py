@@ -44,6 +44,9 @@ POOR_VIEWS, SEEN_DAYS = 0, 45
 SILENT_RUN = 3
 #: 在线的款里有库存的不到这个比例 → 库存清零,按停售算(限额表「库存特殊要求」填 0 就是这样;平常都在九成以上)
 DRY_SHARE = 0.1
+#: 日报的前台销售状态是不可售、沃尔玛报的单数是 0、前一份或后一份日报也是不可售 → 前台不可售,按停售算。
+#: 要连着两份:单量小的店平常一天也就不到一单,单看一天 0 单会把一次读错的状态也扣掉
+FRONT_OFF = "前台不可售"
 #: 最近几天一单都没有,而照别的店的走势该有这么多单 → 突然没单(单看一家店,碰巧这样的约百分之一;18 家一起看,大约六次里有一次会点到一家正常的店)
 SILENT_ORDERS = 5
 #: 为了能站在最早的那一天,订单与日报、离开货架的款各要多取这么远
@@ -152,13 +155,18 @@ WHERE o.order_date >= %(as_of)s::timestamptz - interval '{_ORDER_BACK} days'
   AND coalesce(o.sale_status, '') <> 'Cancelled'
 """
 
-# 库存清零的那几天货还在架、店铺状态也正常,只是买不了。以前读到过库存的店才算:从没读到过的,日报也写 0
+# 库存清零的那几天货还在架、店铺状态也正常,只是买不了。以前读到过库存的店才算:从没读到过的,日报也写 0。
+# 前台不可售(`FRONT_OFF`)同理:店铺状态、在线数、库存都正常,前台却下不了单;单数没拿到的那天不算
 _SQL_KPI = f"""
 SELECT store, data_date, store_status,
        CASE WHEN items_online = 0 THEN '没有在架的款'
             WHEN items_in_stock < {DRY_SHARE} * items_online
                  AND bool_or(items_in_stock > 0 AND items_in_stock >= {DRY_SHARE} * items_online)
-                     OVER (PARTITION BY store ORDER BY data_date) THEN '库存清零' ELSE '' END,
+                     OVER (PARTITION BY store ORDER BY data_date) THEN '库存清零'
+            WHEN sales_status = '{kpi.NOT_SELLING}' AND orders_count = 0
+                 AND '{kpi.NOT_SELLING}' IN (lag(sales_status) OVER (PARTITION BY store ORDER BY data_date),
+                                             lead(sales_status) OVER (PARTITION BY store ORDER BY data_date))
+                 THEN '{FRONT_OFF}' ELSE '' END,
        orders_count, sales_status, otd_rate::float8, cancel_rate::float8, refund_rate::float8
 FROM ops.store_kpi_daily
 WHERE store = ANY(%(stores)s::text[])
@@ -357,7 +365,7 @@ def _opened(raw: dict) -> dict[str, date]:
 def stop_days(raw: dict, as_of: date, days: int = SOLD_DAYS) -> dict[str, set]:
     """输入:`load()` 产物 + 截止日 → 输出:{店: 近 N 天整店停售的日子}。
 
-    日报状态不是 ACTIVE(空 = 没拿到,不算)、在线 0 款、库存清零(`DRY_SHARE`)的日子,加上**别的店有日报、本店连续
+    日报状态不是 ACTIVE(空 = 没拿到,不算)、在线 0 款、库存清零(`DRY_SHARE`)、前台不可售(`FRONT_OFF`)的日子,加上**别的店有日报、本店连续
     `SILENT_RUN` 份以上没有,这几天又一单都没有**的日子(店停了,日报也取不到)。零星缺的、本店第一份日报以前的都不算;
     第一款上架以前(含当天)在线 0 款是还没开始卖,不是停售。
     """

@@ -2,6 +2,7 @@
 
 用法:
   python cli.py store_review                          # 参与分配的全部店,按此刻的状态(窗口截到今天 UTC 零点)
+                                                      # 参与 = 在营、店铺状态和支付状态都是 ACTIVE、有效目标大于 0
   python cli.py store_review -p out=<目录>             # 产出写到指定目录(选品技能传 <RUN>/analysis)
   python cli.py store_review -p held_csv=held.csv     # 扣掉已派工、还没上架的(表头 店铺,ASIN[,状态],与 alloc_plan 同一份)
   python cli.py store_review -p as_of=2026-12-20      # 钉住截止日:只用那一天以前的事,复现旧结果用
@@ -61,19 +62,20 @@ REASON = {sr.QUEUED: "周初已排队", sr.OOS: "持续断货", sr.RETURNS: "高
 
 
 def scope(cfg: dict, enabled, status: dict) -> tuple[dict, dict]:
-    """输入:限额表 + 在营店 + `kpi.latest_store_status()` 产物 → 输出:({店: 目标与额度}, {店: 不算的原因})。
+    """输入:限额表 + 在营店 + `kpi.latest_status()` 产物 → 输出:({店: 目标与额度}, {店: 不算的原因})。
 
-    `cap` 有效目标 = min(单店最大在线数, 商品上限),任一为 0 或没填 = 不参与(标准选品技能 A2)。
-    没填目标的照常参与,只是算不出达成率;店铺状态没拿到的也参与。
+    店铺状态和支付状态都要 ACTIVE(标准选品技能 A1,判断在 `kpi.off_sale`);`cap` 有效目标 = min(单店最大在线数,
+    商品上限),任一为 0 或没填 = 不参与(A2)。没填目标的照常参与,只是算不出达成率;两个状态没拿到的也参与。
     """
     take, skip = {}, {}
     for s in sorted(enabled):
         c = cfg.get(s) or {}
         most, limit = c.get("max_online") or 0, c.get("setup_limit") or 0
+        off = kpi.off_sale(*status.get(s, ("", "")))
         if sv.is_excluded(s):
             skip[s] = "规划外"
-        elif kpi.store_activity(status.get(s)) == "inactive":
-            skip[s] = f"店铺状态 {status[s]}"
+        elif off:
+            skip[s] = off
         elif not min(most, limit):
             skip[s] = "有效目标为 0 或没填"
         else:
@@ -109,11 +111,11 @@ def run(params: dict) -> str:
 
     with db.pg_conn() as conn:
         conn.read_only = True
-        status = kpi.latest_store_status(conn)
+        status = kpi.latest_status(conn)
         stores, skipped = scope(cfg, enabled, status)
         if not stores:
-            return "⛔ 没有一家店同时满足在营、有效目标大于 0"
-        selling = {s for s in enabled if kpi.store_activity(status.get(s)) != "inactive"}
+            return "⛔ 没有一家店同时满足在营、店铺状态和支付状态正常、有效目标大于 0"
+        selling = {s for s in enabled if not kpi.off_sale(*status.get(s, ("", "")))}
         raw = sr.load(conn, sorted(stores), selling, win, now)
         listed = set(walmart_catalog.shelf(conn, [s for s in enabled if not sv.is_excluded(s)]))      # 暂停的店也算(同 alloc_plan)
 

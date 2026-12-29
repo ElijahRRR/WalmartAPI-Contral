@@ -579,14 +579,16 @@ def test_scope_says_why_a_store_is_left_out(monkeypatch):
     monkeypatch.setattr(wf.sv, "is_excluded", lambda s: s == "X")
     full = {"gmv": 500.0, "orders": 12.0, "max_online": 5000.0, "setup_limit": 4000.0, "categories": ["Home"], "channel": "FBA"}
     take, skip = wf.scope({"A": full, "B": dict(full, setup_limit=0.0), "C": dict(full, setup_limit=None),
-                           "D": dict(full, gmv=None, setup_limit=9000.0), "E": full, "X": full},
-                          set("ABCDEXY"), {"D": "", "E": "SUSPENDED"})
-    assert set(take) == {"A", "D"}
+                           "D": dict(full, gmv=None, setup_limit=9000.0), "E": full, "F": full, "G": full, "X": full},
+                          set("ABCDEFGXY"), {"A": ("ACTIVE", "ACTIVE"), "D": ("", ""), "E": ("SUSPENDED", "ACTIVE"),
+                                             "F": ("ACTIVE", "INACTIVE"), "G": ("ACTIVE", "")})
+    assert set(take) == {"A", "D", "G"}                                     # 支付状态没拿到(G)不算停
     assert take["A"] == {"gmv": 500.0, "orders": 12.0, "most": 5000.0, "limit": 4000.0, "cap": 4000.0, "list": wf.LIST_PER_DAY,
                          "retire": 300, "categories": ["Home"], "channel": "FBA", "lead_limit": None}
     assert take["D"]["gmv"] is None                                         # 没填目标、状态没拿到的店照样算
     assert skip["B"] == skip["C"] == skip["Y"] == "有效目标为 0 或没填"      # 没填和填 0 都不参与
-    assert "SUSPENDED" in skip["E"] and skip["X"] == "规划外"
+    assert skip["E"] == "店铺状态 SUSPENDED" and skip["X"] == "规划外"
+    assert skip["F"] == "支付状态 INACTIVE"                                  # 支付状态掉了的店不再补货(标准选品技能 A1)
 
 
 @pytest.mark.parametrize("bad", [{"days": "30"}, {"share": "0.1"}, {"views": "-1"}, {"views": "少"}, {"as_of": "昨天"}, {"held_csv": ""}])
@@ -638,7 +640,7 @@ def world(monkeypatch):
         late.extend(raw.get("gated", ()))
         return [x for x in raw["ready"] if x["asin"] not in taken and (x["sold"] or look("#9 in Office Products", 8.0)[0] in lv.GOOD)]
     monkeypatch.setattr(wf.db, "pg_conn", lambda **k: contextlib.nullcontext(conn))
-    monkeypatch.setattr(wf.kpi, "latest_store_status", lambda c: {"A001": "ACTIVE"})
+    monkeypatch.setattr(wf.kpi, "latest_status", lambda c: {"A001": ("ACTIVE", "ACTIVE")})
     monkeypatch.setattr(wf.sr, "load", lambda c, stores, selling, win, now: raw)
     monkeypatch.setattr(wf.sr, "stock", stock)
     monkeypatch.setattr(wf.walmart_catalog, "shelf", lambda c, stores: {a: on & set(stores) for a, on in raw["shelf"].items() if on & set(stores)})
@@ -763,7 +765,8 @@ def test_goods_that_cannot_be_listed_again_are_not_in_hand(world, tmp_path, monk
     """暂停的店里还挂着的,和刚因为没人看下掉的,都不算手里的高产货;停用的店、规划外的店里挂着的不管(同 alloc_plan)。"""
     raw, _ = world
     monkeypatch.setattr(wf.stores_svc, "enabled_names", lambda: {"A001", "PAUSED", "OUTSIDE"})
-    monkeypatch.setattr(wf.kpi, "latest_store_status", lambda c: {"A001": "ACTIVE", "PAUSED": "SUSPENDED", "OUTSIDE": "ACTIVE"})
+    monkeypatch.setattr(wf.kpi, "latest_status", lambda c: {"A001": ("ACTIVE", "ACTIVE"), "PAUSED": ("SUSPENDED", "ACTIVE"),
+                                                            "OUTSIDE": ("ACTIVE", "")})
     monkeypatch.setattr(wf.sv, "is_excluded", lambda s: s == "OUTSIDE")
     raw["shelf"] = {**raw["shelf"], "B100000001": {"PAUSED"}, "B100000002": {"OUTSIDE"}, "B100000003": {"CLOSED"}}
     raw["tried"] = {"B100000004"}
@@ -1176,7 +1179,7 @@ def test_every_query_on_a_real_database(shop):
     lost = {x["sku"]: x for x in sr.lost_items(raw, AS_OF)}
     assert lost["B0GONE0001"]["who"] == "系统删除链" and lost["B0GONE0001"]["why"] == "价格规则"
     assert "B0ONLINE01" not in lost and wf.scope({st: {"max_online": 9.0, "setup_limit": 9.0}}, {st},
-                                                 wf.kpi.latest_store_status(cur.connection))[0]      # 最新一天状态是空的:照算
+                                                 wf.kpi.latest_status(cur.connection))[0]            # 最新一天两个状态都是空的:照算
 
 
 def test_titles_ranks_and_page_views_come_from_the_database(shop):
@@ -1240,6 +1243,24 @@ def test_empty_shelves_count_as_stopped_on_a_real_database(shop):
     assert rows["B0NOSTOCK1"]["d30"] == 27                                                       # 三天都从可卖天数里扣了
     said = {c[0]: c for c in sr.confirm(raw, list(rows.values()), [shop.st], AS_OF)[0]}
     assert said["整店停售"][1] == f"{shop.st} 3 天(12-14~12-15、12-18,库存清零)"
+
+
+def test_a_storefront_that_cannot_take_orders_counts_as_stopped_on_a_real_database(shop):
+    """店铺状态、在线数、库存都正常,前台却不可售、沃尔玛报 0 单:连着两份日报这样才算停售。
+    孤零零一份、那天其实有单、单数没拿到的,都不算。"""
+    shop.item("B0FRONTOFF", 90, events=[(90, "item_appeared", UP)])
+    front = {12: ("不可售", 0), 9: ("不可售", 0), 8: ("不可售", 0), 7: ("不可售", 2), 6: ("不可售", None), 5: ("不可售", 0), 2: ("不可售", 0)}
+    for ago in range(14, 0, -1):
+        state, orders = front.get(ago, ("可售", 1))
+        shop.day(ago, "ACTIVE", 50, 45, orders, state)
+    raw = shop.load()
+    off = {AS_OF - dt.timedelta(days=d) for d in (9, 8, 5)}              # 12 天前、2 天前各只有一份;7 天前有单;6 天前没拿到单数
+    assert sr.stop_days(raw, AS_OF) == {shop.st: off}
+    assert {why for _s, d, why in raw["kpi"] if d in off} == {sr.FRONT_OFF}
+    rows = {r["sku"]: r for r in sr.build(raw, AS_OF)}
+    assert rows["B0FRONTOFF"]["d30"] == 27
+    said = {c[0]: c for c in sr.confirm(raw, list(rows.values()), [shop.st], AS_OF)[0]}
+    assert said["整店停售"][1] == f"{shop.st} 3 天(12-11~12-12、12-15,前台不可售)"
 
 
 def test_awkward_shelf_histories_on_a_real_database(shop):

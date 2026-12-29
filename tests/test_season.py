@@ -796,9 +796,17 @@ def test_a_catch_up_run_lists_each_past_week_on_one_line():
     close = Tide(week=AGO(1), goods=5200, down=100, near={"xmas": (400, 150)})
     assert wf._past([quiet, ebb, close]) == [
         "  此前 3 周里有 2 周出过词(一周一行):",
-        "    12-07:5,000 款里 8.0% 大跌;退潮 pumpkin 400 款 75%、亚马逊类目 77 90 款 89%;快到线 lantern 100 款 45%",
-        "    12-14:5,200 款里 1.9% 大跌;快到线 xmas 400 款 38%"]
+        "    12-07:5,000 款里 8.0% 大跌;退潮 pumpkin 400 款 75%、亚马逊类目 77 90 款 89%;快到线 lantern 100 款 45%(保守估计 36%)",
+        "    12-14:5,200 款里 1.9% 大跌;快到线 xmas 400 款 38%(保守估计 33%)"]
     assert wf._past([quiet]) == [] and wf._past([]) == []
+    # 此前各周那一行也两个数都写:只写实际占比的话,62% 看着像过了线、却没算退潮
+    assert wf._past([Tide(week=AGO(1), goods=5200, down=100, near={"few": (40, 25)})])[1].endswith(";快到线 few 40 款 62%(保守估计 47%)")
+    # 当周的摘要:快到线的词两个数都写。40 款里 25 款大跌,实际占比过了半,没过线的是保守估计;
+    # 上一行「没有」也要写明看的是保守估计,不然「没有哪个词过半」底下紧跟着一个 62%
+    assert wf._terms(Tide(week=AGO(1), goods=5200, down=100, near={"few": (40, 25), "xmas": (400, 150)})) == [
+        "  退潮词:没有(按保守估计,没有哪个词的货过半大跌)",
+        "  快到线的词 2 个(不算:看的是保守估计,就是 95% 把握的下限,它还没到线;款数少的词实际占比过了半也可能是碰巧):"
+        "few 40 款 62%(保守估计 47%)、xmas 400 款 38%(保守估计 33%)"]
 
 
 def test_the_weekly_run_on_a_real_database(conn, monkeypatch):
@@ -829,7 +837,8 @@ def test_the_weekly_run_on_a_real_database(conn, monkeypatch):
     assert season.load(conn, DAY).terms == {} and set(season.load(conn, DAY).near) == {"lantern", "pumpkin", "pumpkin lantern"}
     monkeypatch.setattr(season, "MIN_GOODS", 41)                          # 改了统计的口径(一个词至少 41 款):只重算,不重读采集
     relearned = wf.run({"relearn": "1"}).splitlines()
-    assert relearned == ["✅ season_sync:重算了 27 周的退潮词(08-31 ~ 03-01 那一周),没有重读采集", "  退潮词:没有(没有哪个词的货过半大跌)"]
+    assert relearned == ["✅ season_sync:重算了 27 周的退潮词(08-31 ~ 03-01 那一周),没有重读采集",
+                         "  退潮词:没有(按保守估计,没有哪个词的货过半大跌)"]
     assert count() == (1360, 27)
     monkeypatch.undo()
 

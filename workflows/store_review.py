@@ -9,17 +9,29 @@
   python cli.py store_review -p views=2               # 近 60 天浏览不超过 2 次就算流量不好(缺省 0 次)
 
 **先跑 traffic_sync**(每家店近 60 天的浏览量,要一个多小时):浏览量看到 8 天以前的不用,「流量不好」这一类整类不判。
+两份报表只到了一份的店也不判,有的那一份照样写进在架逐款;远的那份到了,摘要里「浏览量说不说明问题」就有数。
+**流量不好的本周下多少是暂定的**(`services/store_review.REFILL_BY`,决定卡在所有者手里):每家店不超过上架额度还剩的、
+也不超过它近 8 周里实际上架最多的一周,全公司合起来不超过 UPC 池补完空位、已派工还没上架的和其余下架以后剩的;没人看的先下,一样的下可卖得久的。
 **也先跑 season_sync**(把采集到的亚马逊排名按周收好,几分钟):没收到上一周或上上周的,「过季」这一类整类不判。
 
 产出(缺省 <DATA_ROOT>/reports/store_review/,每次覆盖):
   数据确认.csv      每项检查的结果,和不通过会影响什么
-  店铺诊断.csv      每店达成率拆成五个数、主要短板、走势、停售日期、浏览量、还差几款高产货、各类处置的款数
+  店铺诊断.csv      每店达成率拆成五个数、主要短板(还没开卖的店不诊断)、走势、停售日期、浏览量、还差几款高产货、各类处置的款数
   货位产出表.csv    类目 × 采购价带:每个货位每月大约卖多少,补货先补哪里就看它
-  在架逐款.csv      每个在架款一行:处置、依据、浏览量、过季的依据、退货、预计月销售额
+  在架逐款.csv      每个在架款一行:处置、依据、浏览量(两份报表各是哪天的、只到一份的也写)、沃尔玛库存(没读到的空着;
+                    只是给人看,库存是 0 的照判)、过季的依据、退货、预计月销售额(同类款的平均,照这一款在本店自己
+                    近 180 天卖过几单、可卖了几天修正;只给过季的排先后,不当下架的理由。**数的大小没校准**:
+                    卖过的款估出来是之后实际卖出的三倍多,表头写着「只排先后」,别加起来当一家店的月销售额)
   高产候选.csv      手里过审、还没上架的高产货:归属店是谁、收不收得了
   retire_plan.csv   本周下架计划:已排队、断货、高退货、过季、流量不好(列 = 标准选品技能 B4);
                     要执行仍走 retire_push 写飞书删除表
-  找回清单.csv      近 90 天卖过、现在不在架的款:谁下的、为什么、采购现在有没有货
+  找回清单.csv      近 90 天卖过、现在不在架的款:谁下的、为什么、哪天下的、采购现在有没有货、分配现在能不能重新上
+                    (和发牌同一道闸);店铺或支付状态不正常、本周没参与的店里卖过的款也列(「店铺停了」;还挂在那家店里、
+                    没被下架的,原因里写明)。
+                    「结束日期已过」= 卖出以后一两天被人改了结束日期,谁改的还没查清:列出来是给所有者去查,本程序不改回去
+
+摘要「补货方向」下面有一句**照这个方向补本周大约每天多卖多少钱**:只按各店手里真正收得进来的高产货算(归属店收得了的,
+不超过这家店本周要补的),不按全部要补的款数;手里没有的货,方向再对也补不上。
 
 **只读**:数据库开只读事务,不写飞书、不调沃尔玛。口径、阈值的来历与验证数据见 `docs/store_review.md`;
 五类怎么判在 `services/store_review.arrange`,什么算过季在 `services/season`。
@@ -31,7 +43,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime
 from pathlib import Path
 
-from registry import db, paths
+from registry import db, paths, resources
 from services import alloc_sheet, alloc_survey as sv
 from services import clear_sheet, dispositions, kpi, listing_value as lv, report_csv, season
 from services import store_review as sr, store_targets, stores as stores_svc, textfmt, walmart_catalog
@@ -53,21 +65,32 @@ FIRST = {
     "店铺近 30 天偏弱": "同样的货近 30 天在这家店卖得比别家少,上个月还不弱(或还没有数)。先看「走势」和「停售日期」,再看「每款近30天浏览量」",
     "店铺可能偏弱,单太少或刚补满,还不能确定": "再看一个月的单量",
     "目标与上限不匹配": "这么少的货位做不到这个目标。改目标,或者改上限",
-    "没有单店短板": "这家店没有特别短的一项。差距在全公司:每个货位平均卖得比目标要的少",
+    lv.EVEN: "这家店没有特别短的一项。差距在全公司:每个货位平均卖得比目标要的少",
+    lv.UNOPENED: "现在一款都不在架,近 30 天也没有单:还没开卖(比如刚恢复的店),不谈短板。本周要补的是它的全部货位,先上多少由所有者在确认预览时定",
 }
+#: 在架逐款里预计月销售额那一列的表头:数只排得出谁高谁低,大小没校准(`docs/store_review.md`「预计月销售额」的限度),
+#: 表头上就写明,免得被加起来当金额用
+EST = "预计月销售额(美元,只排先后,数没校准)"
 #: 摘要里过季的款按带的词分,列几个词
 SEASON_TERMS = 6
 #: 下架计划「原因」一列写什么
 REASON = {sr.QUEUED: "周初已排队", sr.OOS: "持续断货", sr.RETURNS: "高退货", sr.SEASON: sr.SEASON, sr.UNSEEN: sr.UNSEEN}
+#: 流量不好的「补得上才下」:`sr.REFILL_BY` 里的每一条在摘要里怎么说(规则那一句, 压了多少那一句)
+REFILL_SAID = {sr.PACE: (f"也不超过它近 {sr.PACE_WEEKS} 周里实际上架最多的那一周", "按各店实际上架的快慢"),
+               sr.HAND: ("也不超过手里归属店收得了的高产货补完空位以后剩的", "按各店手里收得了的高产货"),
+               sr.UPC: ("全公司合起来不超过 UPC 池补完空位、已派工还没上架的和其余下架以后剩的", "UPC 不够")}
 
 
-def scope(cfg: dict, enabled, status: dict) -> tuple[dict, dict]:
-    """输入:限额表 + 在营店 + `kpi.latest_status()` 产物 → 输出:({店: 目标与额度}, {店: 不算的原因})。
+def scope(cfg: dict, enabled, status: dict) -> tuple[dict, dict, dict]:
+    """输入:限额表 + 在营店 + `kpi.latest_status()` 产物
+    → 输出:({店: 目标与额度}, {店: 不算的原因}, {其中因为店铺或支付状态不正常没算的店: 原因})。
 
     店铺状态和支付状态都要 ACTIVE(标准选品技能 A1,判断在 `kpi.off_sale`);`cap` 有效目标 = min(单店最大在线数,
     商品上限),任一为 0 或没填 = 不参与(A2)。没填目标的照常参与,只是算不出达成率;两个状态没拿到的也参与。
+    第三项给找回清单:这些店近 90 天卖过的款没人接着卖了,要列出来(规划外的、有效目标是 0 的不在里面)。
+    `assumed` = 限额表的上架限制没填,`list` 用的是 `LIST_PER_DAY`。
     """
-    take, skip = {}, {}
+    take, skip, stopped = {}, {}, {}
     for s in sorted(enabled):
         c = cfg.get(s) or {}
         most, limit = c.get("max_online") or 0, c.get("setup_limit") or 0
@@ -75,16 +98,16 @@ def scope(cfg: dict, enabled, status: dict) -> tuple[dict, dict]:
         if sv.is_excluded(s):
             skip[s] = "规划外"
         elif off:
-            skip[s] = off
+            skip[s] = stopped[s] = off
         elif not min(most, limit):
             skip[s] = "有效目标为 0 或没填"
         else:
             take[s] = {"gmv": c.get("gmv") or None, "orders": c.get("orders") or None,
                        "most": most, "limit": limit, "cap": min(most, limit),
-                       "list": int(c.get("daily_list") or LIST_PER_DAY),
+                       "list": int(c.get("daily_list") or LIST_PER_DAY), "assumed": not c.get("daily_list"),
                        "retire": int(c.get("daily_retire") or dispositions.DESTRUCTIVE_PER_STORE),
                        **{k: c.get(k) for k in ("categories", "channel", "lead_limit")}}
-    return take, skip
+    return take, skip, stopped
 
 
 def _params(params: dict) -> tuple[dict, date, int, dict | None]:
@@ -112,12 +135,12 @@ def run(params: dict) -> str:
     with db.pg_conn() as conn:
         conn.read_only = True
         status = kpi.latest_status(conn)
-        stores, skipped = scope(cfg, enabled, status)
+        stores, skipped, stopped = scope(cfg, enabled, status)
         if not stores:
             return "⛔ 没有一家店同时满足在营、店铺状态和支付状态正常、有效目标大于 0"
         selling = {s for s in enabled if not kpi.off_sale(*status.get(s, ("", "")))}
-        raw = sr.load(conn, sorted(stores), selling, win, now)
-        listed = set(walmart_catalog.shelf(conn, [s for s in enabled if not sv.is_excluded(s)]))      # 暂停的店也算(同 alloc_plan)
+        raw = sr.load(conn, sorted(stores), selling, win, now, stopped)
+        listed = walmart_catalog.shelf(conn, [s for s in enabled if not sv.is_excluded(s)])      # 暂停的店也算(同 alloc_plan)
 
     # ── 数据确认、产出表、补货方向 ────────────────────────────────────
     rows = sr.build(raw, as_of, now)
@@ -144,18 +167,24 @@ def run(params: dict) -> str:
     queued = {(s, k): (f"自动删除链已建议:{why}", do) for s, k, why, do in raw["queued"]}
     queued.update({(r["store"], r["sku"]): (f"删除表第 {r['rownum']} 行:{r['reason']}", r["action"] or "删除")
                    for r in sheet if r["result"] in clear_sheet.POLLABLE})
-    fill = sr.arrange(live, queued, oos, bad, raw["views"], stores, opens, as_of, skip, poor, raw["tide"])
+    # 不会再上的款和各自的原因(找回清单照写):刚因为没人看下掉的、高退货的、派了工的、还挂在哪家店的
+    barred = {**dict.fromkeys(raw["tried"], f"近 {sr.LOST_DAYS} 天因为{sr.UNSEEN}下过"), **dict.fromkeys(bad, sr.RETURNS),
+              **dict.fromkeys(held or (), "已经派工,还没上架"),
+              **{a: f"{'、'.join(sorted(on))} 还挂着这一款" for a, on in listed.items()}}
     with db.pg_conn() as conn:
         conn.read_only = True
-        taken = listed | set(held or ()) | set(bad) | raw["tried"]            # 高退货的、刚因为没人看下掉的不会再上
-        gated = []                                                            # 本来算高产货、被过季闸拦下的
-        ready = sr.stock(conn, stores, taken, raw["mine"], sr.refill(cells), as_of, raw["tide"], gated)
-    have = Counter(x["store"] for x in ready if x["fit"] == sr.FITS)
+        gated, dropped = [], {}                                               # 本来算高产货、被过季闸拦下的;没进手里的各是哪一步没过
+        ready = sr.stock(conn, stores, set(barred), raw["mine"], sr.refill(cells), as_of, raw["tide"], gated, dropped)
+    have, weeks, caps = Counter(x["store"] for x in ready if x["fit"] == sr.FITS), sr.pace(rows), {}
+    for s, o in opens.items():                                                # 流量不好的「补得上才下」拿这两个数量(`sr.REFILL_BY`)
+        o.update(have=have[s], best=max(weeks.get(s, {}).values(), default=0))
+    fill = sr.arrange(live, queued, oos, bad, raw["views"], stores, opens, as_of, skip, poor, raw["tide"], raw["upc_free"], caps=caps)
     for s, o in opens.items():
-        o.update(fill=fill[s], have=have[s], short=max(fill[s] - have[s], 0))
+        o.update(fill=fill[s], short=max(fill[s] - have[s], 0))
     mature = {asin: (sold, back) for asin, sold, back in raw["returns"]}
     for r in live:
         r["mature"], r["returned"] = mature.get(r["asin"], (0, 0))
+        r["qty"] = raw["qty"].get((r["store"], r["sku"]))                     # 此刻的沃尔玛库存;只给人看,不拿来判
 
     # ── 每家店差在哪 ────────────────────────────────────────────────────
     metrics, avg = sr.measure(raw, rows, table, stores, as_of)
@@ -164,11 +193,11 @@ def run(params: dict) -> str:
         m["before"] = before.get(s)
     diag = {s: lv.diagnose(m, avg) for s, m in metrics.items()}
     lost_late = []                                                            # 卖过、不在架,可是过了季没列进找回清单的
-    lost = sr.lost_items(raw, as_of, lost_late)
+    lost = sr.lost_items(raw, as_of, lost_late, ready, {**dropped, **barred})
     acts, by_store = Counter(r["act"] for r in live), defaultdict(Counter)
     for r in live:
         by_store[r["store"]][r["act"]] += 1
-    _write(out, checks, metrics, diag, opens, by_store, raw["rates"], cells, live, ready, lost)
+    _write(out, checks, metrics, diag, opens, by_store, raw["rates"], cells, live, ready, lost, raw["seen_days"])
 
     # ── 摘要 ────────────────────────────────────────────────────────────
     n = sum(acts[a] for a in sr.REMOVE)
@@ -185,10 +214,11 @@ def run(params: dict) -> str:
         L.append("  · 没给 held_csv:派了工、还没上架的款没从空位里扣,也可能还算在手里的高产货里")
     L += ["", _company(metrics, avg)]
     L += _season_lines(live, raw["tide"], as_of)
-    L += _traffic_lines(rows, raw, skip, poor, now)
+    L += _traffic_lines(rows, raw, skip, poor, now, caps)
     L.append(f"▍在架的其余款:卖过 {acts[lv.SOLD]:,},还在观察(可卖不满 {lv.MIN_SELL_DAYS} 天){acts[lv.WATCH]:,},保留 {acts[lv.KEEP]:,}")
-    L += _refill_lines(test, way, table, live)
+    L += _refill_lines(test, way, table, live, opens)
     L += _stock_lines(ready, opens, len(gated))
+    L += _pace_lines(rows, stores, opens, diag, ready)
     L += ["", "▍每家店差在哪(销售额达成 = 后面五个数相乘;要补 = 空位 + 下架腾出来的)"]
     L += textfmt.table(
         ["店铺", "销售额达成", "单量达成", "上满", "可卖天数", "结构", "店铺", "公司÷所需", "在架", "下架", "过季", "流量不好", "要补", "主要短板"],
@@ -196,25 +226,67 @@ def run(params: dict) -> str:
           f"{d['上满率']:.2f}", f"{d['可卖天数率']:.2f}", f"{d['结构系数']:.2f}", f"{d['店铺系数']:.2f}",
           "-" if d["公司产出÷所需"] is None else f"{d['公司产出÷所需']:.2f}", f"{m['online']:,}",
           *(f"{n:,}" for n in (sum(by_store[s][a] for a in sr.REMOVE), by_store[s][sr.SEASON], by_store[s][sr.UNSEEN], o["fill"])),
-          " " + d["主要短板"] + (f"(还有:{d['其余短板']})" if d["其余短板"] else "")]
+          " " + d["主要短板"] + (f"(还有:{d['其余短板']})" if d["其余短板"] else "") + _reach(d)]
          for s, d in _worst_first(diag) for m, o in ((metrics[s], opens[s]),)], align="<>>>>>>>>>>>><")
     moved = [f"{s} {m['trend']}" for s, m in metrics.items() if m["trend"].startswith("在")]
     if moved:
         L.append("▍近 15 天的单量跟全公司走得不一样:" + "、".join(moved))
-    if lost or lost_late:
-        who = Counter(x["who"] for x in lost)
-        L += ["", f"▍近 {sr.LOST_DAYS} 天卖过、现在不在架 {len(lost):,} 款(共卖过 ${sum(x['money'] for x in lost):,.0f};"
-              f"另有 {len(lost_late):,} 款过了季,没算进来):"
-              + "、".join(f"{k} {n:,}" for k, n in who.most_common())
-              + f";其中采购有货、别的店也没在卖的 {sum(x['stock_ok'] and not x['elsewhere'] for x in lost):,} 款"]
-    need = sum(fill.values())
+    L += _lost_lines(lost, len(lost_late))
+    need, sent = sum(fill.values()), sum(o["waiting"] for o in opens.values())      # 派了工的上架时才领号,和 `arrange` 留 UPC 同一笔账
     L.append(f"▍UPC 池剩 {raw['upc_free']:,} 个,补满空位和下架腾出来的大约要 {need:,} 个"
-             + (" ⚠ 不够" if raw["upc_free"] < need else ""))
+             + (f",已派工、还没上架的另要 {sent:,} 个" if sent else "") + (" ⚠ 不够" if raw["upc_free"] < need + sent else ""))
     if skipped:
         L.append("▍没算的店:" + "、".join(f"{s}({why})" for s, why in skipped.items()))
     L += ["", f"▍明细 7 份 → {out}",
           "  要执行:所有者确认后,把 retire_plan.csv 里状态是「计划」的行用 retire_push 写进飞书删除表"]
     return "\n".join(L)
+
+
+def _lost_lines(lost: list[dict], late: int) -> list[str]:
+    """输入:找回清单 + 过了季没列进来的款数 → 输出:找回清单那一段:谁下的各多少、分配现在能重新上的有几款;
+    停了的店里卖过的款另起一行数(它们不管还在不在架都列;其中还挂在那家店里、没被下架的有几款也数出来)。"""
+    if not (lost or late):
+        return []
+    ours, away = ([x for x in lost if (x["who"] == sr.STORE_OFF) == off] for off in (False, True))
+    lines = ["", f"▍近 {sr.LOST_DAYS} 天卖过、现在不在架 {len(ours):,} 款(共卖过 ${sum(x['money'] for x in ours):,.0f};"
+             f"另有 {late:,} 款过了季,没算进来):" + "、".join(f"{k} {n:,}" for k, n in Counter(x["who"] for x in ours).most_common())
+             + f";其中分配现在能重新上的 {sum(bool(x['again']) for x in ours):,} 款(和发牌同一道闸;其余的各卡在哪,见找回清单)"]
+    if ended := sum(x["who"] == sr.ENDED for x in ours):
+        lines.append(f"  「{sr.ENDED}」的 {ended:,} 款目录里还在、只是不可售,本系统的删除和停用记录里都没有:多半是卖出以后一两天被改了结束日期,"
+                     "谁改的要查;本程序不把结束日期改回去")
+    if away:
+        lines.append(f"  另有 {len(away):,} 款是停了、本周没参与的店近 {sr.LOST_DAYS} 天卖过的(共卖过 ${sum(x['money'] for x in away):,.0f}):"
+                     + "、".join(f"{s} {n:,}" for s, n in Counter(x["store"] for x in away).most_common()) + ";其中"
+                     + (f" {on:,} 款在那家店里还挂着、没被下架," if (on := sum(x["on"] for x in away)) else "")
+                     + f"分配现在能上到别的店的 {sum(bool(x['again']) for x in away):,} 款")
+    return lines
+
+
+def _reach(d: dict) -> str:
+    """输入:一家店的诊断 → 输出:没有单店短板、可是离目标还远的店补一句:货架上满、每款按全公司平均卖,能到目标的几成
+    (目标和上限配不上;连一成都不到的另有「目标与上限不匹配」)。别的店是空串。"""
+    part = d["公司产出÷所需"]
+    return f";货架上满、每款按全公司平均卖,也只到目标的 {part:.0%}" if d["主要短板"] == lv.EVEN and part is not None and part < 1 else ""
+
+
+def _pace_lines(rows: list[dict], stores: dict, opens: dict, diag: dict, ready: list[dict]) -> list[str]:
+    """输入:全部行 + {参与的店: 目标与额度} + 各店空位与补货 + 诊断 + 手里的高产货 → 输出:本周要补的、实际上得了的、手里有的,
+    三个数放在一行;还没开卖的店占了要补的多少。
+
+    实际上架按系统第一次看到这一款的日子数,从截止日往回七天一段,看近 `sr.PACE_WEEKS` 段里最多的一段和最近一段(`sr.pace`,
+    流量不好的本周下多少用的也是它)。
+    限额表的上架限制没填的店按每天 `LIST_PER_DAY` 款算(等于不限),有几家要写出来:要补的数没有被上架额度压过。
+    """
+    need, fit = sum(o["fill"] for o in opens.values()), Counter(x["fit"] for x in ready)
+    weeks = sum(sr.pace(rows).values(), Counter())
+    blank, new = sum(c["assumed"] for c in stores.values()), {s: opens[s]["fill"] for s, d in diag.items() if d["主要短板"] == lv.UNOPENED}
+    lines = [f"▍补货的三个数放在一起看:本周要补 {need:,} 款;参与的店近 {sr.PACE_WEEKS} 周实际上架最多的一周 {max(weeks.values(), default=0):,} 款、"
+             f"最近一周 {weeks[0]:,} 款;手里归属店收得了的高产货 {fit[sr.FITS]:,} 款(另有没有归属店的 {fit[sr.NO_OWNER]:,} 款)"
+             + (f"。{blank} 家店的限额表没填「{resources.RETIRE_LIMITS.fields.max_daily_list}」,按每天 {LIST_PER_DAY} 款算(等于不限)" if blank else "")]
+    if new:
+        lines.append(f"  要补的里面 {sum(new.values()):,} 款" + (f"({sum(new.values()) / need:.0%})" if need else "")
+                     + f"是还没开卖的店的({'、'.join(f'{s} {n:,}' for s, n in new.items())}):先上多少由所有者在确认预览时定")
+    return lines
 
 
 def _who(stores: dict, skipped: dict) -> tuple:
@@ -259,7 +331,8 @@ def _later(live: list[dict], what: str) -> str:
 
 def _season_lines(live: list[dict], tide, as_of: date) -> list[str]:
     """输入:处置完的在架行 + 排名与退潮词 + 截止日 → 输出:过季的一共多少、带的是哪些词、本周下多少;
-    带退潮词可是没算过季的各是什么原因;对照(不带退潮词的款里,自己那三条碰巧都满足的占多少);哪些词快到线了、还没过半。"""
+    带退潮词可是没算过季的各是什么原因;对照(不带退潮词的款里,自己那三条碰巧都满足的占多少);哪些词快到线了
+    (实际占比和保守估计都写:没过线的是保守估计,实际占比可能已经过半)。"""
     if tide.gap(as_of):
         return [f"▍过季:本周不判({tide.gap(as_of)},先跑 season_sync)"]
     if not tide.tops:
@@ -281,40 +354,94 @@ def _season_lines(live: list[dict], tide, as_of: date) -> list[str]:
                      "掉下来以后没卖出过;带退潮词的常年货被错判的机会拿这个比例估")
     near = sorted(tide.near.items(), key=lambda x: (-x[1][1] / x[1][0], x[0]))[:SEASON_TERMS]
     if near:
-        lines.append("  快到线的词(带这个词的货要过半大跌才算退潮):"
-                     + "、".join(f"「{season.Off(t, n, k).name}」{n:,} 款里 {k / n:.0%}" for t, (n, k) in near))
+        lines.append(f"  快到线的词(算不算退潮看保守估计,就是 95% 把握的下限,要到 {season.line(tide.goods, tide.down):.0%};"
+                     "款数少的词,实际占比过了半也可能是碰巧,不算):"
+                     + "、".join(f"「{off.name}」{n:,} 款里 {k / n:.0%}(保守估计 {off.sure:.0%})" for t, (n, k) in near for off in (season.Off(t, n, k),)))
     return lines
 
 
-def _traffic_lines(rows: list[dict], raw: dict, skip: set, poor: int, now: bool) -> list[str]:
-    """输入:处置完的行 + 取数产物 + 不判流量的店 + 门槛 + 是不是正式跑 → 输出:流量不好的下多少、没判的有多少、浏览量说不说明问题。"""
+def _cap_lines(caps: dict) -> list[str]:
+    """输入:`arrange()` 填的收集器 → 输出:流量不好的本周下多少是怎么定的:量法(暂定)、只按上架额度会下多少、
+    哪一条压到了多少、被压的是哪几家店。一款流量不好的都没有就不说。"""
+    per = {s: c for s, c in caps.items() if s and c["hit"]}
+    if not per:
+        return []
+    spare, own = caps[""]["upc"], [k for k in sr.REFILL_BY if k != sr.UPC]
+    a, b, n = (sum(c[k] for c in per.values()) for k in ("quota", "own", "down"))
+    lines = ["  本周下多少怎么定的(暂定,等所有者答复):每家店不超过上架额度补完空位以后还剩的"
+             + "".join(f",{REFILL_SAID[k][0]}" for k in own)
+             + (f";{REFILL_SAID[sr.UPC][0]}(本周 {spare:,} 个)" if spare is not None else "")]
+    if not own and spare is None:
+        return lines
+    lines.append(f"  只按上架额度本周会下 {a:,} 款" + (f";{'、'.join(REFILL_SAID[k][1] for k in own)}是 {b:,} 款" if b < a else "")
+                 + (f";{REFILL_SAID[sr.UPC][1]},最后下 {n:,} 款" if n < b else "") + (":另外几条本周都没卡住" if n == a else ""))
+    cut = sorted(((c["quota"] - c["down"], s) for s, c in per.items() if c["down"] < c["quota"]), key=lambda x: (-x[0], x[1]))
+    if cut:
+        lines.append("  被压下来的店(只按上架额度下几款 → 本周下几款):" + "、".join(
+            f"{s} {c['quota']:,} → {c['down']:,}({'、'.join(filter(None, (c['why'].removeprefix('这家店'), REFILL_SAID[sr.UPC][1] * (c['down'] < c['own']))))})"
+            for _n, s in cut for c in (per[s],)))
+    return lines
+
+
+def _traffic_lines(rows: list[dict], raw: dict, skip: set, poor: int, now: bool, caps: dict | None = None) -> list[str]:
+    """输入:处置完的行 + 取数产物 + 不判流量的店 + 门槛 + 是不是正式跑(+ `arrange()` 填的收集器)
+    → 输出:流量不好的下多少、本周下多少是哪一条定的、其中库存是 0 的有多少、没判的有多少、哪些店两份报表只到了一份、
+    浏览量说不说明问题(只要远的那份,一家店两份都齐的都没有也照说)。"""
+    half = {s: two for s, two in raw["seen_days"].items() if None in two}
+    tail = ([f"  两份浏览量只到了一份的店 {len(half)} 家(两份都齐才判;有的那份已经写进在架逐款):"
+             + "、".join(f"{s} {_two(two)}" for s, two in sorted(half.items()))]
+            if half else [])
+    bands, lost = sr.by_views(rows, raw["views"])
+    if bands:
+        tail.append("  浏览量说不说明问题:按 31~60 天前的浏览量分档,之后 30 天每千款卖出 "
+                    + "、".join(f"{name}的 {x.orders / x.months * 1000:.1f} 单({x.n:,} 款)" for name, x in bands.items())
+                    + (f"。后来下掉的有 {lost:,} 款报表里没有,没算进来:下掉的多半没人看,「0 次」那一档会偏高" if lost else ""))
     if not raw["seen_to"]:
-        return ["▍流量不好:没有近 60 天的浏览量,一款没判。" + ("先跑 traffic_sync(要一个多小时)再重跑本命令" if now else "那时候的没有留着")]
+        return [f"▍流量不好:{'没有哪家店两份浏览量都齐' if half else '没有近 60 天的浏览量'},一款没判。"
+                + ("先跑 traffic_sync(要一个多小时)再重跑本命令" if now else "那时候的没有留着")] + tail
     live = [r for r in rows if r["online"]]
-    hit, kept = sum(r["hit"] == sr.UNSEEN for r in live), [r for r in live if r["act"] == lv.KEEP]
-    lines = [f"▍流量不好 {hit:,} 款(可卖满 {lv.MIN_SELL_DAYS} 天、近 {sr.SOLD_DAYS} 天没有店卖出过、近 60 天浏览不超过 {poor} 次;"
+    hit, kept = [r for r in live if r["hit"] == sr.UNSEEN], [r for r in live if r["act"] == lv.KEEP]
+    lines = [f"▍流量不好 {len(hit):,} 款(可卖满 {lv.MIN_SELL_DAYS} 天、近 {sr.SOLD_DAYS} 天没有店卖出过、近 60 天浏览不超过 {poor} 次;"
              f"浏览量看到 {min(raw['seen_to'].values()):%m-%d}):{_later(live, sr.UNSEEN)}" + ("(本周的额度补得上才下)" if hit else "")]
+    lines += _cap_lines(caps or {})
+    if zero := sum(r.get("qty") is not None and r["qty"] <= 0 for r in hit):
+        lines.append(f"  这 {len(hit):,} 款里 {zero:,} 款的沃尔玛库存是 0" + (f"(另有 {n:,} 款没读到库存)" if (n := sum(r.get("qty") is None for r in hit)) else "")
+                     + ":库存是 0 的款买不了,没人看不一定赖货。要不要因此不判等所有者定,现在照判;逐款见在架逐款的「沃尔玛库存」")
     if blank := sum(None in r["views"] and r["store"] not in skip for r in kept):
         lines.append(f"  另有 {blank:,} 款也一直没卖过,但两张报表里至少一张没有它的浏览量,没判")
     if dull := Counter(r["store"] for r in kept if None not in r["views"] and sum(r["views"]) <= poor):
         lines.append(f"  另有 {sum(dull.values()):,} 款也没人看,没判:{'、'.join(f'{s} {n:,}' for s, n in dull.most_common())}"
                      f"(这家店没过上面的检查,或者近 60 天停着、可卖不到 {sr.SEEN_DAYS} 天)")
-    bands, lost = sr.by_views(rows, raw["views"])
-    if bands:
-        lines.append("  浏览量说不说明问题:按 31~60 天前的浏览量分档,之后 30 天每千款卖出 "
-                     + "、".join(f"{name}的 {x.orders / x.months * 1000:.1f} 单({x.n:,} 款)" for name, x in bands.items())
-                     + (f"。后来下掉的有 {lost:,} 款报表里没有,没算进来:下掉的多半没人看,「0 次」那一档会偏高" if lost else ""))
-    return lines
+    return lines + tail
 
 
-def _refill_lines(test: lv.Check, way: dict, table, live: list[dict]) -> list[str]:
-    """输入:补货方向的回测 + 补货方向 + 产出表 + 在架行 → 输出:补货方向一段。"""
+def _refill_lines(test: lv.Check, way: dict, table, live: list[dict], opens: dict) -> list[str]:
+    """输入:补货方向的回测 + 补货方向 + 产出表 + 在架行 + 各店空位与补货(`fill` 本周要补几款、`have` 手里归属店收得了的高产货)
+    → 输出:补货方向一段,和照这个方向补本周大约每天多卖多少钱。
+
+    多卖多少**只按本周真正收得进来的高产货算**(每家店手里归属店收得了的,不超过它本周要补的),不按全部要补的款数:手里没有的货,
+    方向再对也补不上。款数 × 不照方向补会落在高产格子以外的比例(拿近两个月上架的款估)× 回测里同一家店同一个月高产格子的新款
+    每个货位每月多卖的钱(`Check.gap` 那个区间和它的中点)÷ 30。
+    """
     if not test.way_ok:
         return ["▍补货方向:没过回测,本周不用。补货照旧按产品分排,货位产出表只供参考"]
     new = [way[table.cell(r)].way for r in live if lv.is_new(r)]
-    said = (f"近两个月上架的 {len(new):,} 款里,{sum(w not in lv.GOOD for w in new) / len(new):.0%} 不在高产格子里。" if new else "")
-    return [f"▍补货方向:{said}回测里高产格子的新款每个货位每月卖 ${test.good.value:.2f},其余的 ${test.rest.value:.2f}。类目从高到低:"
-            + " > ".join(c for c, _ in _by_category(way))]
+    away = sum(w not in lv.GOOD for w in new) / len(new) if new else None
+    said = f"近两个月上架的 {len(new):,} 款里,{away:.0%} 不在高产格子里。" if new else ""
+    lines = [f"▍补货方向:{said}回测里高产格子的新款每个货位每月卖 ${test.good.value:.2f},其余的 ${test.rest.value:.2f}。类目从高到低:"
+             + " > ".join(c for c, _ in _by_category(way))]
+    got, need = sum(min(o["have"], o["fill"]) for o in opens.values()), sum(o["fill"] for o in opens.values())
+    if not got:
+        return lines + ["  照这个方向补,本周多卖不了钱:" + (f"要补的店手里一款收得进来的高产货都没有(本周一共要补 {need:,} 款)" if need else "本周没有要补的位置")]
+    hand = (f"各店真正收得进来的高产货 {got:,} 款(每家店手里归属店收得了的,不超过它本周要补的"
+            + (f";本周一共要补 {need:,} 款,手里没有那么多)" if need > got else ")"))
+    if away is None:
+        return lines + [f"  照这个方向补本周多卖多少算不出来:近两个月没有新上架的款,估不出不照方向补会差多少。{hand}"]
+    (lo, hi), usd = test.gap, lambda v: f"${v:,.0f}" if v >= 10 else f"${v:.2f}"      # noqa: E731
+    low, mid, high = (got * away * gap / 30 for gap in (lo, (lo + hi) / 2, hi))
+    return lines + [f"  照这个方向补,本周大约每天多卖 {usd(mid)}(少则 {usd(low)},多则 {usd(high)}):只算{hand};"
+                    f"不照方向补,照近两个月上架的样子其中 {away:.0%} 会是高产格子以外的款,把这些换成高产格子的款,每个货位每月多卖 ${(lo + hi) / 2:.2f}"
+                    f"(${lo:.2f}~${hi:.2f},回测里同一家店同一个月的差距)"]
 
 
 def _stock_lines(ready: list[dict], opens: dict, gated: int = 0) -> list[str]:
@@ -376,8 +503,14 @@ def _save_checks(out: Path, checks) -> None:
     report_csv.write_to(out / "数据确认.csv", ["检查", "结果", "通过线", "状态", "不过时的影响"], checks)
 
 
-def _write(out: Path, checks, metrics, diag, opens, by_store, rates, cells, live, ready, lost) -> None:
-    """输入:各步结果 → 输出:无,写 7 份 csv 到 `out`。"""
+def _two(days: tuple) -> str:
+    """输入:一家店两份浏览量报表各是哪天的(近的, 远的),没到的是 None → 输出:在架逐款里那一格(摘要里点名只到一份的店也用它)。"""
+    near, far = days
+    return f"两份都有:截到 {near}、{far}" if near and far else f"只有近 30 天那份:截到 {near}" if near else f"只有 31~60 天前那份:截到 {far}"
+
+
+def _write(out: Path, checks, metrics, diag, opens, by_store, rates, cells, live, ready, lost, seen_days) -> None:
+    """输入:各步结果(最后一项 = {店: 两份浏览量报表各是哪天的})→ 输出:无,写 7 份 csv 到 `out`。"""
     save = lambda name, head, body: report_csv.write_to(out / name, head, body)      # noqa: E731
     blank = lambda v, n=2: "" if v is None else round(v, n)      # noqa: E731
     _save_checks(out, checks)
@@ -394,7 +527,7 @@ def _write(out: Path, checks, metrics, diag, opens, by_store, rates, cells, live
           "实际每货位月销售额", "目标所需每货位月销售额", "每款近30天浏览量", "近30天可卖天数", "停售日期(近60天)",
           "准时送达率(%)", "取消率(%)", "退款率(%)",
           "在架", "有效目标", "待上架", "空位", "计划下架数", "周目标补货量", "手里的高产货", "还缺几款高产货", *acts, "卖过但已不在架"],
-         [[s, d["主要短板"], d["其余短板"], FIRST[d["主要短板"]], *(blank(d[k], 3) for k in factors), blank(m["before"], 3), m["trend"],
+         [[s, d["主要短板"], d["其余短板"], FIRST[d["主要短板"]] + _reach(d), *(blank(d[k], 3) for k in factors), blank(m["before"], 3), m["trend"],
            blank(m["target"]), round(m["gmv30"] / 30, 2), round(m["gmv_before"] / 30, 2), blank(m["goal"]),
            round(m["o30"] / 30, 2), round(m["o15"] / 15, 2), blank(_orders_rate(m), 3), round(m["gmv30"] / m["o30"], 2) if m["o30"] else "",
            round(d["实际每货位"], 3), blank(d["目标所需每货位"], 3), round(sum(seen[s]) / len(seen[s]), 2) if seen[s] else "",
@@ -406,11 +539,15 @@ def _write(out: Path, checks, metrics, diag, opens, by_store, rates, cells, live
 
     save("货位产出表.csv", list(cells[0]) if cells else [], [list(c.values()) for c in cells])
 
-    save("在架逐款.csv", ["店铺", "SKU", "ASIN", "处置", "依据", "近30天浏览量", "31~60天前浏览量", "过季", "预计月销售额(美元)", "亚马逊类目",
-                      "采购价", "售价", "亚马逊排名", "上架日期", "上架天数", "可卖天数", "本店近60天单数", f"全店近{sr.SOLD_DAYS}天单数",
+    two = {s: _two(days) for s, days in seen_days.items()}
+    save("在架逐款.csv", ["店铺", "SKU", "ASIN", "处置", "依据", "近30天浏览量", "31~60天前浏览量", "浏览量报表(两份都有才判流量)", "沃尔玛库存",
+                      "过季", EST, "亚马逊类目",
+                      "采购价", "售价", "亚马逊排名", "上架日期", "上架天数", "可卖天数", "本店近60天单数", f"本店近{sr.SOLD_DAYS}天单数",
+                      f"全店近{sr.SOLD_DAYS}天单数",
                       "成熟销量", "实物退货", "退货判定", "最新采集", "标题"],
-         [[r["store"], r["sku"], r["asin"], r["act"], r["why"], *(blank(v) for v in r["views"]), r["season"] or "", blank(r["est"], 3),
-           r["cat"], blank(r["cost"]), blank(r["price"]), r["bsr"], r["listed"], r["age"], r["sell_days"], r["o60"], r["sold"],
+         [[r["store"], r["sku"], r["asin"], r["act"], r["why"], *(blank(v) for v in r["views"]), two.get(r["store"], "没有,或者太旧"),
+           blank(r["qty"], 0), r["season"] or "", blank(r["est"], 3),
+           r["cat"], blank(r["cost"]), blank(r["price"]), r["bsr"], r["listed"], r["age"], r["sell_days"], r["o60"], r["own"], r["sold"],
            r["mature"], r["returned"], sr.return_verdict(r["mature"], r["returned"]) if r["mature"] else "",
            r["scraped"], r["title"]] for r in live])
 
@@ -420,12 +557,12 @@ def _write(out: Path, checks, metrics, diag, opens, by_store, rates, cells, live
            x["walmart"], x["lead"], round(x["score"], 1), x["scraped"]] for x in ready])
 
     now, first = f"{datetime.now():%Y-%m-%d %H:%M}", {a: i for i, a in enumerate(sr.REMOVE)}
-    plan = sorted((r for r in live if r["act"] in first),
-                  key=lambda r: (r["store"], first[r["act"]], r["est"] or 0.0, r["sku"]))
+    plan = sorted((r for r in live if r["act"] in first),                     # 流量不好的照下架的先后写(`sr.poor_first`)
+                  key=lambda r: (r["store"], first[r["act"]], sr.poor_first(r) if r["act"] == sr.UNSEEN else (r["est"] or 0.0, r["sku"])))
     save("retire_plan.csv", ["店铺", "SKU", "ASIN", "动作", "原因", "证据", "来源", "状态", "写入预览号", "写入时间", "更新时间"],
          [[r["store"], r["sku"], r["asin"], r["do"], REASON[r["act"]], r["why"],
            *(("周初已排队", "已写入") if r["act"] == sr.QUEUED else ("本周建议", "计划")), "", "", now] for r in plan])
     save("找回清单.csv", ["店铺", "SKU", "ASIN", "近90天单数", "近90天销售额(美元)", "最近成交", "谁下的", "原因", "下架日期",
-                      "采购现在有货", "现在在哪家店在架"],
+                      "采购现在有货", "现在在哪家店在架", "分配现在能不能上", "能上给谁、不能卡在哪"],
          [[x["store"], x["sku"], x["asin"], x["orders"], x["money"], x["last"], x["who"], x["why"], x["at"],
-           "是" if x["stock_ok"] else "否或没采到", x["elsewhere"]] for x in lost])
+           x["stock"], x["elsewhere"], "能" if x["again"] else "不能", x["how"]] for x in lost])

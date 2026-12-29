@@ -241,8 +241,13 @@ def ebbing(counts: dict[str, tuple[int, int]], goods: int, down: int, most: floa
     是平均的五倍,可是红色的锅铲不是圣诞货)。全部货里大跌的多到六分之一以上(整体行情不好)时线跟着抬高,
     到三分之一哪个词都过不了。
     """
-    line = max(MOST if most is None else most, LIFT * down / goods) if goods else 1.0
-    return {t: (n, k) for t, (n, k) in counts.items() if n >= MIN_GOODS and _floor(k, n) >= line}
+    bar = line(goods, down, most)
+    return {t: (n, k) for t, (n, k) in counts.items() if n >= MIN_GOODS and _floor(k, n) >= bar}
+
+
+def line(goods: int, down: int, most: float | None = None) -> float:
+    """输入:全部货的款数、其中大跌的(+ 占比的线,不给 = `MOST`)→ 输出:一个词大跌的占比(保守估计,`Off.sure`)要到多少才算退潮。"""
+    return max(MOST if most is None else most, LIFT * down / goods) if goods else 1.0
 
 
 @dataclass(frozen=True)
@@ -267,6 +272,11 @@ class Off:
     @property
     def drop(self) -> float:
         return self.rank / self.peak if self.rank and self.peak else 0.0
+
+    @property
+    def sure(self) -> float:
+        """带这个词的货里大跌的占比至少是多少(保守估计,95% 把握的下限)。算不算退潮看的是它,不是 `down / goods`。"""
+        return _floor(self.down, self.goods)
 
     @property
     def kind(self) -> str:

@@ -7,7 +7,8 @@
 三步:
   1. `fit()`         产出表:亚马逊类目 × 采购价带 → 每款每月出多少单;
   2. `directions()`  补货方向:每格每货位月销售额相当于全公司平均的几倍;
-  3. `judge()`       每个在架款:卖过没有、可卖满 60 天没有、预计每月卖多少(下架时排先后用)。
+  3. `judge()`       每个在架款:卖过没有、可卖满 60 天没有、预计每月卖多少(格子的单数照这一款在本店自己的记录修正;
+                     只给过季的排先后、给人看)。
 **自检** `replay()`:回到过去某一天,只用当时知道的数据算一遍补货方向,看之后 30 天新上架的款里,高产格子的
 是不是真的比其余的卖得多。分不出高低,本周就不用这个方向(`Check.way_ok`)。
 
@@ -25,6 +26,7 @@
                           扣掉消失之后的日子)
   quiet                   订单看得见的那段时间里真正可卖的天数(没卖过的款 = 已经多久没单)
   o60 gmv60 o30 gmv30     本店这个 SKU 近 60 / 30 天的单数与销售额
+  own                     本店这个 SKU 在 `quiet` 那段时间里的单数。和 `quiet` 是**同一家店、同一段日子**,单款的预计只拿这一对算
   sold                    全部店铺这个 ASIN 的单数,本店没写 ASIN 的也算(订单看得见的那段时间)
 
 **亚马逊排名不进模型**:加进来区分度只从 0.667 到 0.675,而且我们一出单就去亚马逊采购,会把排名
@@ -96,10 +98,17 @@ class Table:
         """输入:一格 → 输出:每款每月单数。"""
         return self.rate.get(c, self.base * math.prod(e.get(lv, 1.0) for e, lv in zip(self.effect, c)))
 
-    def after_silence(self, row: dict, days: float) -> float:
-        """输入:一行 + 已经连续多少个可卖日 0 单 → 输出:之后每月的预计单数。"""
+    def after_record(self, row: dict, orders: float, days: float) -> float:
+        """输入:一行 + 这一款在 `days` 个可卖日里出了几单 → 输出:之后每月的预计单数。
+
+        同一格里的款有好有差(差多少就是 `shape`,`fit()` 量出来的那一个):格子的每月单数 × (shape + 单数) ÷ (shape + 格子的
+        每月单数 × 可卖月数)。一单没出的,可卖得越久估得越低;出过单的往上修,出得越多、用的日子越短修得越多。
+        **单数和可卖天数要是同一家店、同一段日子的**:拿全部店的单数配本店的可卖天数,别的店卖了五单、本店才上架十天的款会估得离谱。
+        **数的大小没校准过**,只拿来排先后:`shape` 是从单数的离散程度量的,第一次真跑里卖过的款照它估出来比之后实际卖的高
+        (文档「补什么货」第 3 条的限度)。
+        """
         mu = self.orders(row)
-        return mu * self.shape / (self.shape + mu * max(days, 0) / 30)
+        return mu * (self.shape + orders) / (self.shape + mu * max(days, 0) / 30)
 
 
 def fit(rows) -> Table:
@@ -261,10 +270,13 @@ SOLD, WATCH, KEEP = "卖过", "观察", "保留"
 def judge(rows, t: Table) -> None:
     """输入:还在架的行 + 产出表 → 输出:无,写回每一行。
 
-    `est` 预计月销售额(放在平均水平的店里;没有售价的算不出 = None)、`verdict` 三选一、`why` 一句话依据。
+    `est` 预计月销售额 = 格子的每月单数照这一款在本店自己的记录修正(`Table.after_record`:`own` 单、`quiet` 个可卖日)× 售价;
+    没有售价的算不出 = None。格子的单数是全公司的,没按这家店的强弱另调。`verdict` 三选一、`why` 一句话依据。
+    **`est` 不进 `verdict`**:只给过季的排先后(排名掉得一样多的,先下预计卖得少的),和写进在架逐款给人看。
+    原来不管卖没卖过都按「一单没出」算(2026-12-29 改):第一次真跑里卖过的款和从没卖过的估出来一样多,实测前者是后者的六倍上下。
     """
     for r in rows:
-        r["est"] = None if r["price"] is None else t.after_silence(r, r["quiet"]) * r["price"]
+        r["est"] = None if r["price"] is None else t.after_record(r, r["own"], r["quiet"]) * r["price"]
         if r["sold"]:
             r["verdict"], r["why"] = SOLD, "有店铺卖出过"
         elif r["sell_days"] < MIN_SELL_DAYS:
@@ -331,6 +343,8 @@ MISMATCH = 0.1
 SETTLE_AGE, SETTLE_SHARE = 45, 0.5
 #: 近 15 天的单数和该有的差这么多倍误差才说在涨、在掉;照公司走势本该不到这么多单的不下结论
 TREND_Z, TREND_MIN = 2.0, 5
+#: 哪一项都不短的店;一款都不在架、近 30 天也没有单的店(比如刚恢复的):还没开卖,不拿短板去说它
+EVEN, UNOPENED = "没有单店短板", "还没开卖"
 
 
 def diagnose(s: dict, avg_yield: float) -> dict:
@@ -342,6 +356,7 @@ def diagnose(s: dict, avg_yield: float) -> dict:
     几乎没单的店会显得毫无误差)、young(近 30 天的货位里新上架的占几成)、blocked(名额被不可售的款占着)、
     before(上一个 30 天的店铺系数,算不出 = None)、silent(最近几天突然一单都没有:排在所有短板前面,先查清再谈货)。
     上满率用 30 天的平均在架数:刚补满的新店不会被说成「店铺自身偏弱」。30 天一直停售的店看现在在架几款,不算短板。
+    现在一款都不在架、近 30 天也没有销售额的店是「还没开卖」(`UNOPENED`):五个数照算,只是不点短板。
 
     恒等式:达成率 = 上满率 × 可卖天数率 × 结构系数 × 店铺系数 × 公司产出 ÷ 目标所需产出。
     最后一项对所有店都一样小的时候,问题不在某一家店。没填目标的店,达成率和最后一项留空,其余照算。
@@ -354,6 +369,8 @@ def diagnose(s: dict, avg_yield: float) -> dict:
     out = {"达成率": s["gmv30"] / 30 / s["target"] if need else None, "目标所需每货位": need, "实际每货位": slot,
            "上满率": full, "可卖天数率": days, "结构系数": s["mix"], "店铺系数": own,
            "公司产出÷所需": avg_yield / need if need else None}
+    if not s["online"] and not s["gmv30"]:
+        return {**out, "主要短板": UNOPENED, "其余短板": ""}
     first = ["突然没单"] if s["silent"] else []
     if need and avg_yield / need < MISMATCH:
         first.append("目标与上限不匹配")
@@ -370,7 +387,7 @@ def diagnose(s: dict, avg_yield: float) -> dict:
     short = first + [name for name, v in sorted(weak.items(), key=lambda kv: kv[1]) if v < WEAK]
     if unsure:
         short.append("店铺可能偏弱,单太少或刚补满,还不能确定")
-    return {**out, "主要短板": short[0] if short else "没有单店短板", "其余短板": "、".join(short[1:])}
+    return {**out, "主要短板": short[0] if short else EVEN, "其余短板": "、".join(short[1:])}
 
 
 def trend(near: int, before: int, share: float) -> str:

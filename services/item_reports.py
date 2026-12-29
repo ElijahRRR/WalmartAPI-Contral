@@ -47,6 +47,7 @@ from datetime import datetime, timedelta, timezone
 
 from api import reports
 from registry import db, paths
+from services import kpi
 
 logger = logging.getLogger("services.item_reports")
 
@@ -371,14 +372,17 @@ def fetch(store: dict, workflow: str, *, report_type: str = REPORT_TYPE, version
           queue: bool = False, wait_min: int = DEFAULT_WAIT_MIN, poll_secs: int = DEFAULT_POLL_SECS,
           renew: bool = False) -> dict:
     """输入:店铺 + 谁发起的 + 哪种报表(版本、请求体、数据范围、台账备注)
-    → 输出:{outcome, note, row_id, request_id, submitted_at, created, blob}。
+    → 输出:{outcome, note, row_id, request_id, submitted_at, created, blob, retry_at}。
 
     `outcome`:ready(`blob` = 下载好的原件,台账停在 ready,写完库由调用方 mark_applied)/
     quota(这小时的创建额度没了)/ timeout(留在台账,下回接着等)/ error。`created` = 是不是这一次新建的。
+    `retry_at` = quota 时沃尔玛回复里写的额度恢复时间(UTC;没写、或者是本地桶拦的 = None),也写进 `note` 和日志
+    (北京时间):什么时候能再跑以它为准,**不在这里等、不重试**。
     先看台账有没有没落定的,有就接着等,没有才「先落 pending 再 POST」。网络类异常**抛出**交店级补试;
     补试进来先查台账,已建的接着等,不二次创建。
     · `same_note`:只接着等备注一模一样的那一份(同一种报表要好几个日期时用,备注里写着日期);
-    · `queue`:创建额度每店每小时一份、所有类型共用。缺省没额度就放弃;给了就先睡到有额度再建;
+    · `queue`:创建额度**按**每店每小时一份、所有类型共用**估**(美国站文档没写;2026-W53 第一次真跑,隔满这么久去建
+      第二份还是被沃尔玛 429,没有证实)。缺省没额度就放弃;给了就先睡到本地桶有额度再建,沃尔玛仍回 429 的照样是 quota 结局;
     · `renew`:在途的作废重建(改了请求形状时用)。
     """
     name = store["name"]
@@ -399,9 +403,9 @@ def fetch(store: dict, workflow: str, *, report_type: str = REPORT_TYPE, version
         logger.info("店铺 %s 台账有未落定报表 %s(%s),接着用,不重建", name, row["request_id"], row["status"])
     row_id, request_id = row["id"], row["request_id"]
 
-    def result(outcome, note="", blob=None):
+    def result(outcome, note="", blob=None, retry_at=None):
         return {"outcome": outcome, "note": note, "row_id": row_id, "request_id": request_id,
-                "submitted_at": row["submitted_at"], "created": created, "blob": blob}
+                "submitted_at": row["submitted_at"], "created": created, "blob": blob, "retry_at": retry_at}
 
     def failed(why):
         with db.pg_conn() as conn:
@@ -414,9 +418,12 @@ def fetch(store: dict, workflow: str, *, report_type: str = REPORT_TYPE, version
                                                  data_start=window[0], data_end=window[1], wait=queue)
         except reports.ReportQuotaError as e:
             # 沃尔玛 429,或本地桶已记过这小时那一枚:本轮结局,不抛、不补试
-            # (2026-09-07 生产实见:抛出去进串行补试,在创建桶里睡 3595 秒)
-            failed(f"quota: {e}")
-            return result("quota", str(e))
+            # (2026-09-07 生产实见:抛出去进串行补试,在创建桶里睡 3595 秒)。
+            # 沃尔玛回复里写了额度什么时候恢复的,写进日志、台账和结局:人照这个时间再跑
+            said = str(e) + (f",沃尔玛说下一份额度北京时间 {e.at.astimezone(kpi.CN_TZ):%m-%d %H:%M} 才有" if e.at else "")
+            logger.warning("店铺 %s %s 报表这一轮建不了:%s", name, report_type, said)
+            failed(f"quota: {said}")
+            return result("quota", said, retry_at=e.at)
         except reports.ReportRequestError as e:
             failed(f"create: {e.status}: {e}")
             if e.status is not None and 400 <= e.status < 500:

@@ -200,7 +200,8 @@ CREATE TABLE catalog.item_report_rows (
 ```sql
 -- 每个在架款的浏览量(2026-12-24 所有者要求:流量不好的也下架)
 -- 沃尔玛 LISTING_QUALITY 报表,一份 = 那家店全部在架款到 day 那天为止 30 天的浏览量。traffic_sync 每周拿两份
--- (最近一天、往前 30 天),接起来是近 60 天;新的两天拿齐以后,旧的才删掉。
+-- (往前 30 天的先要、再要最近一天的),接起来是近 60 天;新的两天拿齐以后,旧的才删掉。
+-- 只到一份的店:store_review 不判它的流量,有的那一份照样写进在架逐款(item_traffic.read 第三项说两份各是哪天的)。
 CREATE TABLE catalog.item_traffic (
     store text NOT NULL, sku text NOT NULL, day date NOT NULL,   -- PK (store, day, sku)
     views integer                            -- 空 = 报表里那一格是空白,**不当 0**

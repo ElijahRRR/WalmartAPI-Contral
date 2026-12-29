@@ -39,6 +39,7 @@ import socket
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 
 import httpx
 
@@ -265,7 +266,10 @@ _RATE_BUCKETS: dict[str, tuple[int, float]] = {
     # 此前 status/download 共用一个 55/min 的桶 —— 官方各 20/hour,20 秒轮询一次
     # 必然 429,这就是 08-05「报表配额极低」实证的真相;创建报表的限额官方
     # 美国站未列,墨西哥站/1P 页写「每种报表每小时一次」,08-05 测试期 429 实证)。
-    # 多留 1 分钟:记账在发请求以前,整一小时就再发,到沃尔玛那边可能还差几秒
+    # 多留 1 分钟:记账在发请求以前,整一小时就再发,到沃尔玛那边可能还差几秒。
+    # ⚠ 「每小时一次」是照墨西哥站文档估的,**美国站没有证实**:2026-W53 traffic_sync 第一次真跑,同一家店隔了
+    # 这么久去建第二份 LISTING_QUALITY,沃尔玛还是回了 429。真实的间隔看 429 回复里的 X-Next-Replenishment-Time
+    # (`replenish_at`;api/reports 把它带在 ReportQuotaError 上,摘要里写给人看),拿到实证再改这个数
     "reports.create": (1, 3660.0),              # POST /v3/reports/reportRequests(每类型每小时一次)
     # ⚠ 列表 GET /v3/reports/reportRequests 官方表写 200/min,生产不是(2026-09-07 21:48
     # C021:连打 4 次第 4 次 429,X-Next-Replenishment-Time 在 142 秒后 —— 官方 Rate
@@ -600,6 +604,29 @@ def make_headers(token, client_id):
     }
 
 
+def replenish_at(headers: dict) -> datetime | None:
+    """输入:响应头(键小写)→ 输出:沃尔玛说的下一枚令牌什么时候到(UTC);头里没写、读不懂 = None。
+
+    X-Next-Replenishment-Time 是沃尔玛独有的头,见过 epoch 毫秒和 ISO 8601 两种写法。这里只把头读对:
+    拿它退避几秒(`_parse_retry_after`)、还是告诉人什么时候再跑(api/reports 的 ReportQuotaError),归调用方。
+    """
+    nrt = (headers or {}).get("x-next-replenishment-time")
+    if not nrt:
+        return None
+    try:
+        ts = float(nrt)
+        ts = ts / 1000.0 if ts > 1e12 else ts          # 毫秒
+    except (TypeError, ValueError):
+        try:
+            ts = datetime.fromisoformat(str(nrt).replace("Z", "+00:00")).timestamp()
+        except Exception:                               # noqa: BLE001 —— 读不懂的写法当没写
+            return None
+    try:
+        return datetime.fromtimestamp(ts, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def _parse_retry_after(headers: dict) -> float:
     """从响应 headers 解析下次可重试的等待秒数。
 
@@ -614,28 +641,12 @@ def _parse_retry_after(headers: dict) -> float:
         except (TypeError, ValueError):
             pass
 
-    # X-Next-Replenishment-Time: Walmart 独有,可能是 ISO8601 或 epoch ms
-    nrt = headers.get("x-next-replenishment-time")
-    if nrt:
-        try:
-            # 先试 epoch ms
-            ts = float(nrt)
-            if ts > 1e12:  # ms
-                ts = ts / 1000.0
-            wait = ts - time.time()
-            if 0 < wait < 300:
-                return wait
-        except (TypeError, ValueError):
-            # 试 ISO 8601
-            try:
-                from datetime import datetime
-
-                dt = datetime.fromisoformat(nrt.replace("Z", "+00:00"))
-                wait = dt.timestamp() - time.time()
-                if 0 < wait < 300:
-                    return wait
-            except Exception:
-                pass
+    # X-Next-Replenishment-Time: Walmart 独有,可能是 ISO8601 或 epoch ms(解析只有 replenish_at 一处)
+    at = replenish_at(headers)
+    if at is not None:
+        wait = at.timestamp() - time.time()
+        if 0 < wait < 300:
+            return wait
 
     return 60.0  # 兜底
 

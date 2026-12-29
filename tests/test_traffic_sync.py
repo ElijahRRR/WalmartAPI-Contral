@@ -1,7 +1,8 @@
 """每周浏览量(services/item_traffic + workflows/traffic_sync + item_reports.fetch 的两个开关)。
 
 钉的是「错了也不报错」的那几类:空白当成 0 次、两份报表接得有缝或重叠、把上周的和这周的混在一起、
-拿错日期的那一份接着等、第二份报表撞上每小时一次的额度就放弃、只回了一小半的报表当成全的、`--dry-run` 真建了报表。
+拿错日期的那一份接着等、第二份报表撞上每小时一次的额度就放弃、只回了一小半的报表当成全的、`--dry-run` 真建了报表;
+先要的不是远的那份(只到一份的时候就没用)、只到一份的店整家读不出来、沃尔玛说了额度什么时候恢复却没告诉人。
 """
 
 import contextlib
@@ -24,21 +25,25 @@ NOW = dt.datetime(2026, 12, 24, 13, tzinfo=UTC)
 
 def test_two_reports_cover_sixty_days_without_gap_or_overlap():
     days = it.wanted(set(), NOW)
-    assert days == [DAY, dt.date(2026, 11, 23)]
+    assert days == [dt.date(2026, 11, 23), DAY]                                           # 远的那份在前:先要它
     seen = [d - dt.timedelta(days=n) for d in days for n in range(30)]                    # 一份看到那天为止的 30 天
     assert len(set(seen)) == len(seen) == 60 and max(seen) - min(seen) == dt.timedelta(days=59)
 
 
 def test_the_day_is_cut_in_walmart_time():
     """北京时间 12-24 下午 3 点,美国西部还是 12-23:昨天是 12-22。"""
-    assert it.wanted(set(), dt.datetime(2026, 12, 24, 7, tzinfo=UTC))[0] == dt.date(2026, 12, 22)
+    assert it.wanted(set(), dt.datetime(2026, 12, 24, 7, tzinfo=UTC))[-1] == dt.date(2026, 12, 22)
 
 
 def test_a_rerun_within_three_days_keeps_the_same_days():
     got = {DAY - dt.timedelta(days=3)}
-    assert it.wanted(got, NOW) == [dt.date(2026, 12, 20), dt.date(2026, 11, 20)]            # 中断了接着拿剩下那份
-    assert it.wanted(got | {DAY - dt.timedelta(days=9)}, NOW)[0] == dt.date(2026, 12, 20)
-    assert it.wanted({DAY - dt.timedelta(days=4)}, NOW)[0] == DAY                           # 上周的不算
+    assert it.wanted(got, NOW) == [dt.date(2026, 11, 20), dt.date(2026, 12, 20)]            # 中断了接着拿剩下那份
+    assert it.wanted(got | {DAY - dt.timedelta(days=9)}, NOW)[-1] == dt.date(2026, 12, 20)
+    assert it.wanted({DAY - dt.timedelta(days=4)}, NOW)[-1] == DAY                          # 上周的不算
+    # 先到的是远的那份:三天以内重跑,也认得出它是哪一对的,接着要近的那份,不整对重来
+    assert it.wanted({DAY - dt.timedelta(days=33)}, NOW) == [dt.date(2026, 11, 20), dt.date(2026, 12, 20)]
+    assert it.wanted({DAY - dt.timedelta(days=34)}, NOW) == [dt.date(2026, 11, 23), DAY]
+    assert it.wanted({DAY - dt.timedelta(days=30)}, NOW) == [dt.date(2026, 11, 23), DAY]    # 同一天重跑:还是这一对
 
 
 # ── 解析 ────────────────────────────────────────────────────────────────────
@@ -64,7 +69,7 @@ def test_a_report_without_the_two_columns_is_refused(rows, why):
 # ── 单店流程 ────────────────────────────────────────────────────────────────
 
 STORE = {"name": "S1", "client_id": "cid", "client_secret": "sec", "proxy": None}
-WANT = [DAY, DAY - dt.timedelta(days=30)]
+WANT = [DAY - dt.timedelta(days=30), DAY]               # 远的那份在前(`it.wanted` 的次序)
 
 
 def _wire(monkeypatch, *, have=(), outcomes=("ready", "ready"), rows=None):
@@ -87,19 +92,20 @@ def _wire(monkeypatch, *, have=(), outcomes=("ready", "ready"), rows=None):
     return log
 
 
-def test_one_store_asks_for_both_days_and_saves_them(monkeypatch):
+def test_one_store_asks_for_the_older_report_first_and_saves_both(monkeypatch):
+    """先要远的那份:只到一份的时候,到的是它,store_review 的浏览量分档才有数。"""
     log = _wire(monkeypatch)
     r = wf._one_store(STORE, WANT, 60, 300)
     assert r["outcome"] == "done" and not r["thin"] and r["days"] == [(d, 3, 1, 1) for d in WANT] and log["applied"] == [1, 2]
-    assert [k["body"]["additionalInfo"]["assortmentAdditionalMetaData"]["snapshotDate"] for k in log["asked"]] == ["2026-12-23", "2026-11-23"]
-    assert [k["note"] for k in log["asked"]] == ["snapshotDate=2026-12-23", "snapshotDate=2026-11-23"]
+    assert [k["body"]["additionalInfo"]["assortmentAdditionalMetaData"]["snapshotDate"] for k in log["asked"]] == ["2026-11-23", "2026-12-23"]
+    assert [k["note"] for k in log["asked"]] == ["snapshotDate=2026-11-23", "snapshotDate=2026-12-23"]
     assert all(k["same_note"] and k["queue"] and (k["report_type"], k["version"]) == ("LISTING_QUALITY", "v1") for k in log["asked"])
-    assert log["saved"][0] == (DAY, {"A": 0, "B": None, "C": 7}, set(WANT))
+    assert log["saved"][0] == (WANT[0], {"A": 0, "B": None, "C": 7}, set(WANT)) and r["far"] and r["retry_at"] is None
 
 
 def test_a_day_already_saved_is_not_asked_again(monkeypatch):
-    log = _wire(monkeypatch, have=[DAY])
-    assert wf._one_store(STORE, WANT, 60, 300)["days"][0][0] == WANT[1] and len(log["asked"]) == 1
+    log = _wire(monkeypatch, have=[WANT[0]])
+    assert wf._one_store(STORE, WANT, 60, 300)["days"][0][0] == DAY and len(log["asked"]) == 1
 
 
 def test_last_weeks_pair_stays_until_the_new_one_is_complete(monkeypatch):
@@ -115,8 +121,20 @@ def test_last_weeks_pair_stays_until_the_new_one_is_complete(monkeypatch):
 def test_an_unfinished_report_stops_the_store_and_keeps_what_it_has(monkeypatch):
     log = _wire(monkeypatch, outcomes=("ready", "timeout"))
     r = wf._one_store(STORE, WANT, 60, 300)
-    assert r["outcome"] == "timeout" and r["note"].startswith("2026-11-23:") and len(log["saved"]) == 1 and not log["error"]
-    assert wf._line(r) == "  S1:12-23 3 款,0 次 1,空白 1;2026-11-23:说明"
+    assert r["outcome"] == "timeout" and r["note"].startswith("2026-12-23:") and len(log["saved"]) == 1 and not log["error"]
+    assert wf._line(r) == "  S1:11-23 3 款,0 次 1,空白 1;2026-12-23:说明" and r["far"]              # 到手的是远的那份
+    _wire(monkeypatch, outcomes=("timeout",))
+    assert not wf._one_store(STORE, WANT, 60, 300)["far"]                                            # 头一份就没到:两份都没有
+
+
+def test_a_store_refused_by_walmart_says_when_its_quota_comes_back(monkeypatch):
+    """第二份被沃尔玛 429:这家店到此为止,不重试;回复里写的额度恢复时间一路带到结果里。"""
+    at = dt.datetime(2026, 12, 29, 7, 42, tzinfo=UTC)
+    log = _wire(monkeypatch, outcomes=("ready", "quota"))
+    inner = wf.ir.fetch
+    monkeypatch.setattr(wf.ir, "fetch", lambda store, workflow, **kw: {**inner(store, workflow, **kw), "retry_at": at})
+    r = wf._one_store(STORE, WANT, 60, 300)
+    assert (r["outcome"], r["retry_at"], r["far"], len(log["asked"])) == ("quota", at, True, 2)
 
 
 def test_a_report_with_other_columns_is_not_saved(monkeypatch):
@@ -130,9 +148,11 @@ def test_a_newest_report_without_half_the_goods_on_sale_is_pointed_out(monkeypat
     log = _wire(monkeypatch, rows=[{"sku_id": "A", "pageviews_30days": "0"}])
     r = wf._one_store(STORE, WANT, 60, 300)
     assert r["outcome"] == "done" and len(log["saved"]) == 2
-    assert wf._line(r) == "  S1:12-23 1 款,0 次 1;11-23 1 款,0 次 1;⚠ 在售 3 款,12-23 那份里只有其中 1 款,可能不全"
+    assert wf._line(r) == "  S1:11-23 1 款,0 次 1;12-23 1 款,0 次 1;⚠ 在售 3 款,12-23 那份里只有其中 1 款,可能不全"
     _wire(monkeypatch, have=[DAY], rows=[{"sku_id": "A", "pageviews_30days": "0"}])
-    assert not wf._one_store(STORE, WANT, 60, 300)["thin"]
+    assert not wf._one_store(STORE, WANT, 60, 300)["thin"]                                           # 只拿远的那份:不拿它比
+    _wire(monkeypatch, have=[WANT[0]], rows=[{"sku_id": "A", "pageviews_30days": "0"}])
+    assert wf._one_store(STORE, WANT, 60, 300)["thin"]
 
 
 # ── run():空跑、摘要、零店 ──────────────────────────────────────────────────
@@ -150,6 +170,7 @@ def test_dry_run_only_says_what_is_missing(monkeypatch):
     _wire_run(monkeypatch, have={"S1": [DAY]})
     text = wf.run({"dry_run": True, "execute": True})
     assert "2 家店,还缺 3 份报表" in text and "  S1:2026-11-23" in text and "EMPTY" not in text        # 没有在售款的店不拿
+    assert "  S2:2026-11-23、2026-12-23" in text and "按每小时只能建一份估" in text                      # 远的那份排在前面
 
 
 def test_summary_names_the_stores_that_are_not_complete(monkeypatch):
@@ -159,6 +180,13 @@ def test_summary_names_the_stores_that_are_not_complete(monkeypatch):
     text = wf.run({})
     assert text.splitlines()[0].startswith("⚠ traffic_sync:1/2 家店有了近 60 天的浏览量;没拿齐 1 家,重跑同一条命令接着取;⚠ 缺席 1 店:S3(代理波动)")
     assert text.splitlines()[1:] == ["  S2:12-23 5,000 款,0 次 3,100;2026-11-23:限流", "  S1:12-23 5,000 款,0 次 3,100"]
+    # 沃尔玛说了额度什么时候恢复的:首行写给人看(北京时间),几家都说了的取最晚的;其中几家已经有远的那份也说
+    at = dt.datetime(2026, 12, 29, 7, 42, tzinfo=UTC)
+    late = [done("S1", outcome="quota", retry_at=at, far=True), done("S2", outcome="quota", retry_at=at - dt.timedelta(minutes=30), far=False)]
+    _wire_run(monkeypatch, fan=lambda *a, **k: (late, [], [], ""))
+    assert wf.run({}).splitlines()[0].startswith(
+        "⚠ traffic_sync:0/2 家店有了近 60 天的浏览量;没拿齐 2 家,沃尔玛说创建额度北京时间 12-29 15:42 恢复,那以后重跑同一条命令接着取"
+        "(其中 1 家已经有远的那份,store_review 的浏览量分档用得上),用时")
     _wire_run(monkeypatch, fan=lambda *a, **k: ([done("S1"), done("S2", outcome="error", note="报表 0 行")], [], [], ""))
     assert "报表有问题 1 家,先看下面写的原因" in wf.run({}).splitlines()[0] and "重跑" not in wf.run({})               # 重跑也是一样的结果
     _wire_run(monkeypatch, fan=lambda *a, **k: ([done("S1"), done("S2", thin="⚠ 可能不全")], [], [], ""))
@@ -218,6 +246,41 @@ def test_fetch_creates_the_report_it_was_asked_for_and_waits_for_a_slot(monkeypa
     assert seen["kw"]["wait"] is False                                                      # 缺省不等,没额度就放弃
 
 
+def test_fetch_passes_on_when_walmart_says_the_quota_comes_back(monkeypatch, caplog):
+    """沃尔玛 429:结局是 quota,不抛、不重试;回复里写的恢复时间进结局、台账备注和日志(北京时间)。没写的不编。"""
+    at, marked = dt.datetime(2026, 12, 29, 7, 42, tzinfo=UTC), []
+    _ledger(monkeypatch)
+    monkeypatch.setattr(ir, "mark_error", lambda conn, rid, note: marked.append(note))
+
+    def refuse(e):
+        def create(store, rt, ver, body=None, **kw):
+            raise e
+        monkeypatch.setattr(reports, "create_report_request", create)
+        return ir.fetch(STORE, "traffic_sync", report_type="LISTING_QUALITY", version="v1", queue=True)
+    with caplog.at_level("WARNING", logger="services.item_reports"):
+        got = refuse(reports.ReportQuotaError("S1 LISTING_QUALITY 报表创建被沃尔玛限流(429)", at))
+    assert (got["outcome"], got["retry_at"]) == ("quota", at)
+    assert got["note"] == "S1 LISTING_QUALITY 报表创建被沃尔玛限流(429),沃尔玛说下一份额度北京时间 12-29 15:42 才有"
+    assert marked == ["quota: " + got["note"]] and "12-29 15:42" in caplog.text
+    got = refuse(reports.ReportQuotaError("S1 本小时已创建过一次(本地限速桶)"))
+    assert (got["outcome"], got["retry_at"], got["note"]) == ("quota", None, "S1 本小时已创建过一次(本地限速桶)")
+
+
+def test_create_reads_the_time_walmart_gives_with_a_429(monkeypatch):
+    """沃尔玛回 429 时头里写着下一枚额度什么时候到(见过 epoch 毫秒和 ISO 两种写法):带在异常上;没写的说没写。"""
+    from api import _client
+    at = dt.datetime(2026, 12, 29, 7, 42, tzinfo=UTC)
+    monkeypatch.setattr(_client, "rate_acquire", lambda b, c: 0.0)
+    monkeypatch.setattr(_client, "get_token", lambda *a: "tok")
+    for head, want in (({"x-next-replenishment-time": str(int(at.timestamp() * 1000))}, at), ({"x-next-replenishment-time": "2026-12-29T07:42:00Z"}, at),
+                       ({"x-next-replenishment-time": "soon"}, None), ({}, None)):
+        monkeypatch.setattr(_client, "safe_post_ex", lambda *a, head=head, **k: (429, head, None))
+        with pytest.raises(reports.ReportQuotaError) as e:
+            reports.create_report_request(STORE, "LISTING_QUALITY", "v1", wait=True)
+        assert e.value.at == want and ("回复里没写额度什么时候恢复" in str(e.value)) == (want is None)
+    assert _client.replenish_at({"x-next-replenishment-time": str(at.timestamp())}) == at and _client.replenish_at(None) is None
+
+
 def test_fetch_uses_a_report_that_is_already_on_its_way(monkeypatch):
     row = {"id": 3, "request_id": "OLD", "status": "submitted", "submitted_at": None, "created_at": None}
     seen = _ledger(monkeypatch, row=row)
@@ -246,18 +309,36 @@ def conn(monkeypatch):
 
 def test_saved_views_are_read_back_as_two_halves(conn):
     a, b, old = "TS_A", "TS_B", DAY - dt.timedelta(days=7)
+    near, far = DAY, DAY - dt.timedelta(days=30)
     for day in (old, old - dt.timedelta(days=30)):
-        it.save(conn, a, day, {"X": 5}, WANT[:0] + [old, old - dt.timedelta(days=30)])
+        it.save(conn, a, day, {"X": 5}, [old, old - dt.timedelta(days=30)])
         it.save(conn, b, day, {"X": 5}, [old, old - dt.timedelta(days=30)])
-    it.save(conn, a, DAY, {"X": 0, "Y": None, "NEW": 2}, WANT)
-    assert it.days(conn, [a, b, "TS_C"]) == {a: {DAY}, b: {old, old - dt.timedelta(days=30)}, "TS_C": set()}            # 上周的清掉了
-    assert it.read(conn, [a], DAY + dt.timedelta(days=1)) == ({}, {})                                                    # 只有一份:不判
-    it.save(conn, a, WANT[1], {"X": 3, "Y": 0}, WANT)
-    it.save(conn, a, DAY, {"X": 1, "Y": None, "NEW": 2}, WANT)                                                             # 同一天重拿:整份替换
-    last, views = it.read(conn, [a, b], DAY + dt.timedelta(days=1))
-    assert last == {a: DAY, b: old} and views == {(a, "X"): (1, 3), (a, "Y"): (None, 0), (a, "NEW"): (2, None), (b, "X"): (5, 5)}
-    assert it.read(conn, [a, b], DAY + dt.timedelta(days=2))[0] == {a: DAY}                                              # b 那份超过 8 天了
-    assert it.read(conn, [a], DAY)[0] == {} and it.read(conn, [], DAY) == ({}, {})                                       # 钉住以前的日子:那天还没有
+    it.save(conn, a, near, {"X": 0, "Y": None, "NEW": 2}, WANT)
+    assert it.days(conn, [a, b, "TS_C"]) == {a: {near}, b: {old, old - dt.timedelta(days=30)}, "TS_C": set()}             # 上周的清掉了
+    # 只有一份:不判(第一项里没有这家店),可是有的那一格照样读得出来,另一格是 None
+    assert it.read(conn, [a], DAY + dt.timedelta(days=1)) == ({}, {(a, "X"): (0, None), (a, "Y"): (None, None), (a, "NEW"): (2, None)}, {a: (near, None)})
+    it.save(conn, a, far, {"X": 3, "Y": 0}, WANT)
+    it.save(conn, a, near, {"X": 1, "Y": None, "NEW": 2}, WANT)                                                            # 同一天重拿:整份替换
+    last, views, two = it.read(conn, [a, b], DAY + dt.timedelta(days=1))
+    assert last == {a: near, b: old} and views == {(a, "X"): (1, 3), (a, "Y"): (None, 0), (a, "NEW"): (2, None), (b, "X"): (5, 5)}
+    assert two == {a: (near, far), b: (old, old - dt.timedelta(days=30))}
+    assert it.read(conn, [a, b], DAY + dt.timedelta(days=2))[0] == {a: near}                                             # b 那份超过 8 天了
+    assert it.read(conn, [a], DAY)[0] == {} and it.read(conn, [], DAY) == ({}, {}, {})                                   # 钉住以前的日子:那天还没有
+
+
+def test_a_store_with_only_the_older_report_is_read_but_not_judged(conn):
+    """先要的是远的那份:只到了它的店,31~60 天前那一格读得出来(够看浏览量分档),近 30 天那一格是 None(不判)。
+    上一对还齐着的时候接着用上一对;太旧的一份当没有。"""
+    s, near, far = "TS_A", DAY, DAY - dt.timedelta(days=30)
+    it.save(conn, s, far, {"X": 3, "Y": 0}, WANT)
+    assert it.read(conn, [s], near + dt.timedelta(days=1)) == ({}, {(s, "X"): (None, 3), (s, "Y"): (None, 0)}, {s: (None, far)})
+    assert it.read(conn, [s], near + dt.timedelta(days=8))[2] == {s: (None, far)}
+    assert it.read(conn, [s], near + dt.timedelta(days=9)) == ({}, {}, {}) and it.read(conn, [s], near) == ({}, {}, {})      # 太旧;那天还没到
+    old = [d - dt.timedelta(days=7) for d in WANT]
+    for day in old:
+        it.save(conn, s, day, {"X": 9}, {*WANT, *old})
+    last, views, two = it.read(conn, [s], near + dt.timedelta(days=1))                         # 上一对两份都齐:判流量用它
+    assert last == {s: old[1]} and views == {(s, "X"): (9, 9)} and two == {s: (old[1], old[0])}
 
 
 def test_the_ledger_tells_reports_of_one_type_apart_on_a_real_database(conn):
@@ -265,7 +346,7 @@ def test_the_ledger_tells_reports_of_one_type_apart_on_a_real_database(conn):
     ids = [ir.record_pending(conn, s, kind, "v1", "traffic_sync", note=it.request(d)[1]) for d in WANT]
     for i in ids:
         ir.mark_submitted(conn, i, f"R{i}")
-    assert ir.open_request(conn, s, kind, "snapshotDate=2026-12-23")["id"] == ids[0]
+    assert ir.open_request(conn, s, kind, "snapshotDate=2026-12-23")["id"] == ids[1]
     assert ir.open_request(conn, s, kind, "snapshotDate=2026-10-01") is None and ir.open_request(conn, s, "ITEM") is None
     assert ir.open_request(conn, s, kind)["id"] in ids
 

@@ -39,26 +39,31 @@ THIN = 0.5
 
 
 def _split(tide: season.Tide) -> tuple[list, list]:
-    """输入:一周的 `Tide` → 输出:(那一周的退潮词,款数多的在前;快到线还没过半的词,占比高的在前),各是 [(词, (款数, 大跌的, …))]。"""
+    """输入:一周的 `Tide` → 输出:(那一周的退潮词,款数多的在前;快到线还没过线的词,占比高的在前),各是 [(词, (款数, 大跌的, …))]。"""
     return (sorted(((t, x) for t, x in tide.terms.items() if x[2] == tide.week), key=lambda x: (-x[1][0], x[0])),
             sorted(tide.near.items(), key=lambda x: (-x[1][1] / x[1][0], x[0])))
 
 
-def _said(xs: list, most: int) -> str:
-    """输入:[(词, (款数, 大跌的, …))] + 最多列几个 → 输出:「词 款数 占比」连成的一句,列不下的只报个数。"""
-    return "、".join(f"{season.Off(t, n, k).name} {n:,} 款 {k / n:.0%}" for t, (n, k, *_w) in xs[:most]) + (
+def _said(xs: list, most: int, sure: bool = False) -> str:
+    """输入:[(词, (款数, 大跌的, …))] + 最多列几个(+ 要不要带上保守估计)→ 输出:「词 款数 占比」连成的一句,列不下的只报个数。"""
+    return "、".join(f"{off.name} {n:,} 款 {k / n:.0%}" + (f"(保守估计 {off.sure:.0%})" if sure else "")
+                     for t, (n, k, *_w) in xs[:most] for off in (season.Off(t, n, k),)) + (
         f";其余 {len(xs) - most} 个" if len(xs) > most else "")
 
 
 def _terms(tide: season.Tide) -> list[str]:
-    """输入:一周的 `Tide` → 输出:摘要里的两行:那一周的退潮词、快到线还没过半的词。"""
+    """输入:一周的 `Tide` → 输出:摘要里的两行:那一周的退潮词、快到线还没过线的词(实际占比和保守估计都写:
+    没过线的是保守估计,款数少的词实际占比可能已经过半)。一个退潮词都没有的那一周也写明看的是保守估计:
+    下一行「快到线的词」里可能就有实际占比过了半的,只写「没有哪个词过半」读起来是两句打架的话。"""
     top, near = _split(tide)
-    return ([f"  退潮词 {len(top)} 个(带这个词的货过半大跌):{_said(top, SHOW)}" if top else "  退潮词:没有(没有哪个词的货过半大跌)"]
-            + ([f"  快到线的词 {len(near)} 个(还没过半,不算):{_said(near, SHOW)}"] if near else []))
+    return ([f"  退潮词 {len(top)} 个(带这个词的货过半大跌):{_said(top, SHOW)}" if top else "  退潮词:没有(按保守估计,没有哪个词的货过半大跌)"]
+            + ([f"  快到线的词 {len(near)} 个(不算:看的是保守估计,就是 95% 把握的下限,它还没到线;款数少的词实际占比过了半也可能是碰巧):"
+                f"{_said(near, SHOW, True)}"] if near else []))
 
 
 def _past(tides: list[season.Tide], which: str = "此前") -> list[str]:
     """输入:此前各周的 `Tide`(从早到晚)(+ 这几周怎么称呼)→ 输出:一周一行的退潮词和快到线的词;哪个词都没到半条线的周不列。
+    快到线的词两个数都写(实际占比、保守估计):只写实际占比的话,过了半的看着像过了线、却没算退潮。
 
     一次收了好几周(头一次、落下几周以后)和 `relearn` 的摘要里带上:哪个词哪一周开始退潮、比那个节日晚几周,
     就看这几行;改了 `services/season` 里的数字以后重算,对着它看变了什么。
@@ -68,7 +73,7 @@ def _past(tides: list[season.Tide], which: str = "此前") -> list[str]:
         top, near = _split(tide)
         if top or near:
             lines.append(f"    {tide.week:%m-%d}:{tide.goods:,} 款里 {tide.down / tide.goods:.1%} 大跌"
-                         + (f";退潮 {_said(top, PAST[0])}" if top else "") + (f";快到线 {_said(near, PAST[1])}" if near else ""))
+                         + (f";退潮 {_said(top, PAST[0])}" if top else "") + (f";快到线 {_said(near, PAST[1], True)}" if near else ""))
     return [f"  {which} {len(tides)} 周里有 {len(lines)} 周出过词(一周一行):", *lines] if lines else []
 
 

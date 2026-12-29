@@ -16,7 +16,7 @@ AS_OF = dt.date(2026, 12, 20)
 def _row(i, cat="Home", cost=8.0, price=20.0, age=90, **kw):
     r = {"store": "A001", "sku": f"S{i}", "asin": f"B{i:09d}", "online": True, "cat": cat, "cost": cost,
          "price": price, "listed": AS_OF - dt.timedelta(days=age), "age": age, "sell_days": age, "quiet": min(age, 180),
-         "d60": min(age, 60), "d30": min(age, 30), "o60": 0, "gmv60": 0.0, "o30": 0, "gmv30": 0.0, "sold": 0}
+         "d60": min(age, 60), "d30": min(age, 30), "o60": 0, "gmv60": 0.0, "o30": 0, "gmv30": 0.0, "own": 0, "sold": 0}
     r.update(kw)
     return r
 
@@ -83,7 +83,8 @@ def test_fit_without_any_order_fails_loudly():
 def test_silence_lowers_the_estimate_but_never_to_zero():
     t = lv.fit(_world({"Home": 0.03}))
     r = _row(0)
-    assert t.orders(r) > t.after_silence(r, 30) > t.after_silence(r, 90) > 0
+    assert t.orders(r) > t.after_record(r, 0, 30) > t.after_record(r, 0, 90) > 0
+    assert t.after_record(r, 0, 0) == t.after_record(r, 0, -5) == pytest.approx(t.orders(r))   # 还没可卖过:就是同类款的平均
 
 
 def test_directions_compare_each_cell_with_the_company_average():
@@ -181,6 +182,20 @@ def _judged(row, rows):
     return row
 
 
+def test_the_estimate_counts_what_the_listing_itself_sold_in_this_store():
+    """手算:格子每月 0.02 单、形状参数 0.1、售价 20 美元。预计每月单数 = 0.02 × (0.1 + 自己的单数) ÷ (0.1 + 0.02 × 可卖月数)。
+    可卖 90 天一单没出:0.02 × 0.1 ÷ 0.16 = 0.0125 单 = $0.25;同样 90 天出过 1 单:0.02 × 1.1 ÷ 0.16 = 0.1375 单 = $2.75(11 倍);
+    才可卖 10 天就出了 2 单:0.02 × 2.1 ÷ (0.1 + 0.02 ÷ 3) = 0.39375 单 = $7.875。
+    **单数和可卖天数是同一家店的**:别的店卖了 5 单、本店 90 天一单没出的,照本店一单没出算($0.25),只是判成「卖过」。
+    原来不管卖没卖过都按一单没出算,卖过的款和没卖过的估出来一样多。这个数不进判定:卖过 / 保留照旧只看 `sold`。"""
+    t = lv.Table(0.02, ({}, {}), {("Home", "$5-10"): 0.02}, {}, 0.1, {"Home"})
+    silent, once, fast, elsewhere = _row(1), _row(2, own=1, sold=1), _row(3, age=10, own=2, sold=2), _row(4, sold=5)
+    lv.judge([silent, once, fast, elsewhere], t)
+    assert [r["est"] for r in (silent, once, fast, elsewhere)] == pytest.approx([0.25, 2.75, 7.875, 0.25])
+    assert [r["verdict"] for r in (silent, once, fast, elsewhere)] == [lv.KEEP, lv.SOLD, lv.SOLD, lv.SOLD]
+    assert t.after_record(once, 1, 90) == pytest.approx(0.1375) and t.after_record(once, 0, 90) == pytest.approx(0.0125)
+
+
 # ── 回测 ────────────────────────────────────────────────────────────────────
 
 def _replayed(rates, seed=1):
@@ -268,6 +283,14 @@ def test_diagnose_without_a_target_leaves_two_numbers_blank():
     d = lv.diagnose(_store(target=None, mix=0.7, gmv30=1050.0), avg_yield=1.6)
     assert d["达成率"] is d["目标所需每货位"] is d["公司产出÷所需"] is None
     assert d["主要短板"] == "货的结构偏低" and d["上满率"] == 0.95
+
+
+def test_a_store_with_nothing_listed_and_no_sale_has_not_started_selling():
+    """现在一款都不在架、近 30 天也没有销售额(比如刚恢复的店):还没开卖,不点短板,突然没单、目标配不上也不提;数照算。"""
+    new = lv.diagnose(_store(online=0, slots=0.0, gmv30=0.0, mix=0.0, spread=1.0, silent=True, target=9000.0), avg_yield=1.6)
+    assert (new["主要短板"], new["其余短板"], new["达成率"], new["上满率"]) == (lv.UNOPENED, "", 0, 0)
+    assert lv.diagnose(_store(online=0, slots=200.0, gmv30=300.0), avg_yield=1.6)["主要短板"] != lv.UNOPENED      # 这 30 天卖出过:货是后来才没的
+    assert lv.diagnose(_store(online=3, slots=0.0, gmv30=0.0, mix=0.0), avg_yield=1.6)["主要短板"] == "没上满"      # 已经有款在架了
 
 
 def test_diagnose_survives_an_empty_store():

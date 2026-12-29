@@ -208,6 +208,30 @@ def test_the_control_count_asks_the_same_things_without_the_word():
         assert _tide(own={"B0MUG": (*own, "Home & Kitchen", WEEK, WEEK)}).alone("B0MUG", TODAY) == why
 
 
+def test_each_listed_good_tells_what_its_own_rank_did():
+    """在架逐款里只给人看的三件事(`Tide.facts`):第一次有排名的那一周、自己的排名跌没跌、从哪一周起大跌。不带退潮词的款也答
+    (别处看不到它自己掉没掉)。跌没跌就是 `alone` 的那一句,三条都满足的另有一句;从哪一周起只有现在还算大跌的才写,别的款那一项
+    只是排名所在的那一周。**排名不够新的时候后两项不写**(旧数不当成现在的结论),第一次有排名的那一周照写。"""
+    since, first = AGO(8), {"B0MUG": AGO(40), "B0OLD": AGO(60)}
+    own = lambda *x: {"B0MUG": (*x, "Home & Kitchen", WEEK, since)}      # noqa: E731
+    t = _tide(own=own(300_000, 60_000, None), first=first, start=AGO(60))
+    assert t.alone("B0MUG", TODAY) is None and t.facts("B0MUG", TODAY) == (AGO(40), season.FALLEN, since)
+    assert season.FALLEN == "自己大跌了、掉出了本大类前一成、掉下来以后没卖出过"
+    assert t.facts("B0MUG", TODAY, TODAY - dt.timedelta(days=3)) == (AGO(40), season.STILL_SOLD, since)      # 大跌了、只是还卖得动:从哪一周起照写
+    assert _tide(own=own(45_000, 9_000, None), first=first).facts("B0MUG", TODAY) == (AGO(40), season.STILL_TOP, since)
+    assert _tide(own=own(300_000, 60_000, None), tops={}).facts("B0MUG", TODAY) == (None, season.NO_LINE, since)
+    for x, why in (((170_000, 60_000, None), season.NOT_FALLEN), ((300_000, None, None), season.TOO_NEW), ((300_000, 60_000, 900_000), season.NOT_FALLEN)):
+        assert _tide(own=own(*x), first=first).facts("B0MUG", TODAY) == (AGO(40), why, None)                 # 没大跌、没得比、已经回升:不写从哪一周起
+    assert t.facts("B0OLD", TODAY) == (AGO(60), season.NO_RANK, None)                                        # 以前有过排名,上周和上上周没有
+    assert t.facts("B0NEW", TODAY) == t.facts(None, TODAY) == (None, season.NO_RANK, None)                   # 一行排名都没有
+    old = _tide(own={"B0MUG": (300_000, 60_000, None, "Home & Kitchen", AGO(2), AGO(9))}, first=first)
+    assert old.facts("B0MUG", TODAY) == (AGO(40), season.NO_RANK, None)                                      # 排名是两周以前的:不拿它说现在大跌
+    stale = WEEK + dt.timedelta(days=21)
+    assert not t.fresh(stale) and t.facts("B0MUG", stale) == (AGO(40), "", None)
+    assert Tide(first=first, start=AGO(60)).facts("B0MUG", TODAY) == (AGO(40), "", None) and Tide().facts("B0MUG", TODAY) == (None, "", None)
+    assert (t.judge("B0MUG", "Ceramic Coffee Mug", None, TODAY), t.alone("B0MUG", TODAY)) == (None, None)    # 问过以后,判的还是原来那样
+
+
 def test_the_category_id_counts_as_a_word():
     off = _tide().off("B0MUG", "Glitter Reindeer Figurine", "1055398,13679381", TODAY)
     assert off.term == "node:13679381" and "带「亚马逊类目 13679381」的 5,000 款" in str(off)
@@ -781,6 +805,86 @@ def test_listed_goods_that_fell_are_asked_whether_they_had_ranks_before(conn):
     tide = season.load(conn, DAY, [old, new])
     assert tide.own[new] == (80_000, 10_000, 80_000, HOME, W, W - dt.timedelta(weeks=20))      # 22 周前才开始采:头两周算一段
     assert tide.own[old][:2] == (80_000, 80_000) and not season.fell(*tide.own[old][:3])
+
+
+def test_the_first_ranked_week_is_looked_up_over_the_whole_table(conn, monkeypatch):
+    """第一次有排名的那一周 = 排名周表里这一款最早的一行:整张表里找,回看的那半年以外的也算;一行都没有的款不出现。表里最早的
+    一周另外交出来:第一次有排名的那一周等于它的款,只是至少从那时起就有排名。只看站着的那一周以前的:钉住截止日回放的时候,
+    看不见后来的事;站着的那一周自己的行已经在表里的也不算(正式跑什么时候会这样,见
+    `test_on_monday_before_eight_beijing_time_the_week_just_collected_is_not_seen_yet`)。"""
+    shots, ago = _Shots(conn), lambda n: W - dt.timedelta(weeks=n)      # noqa: E731
+    old, mid, new, late = (f"B0SEASA00{i}" for i in range(1, 5))
+    shots.history({old: 500}, (90, 60, 3, 0))                                # 最早的一行在 90 周以前:整张表也是从那一周开始有的
+    shots.history({mid: 500}, (40, 2)), shots.history({new: 500}, (5, 4, 0))
+    shots.history({late: 500}, [-1])                                         # 下一周才第一次有排名
+    asked = [new, None, old, "", "B0SEASNONE", mid, late, old]
+    want = {old: ago(90), mid: ago(40), new: ago(5)}
+    assert season._earliest(conn, asked, ago(-1)) == (want, ago(90))            # 站在下一周:那一周的行已经在表里了,也不算
+    assert season._earliest(conn, asked, ago(-2)) == ({**want, late: ago(-1)}, ago(90))
+    assert season._earliest(conn, asked, ago(40)) == ({old: ago(90)}, ago(90)) and season._earliest(conn, asked, ago(90)) == ({}, None)
+    assert season._earliest(conn, [], ago(-1)) == ({}, ago(90)) and season._earliest(conn, [None, ""], ago(-1)) == ({}, ago(90))
+    monkeypatch.setattr(season, "_CHUNK", 2)                                 # 分几批问:答得一样
+    assert season._earliest(conn, asked, ago(-1)) == (want, ago(90))
+    conn.execute("DELETE FROM catalog.rank_weekly")
+    assert season._earliest(conn, asked, ago(-1)) == ({}, None)                 # 表是空的
+
+
+def test_listed_goods_carry_their_own_rank_history_on_a_real_database(conn):
+    """`load` 把在架各款最早哪一周有排名、排名周表最早的一周一起带回来(`first` `start`),`facts` 照判过季的同一份排名答那三件事。
+    词算没算过、排名够不够新,第一次有排名的那一周都在;跌没跌、从哪一周起只在排名够新的时候答。"""
+    shots, ago, fresh = _a_season_just_ended(conn), lambda n: W - dt.timedelta(weeks=n), "B0SEASA009"      # noqa: E731
+    shots.add(fresh, 700)                                                    # 上一周才第一次采到排名
+    shots.save()
+    assert season.roll(conn, W) == 416
+    asins = [PUMPKINS[0], MUGS[299], WITCHES[0], fresh, "B0SEASNONE", None]
+    first = {PUMPKINS[0]: ago(6), MUGS[299]: ago(6), WITCHES[0]: ago(24), fresh: W}
+    never = season.load(conn, DAY, asins)                                    # 排名收了,词一周都还没算过
+    assert never.week is None and never.own == {} and (never.first, never.start) == (first, ago(24))
+    assert never.facts(PUMPKINS[0], DAY) == (ago(6), "", None)
+    season.learn(conn, W)
+    tide = season.load(conn, DAY, iter(asins))                               # 给的是只能读一遍的也行
+    assert tide.week == W and (tide.first, tide.start) == (first, ago(24)) and set(tide.own) == set(first)
+    assert tide.facts(PUMPKINS[0], DAY) == (ago(6), season.FALLEN, W)
+    assert tide.facts(PUMPKINS[0], DAY, DAY - dt.timedelta(days=3)) == (ago(6), season.STILL_SOLD, W)
+    assert tide.facts(MUGS[299], DAY) == (ago(6), season.NOT_FALLEN, None) and tide.facts(fresh, DAY) == (W, season.TOO_NEW, None)
+    # 女巫帽不带退潮词,不算过季;可是它自己十八周前就掉下去了,这里看得出来。它第一次有排名的那一周就是表里最早的一周:至少从那时起
+    assert tide.judge(WITCHES[0], "Witch Hat", None, DAY) is None and tide.facts(WITCHES[0], DAY) == (ago(24), season.FALLEN, ago(18))
+    assert tide.facts("B0SEASNONE", DAY) == (None, season.NO_RANK, None)
+    assert tide.off(PUMPKINS[0], "Pumpkin Lantern", None, DAY) == Off("pumpkin lantern", 40, 40, None, 9000, 1000)      # 判的还是原来那样
+    later = DAY + dt.timedelta(weeks=20)                                     # 二十周没再收排名:旧数不当成现在的结论
+    then = season.load(conn, later, asins)
+    assert then.week == W and not then.fresh(later) and (then.first, then.start) == (first, ago(24))
+    assert then.facts(PUMPKINS[0], later) == (ago(6), "", None) and then.facts(WITCHES[0], later) == (ago(24), "", None)
+    before = season.load(conn, W + dt.timedelta(days=6), asins)              # 站在那一周的周日:只看那一周以前的,那一周才有排名的款还没有
+    assert before.week is None and (before.first, before.start) == ({a: w for a, w in first.items() if a != fresh}, ago(24))
+
+
+def test_on_monday_before_eight_beijing_time_the_week_just_collected_is_not_seen_yet(conn, monkeypatch):
+    """排名周表按北京时间收(`season_sync`),`store_review` 的截止日是 UTC 的日期。周一北京时间 8 点以前:上一周已经收进来了,
+    截止日却还是周日、还在那一周里,这一趟只看那一周以前的。那一周才第一次有排名的款,第一次有排名的那一周这一趟还空着(表里
+    其实有它一行);判过季用的排名也一样,晚一周。过了 8 点再跑就都有了。**正式跑只有这一个时候「只看站着的那一周以前的」
+    挡得着东西**(`season._earliest` 的文档写着;在架逐款那三列的说明也照这个写)。"""
+    shots, ago, fresh = _a_season_just_ended(conn), lambda n: W - dt.timedelta(weeks=n), "B0SEASA009"      # noqa: E731
+    shots.add(fresh, 700)                                                    # W 那一周才第一次采到排名
+    shots.save()
+    season.learn(conn, ago(1))                                               # 再前一周是按时收了的
+    early = dt.datetime.combine(W + dt.timedelta(days=7), dt.time(1), CN)   # 下一周周一、北京时间凌晨 1 点
+    sunday = early.astimezone(dt.timezone.utc).date()                        # 同一时刻,UTC 的日期还是周日
+    assert (early.date(), sunday) == (W + dt.timedelta(days=7), W + dt.timedelta(days=6))
+    monkeypatch.setattr(wf.db, "pg_conn", lambda **k: contextlib.nullcontext(conn))
+    monkeypatch.setattr(wf, "datetime", type("T", (), {"now": staticmethod(lambda tz: early.astimezone(tz))}))
+    assert wf.run({"dry_run": True}) == "🧪 [DRY-RUN] season_sync:还有 1 周没收(03-01 ~ 03-01 那一周)。不写库"
+    assert "排名收到 03-01 那一周" in wf.run({}).splitlines()[0] and season.learned(conn)[-2:] == [ago(1), W]
+    assert conn.execute("SELECT week FROM catalog.rank_weekly WHERE asin = %s", (fresh,)).fetchall() == [(W,)]
+    asins = [PUMPKINS[0], fresh, "B0SEASNONE"]
+    seen = season.load(conn, sunday, asins)                                  # `store_review` 这时候跑:截止日是 UTC 的周日
+    assert seen.week == ago(1) and seen.fresh(sunday) and (seen.first, seen.start) == ({PUMPKINS[0]: ago(6)}, ago(24))
+    assert seen.facts(fresh, sunday) == (None, season.NO_RANK, None)         # 表里有它 W 那一周的一行,这一趟看不见
+    assert seen.facts(PUMPKINS[0], sunday) == (ago(6), season.NOT_FALLEN, None)      # 判过季用的排名也晚一周:W 那一周才掉下去的,还看不出
+    monday = sunday + dt.timedelta(days=1)                                   # 过了北京时间 8 点,UTC 也到了周一
+    then = season.load(conn, monday, asins)
+    assert then.week == W and (then.first, then.start) == ({PUMPKINS[0]: ago(6), fresh: W}, ago(24))
+    assert then.facts(fresh, monday) == (W, season.TOO_NEW, None) and then.facts(PUMPKINS[0], monday) == (ago(6), season.FALLEN, W)
 
 
 def _clock(monkeypatch, conn, day):

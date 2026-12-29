@@ -10,10 +10,12 @@
   pending(conn, today)                → 还没收的整周
   roll(conn, week)                    把一周的采集收成每款一行,写 `catalog.rank_weekly`
   learn(conn, week)                   统计那一周的退潮词,写 `catalog.season_terms`
-  load(conn, day, asins)              → `Tide`:近半年的退潮词、各大类前一成的排名线、在架各款自己的排名、当过季下掉还没到下一季的款
+  load(conn, day, asins)              → `Tide`:近半年的退潮词、各大类前一成的排名线、在架各款自己的排名、当过季下掉还没到下一季的款,
+                                      外加在架各款最早哪一周有排名、排名周表最早的一周(只给人看)
   held_back(conn, tide, today, goods) 还没上架的一批货 → 现在先不上的那些
   Tide.judge(…) / Tide.late(…)        在架的一款算不算过季(不算的话为什么)/ 还没上的一款该不该上
   Tide.alone(…)                       在架的一款不看词、只看它自己,为什么不算(对照用)
+  Tide.facts(…)                       在架的一款自己的排名史:第一次有排名的那一周、自己跌没跌、从哪一周起大跌(只给人看,不拿来判)
 
 「什么算过季」只有这一处。在架的看 `Tide.judge`(`services/store_review.arrange`),四条都满足才下:
   ① 自己大跌:上一个整周的排名,是它近半年里连续四周都达到过的最好水平的 `FALL` 倍以上(同一个大类里比),
@@ -87,6 +89,8 @@ HELD_CLASS, HELD_OWN, HELD_LOST, HELD_STALE, HELD_GONE = (
 NO_RANK, TOO_NEW, NOT_FALLEN, NOT_TOGETHER, NO_LINE, STILL_TOP, STILL_SOLD = (
     "上周和上上周都没有排名", "排名史不满三周", "自己没大跌", "自己大跌和同词的货不是同一阵", "所在大类货太少、没有排名线", "还在本大类前一成",
     f"近 {STILL_SELLS} 天、或大跌满 {STILL_SELLS} 天以后有店卖出过")
+#: 不看词、只看它自己,三条都满足的(`Tide.alone` 交出 None 的)给人看的时候写什么(`Tide.facts`)
+FALLEN = "自己大跌了、掉出了本大类前一成、掉下来以后没卖出过"
 
 _CHUNK = 5000
 
@@ -116,6 +120,18 @@ _SQL_SERIES = """
 SELECT asin, week, rank, cat FROM catalog.rank_weekly
 WHERE asin = ANY(%(asins)s::text[]) AND week >= %(first)s AND week <= %(last)s ORDER BY asin, week
 """
+
+# 点名的款各自最早有排名的那一周(只看 monday 以前的):逐个 ASIN 顺着主键 (asin, week) 摸头一行,它的排名史有多长都只读一行
+_SQL_EARLIEST = """
+SELECT t.asin, r.week
+FROM unnest(%(asins)s::text[]) AS t(asin)
+JOIN LATERAL (
+    SELECT week FROM catalog.rank_weekly WHERE asin = t.asin AND week < %(monday)s ORDER BY week LIMIT 1
+) r ON true
+"""
+
+# 排名周表里最早的一周(只看 monday 以前的):用得上 rank_weekly_week_idx,只摸索引的头一行
+_SQL_START = "SELECT min(week) FROM catalog.rank_weekly WHERE week < %(monday)s"
 
 # 全部款各周的排名:统计退潮词用
 _SQL_ALL = """
@@ -300,7 +316,9 @@ class Tide:
     `own` 在架的 {ASIN: (排名, 最好水平, 那以后的最低水平, 大类, 哪一周, 从哪一周起一直大跌)}、
     `past` 还没上架的 {ASIN: {大类: (最好水平, 那以后的最低水平)}}、
     `gone` 当过季下掉、还没到下一季的 {ASIN: (哪一周放行, 下掉时的最好水平, 大类)}(`_gone`)、
-    `near` 最近一周到了线的一半、还没过线的词 {词: (款数, 大跌的)}(只拿来说明,不拿来判)。空的(缺省)= 谁也不判。"""
+    `near` 最近一周到了线的一半、还没过线的词 {词: (款数, 大跌的)}(只拿来说明,不拿来判)。空的(缺省)= 谁也不判。
+    `first` 在架的 {ASIN: 排名周表里它最早的那一周}、`start` 排名周表里最早的一周(表是空的 = None):这两样也只拿来说明
+    (`facts`),哪一条判断都不看它们;和别的一样,只看 `load` 站着的那一周以前的行(`_earliest`)。"""
     week: date | None = None
     terms: dict[str, tuple[int, int, date, date]] = field(default_factory=dict)
     goods: int = 0
@@ -310,6 +328,8 @@ class Tide:
     past: dict[str, dict[str, tuple]] = field(default_factory=dict)
     gone: dict[str, tuple[date, int, str]] = field(default_factory=dict)
     near: dict[str, tuple[int, int]] = field(default_factory=dict)
+    first: dict[str, date] = field(default_factory=dict)
+    start: date | None = None
 
     def fresh(self, today: date) -> bool:
         """输入:今天 → 输出:排名是不是算到了上一周或上上周。再旧的不拿去下架。"""
@@ -413,6 +433,23 @@ class Tide:
             return STILL_SOLD
         return None
 
+    def facts(self, asin: str | None, today: date, last: date | None = None) -> tuple[date | None, str, date | None]:
+        """输入:在架的一款 + 今天 + 最近一次有店卖出是哪天
+        → 输出:它自己的排名史里的三件事 (第一次有排名的那一周, 自己的排名跌没跌, 从哪一周起大跌);没有的是 None、空串、None。
+
+        **只给人看,不拿来判**(`store_review` 写进在架逐款;带不带退潮词的款都写,不带词的款别处看不到这些)。
+        第一次有排名的那一周 = 排名周表里它最早的一行,整张表里找,不只是回看的那半年(`first`;和别的一样只看 `load` 站着的那一周
+        以前的行,`_earliest`);那以前一行都没有 = None。表是从 `start` 那一周才开始有的:等于 `start` 的,只说明它至少从那时起就有排名。
+        跌没跌 = `alone` 的那一句,自己那三条都满足的写 `FALLEN`。**排名不够新(`fresh`)的时候后两项都不写**:旧数不当成现在的结论。
+        从哪一周起 = 它连着算大跌的头一周(`own` 的第六项),只有现在还算大跌的才写(跌没跌那一句是 `NO_LINE`、`STILL_TOP`、
+        `STILL_SOLD`、`FALLEN` 的);别的款那一项只是排名所在的那一周(`load` 只给大跌的款问从哪一周起),写出来会被读成刚掉下来。
+        """
+        first = self.first.get(asin)
+        if not self.fresh(today):
+            return first, "", None
+        why = self.alone(asin, today, last)
+        return first, why or FALLEN, None if why in (NO_RANK, TOO_NEW, NOT_FALLEN) else self.own[asin][5]
+
     def off(self, asin: str | None, title: str | None, node_chain: str | None, today: date, last: date | None = None) -> Off | None:
         """输入:同 `judge` → 输出:过季的依据;不算过季 = None。(只要结论、不要原因的时候用;下架计划走 `judge`。)"""
         got = self.judge(asin, title, node_chain, today, last)
@@ -468,6 +505,26 @@ def _series(conn, asins, first: date, last: date):
             cur.execute(_SQL_SERIES, {"asins": asins[i:i + _CHUNK], "first": first, "last": last})
             for asin, rows in groupby(cur.fetchall(), key=lambda r: r[0]):
                 yield asin, [r[1:] for r in rows]
+
+
+def _earliest(conn, asins, monday: date) -> tuple[dict[str, date], date | None]:
+    """输入:连接 + ASIN + 站在哪一周(周一)→ 输出:({ASIN: 排名周表里它最早的那一周}, 整张表最早的一周);那一周以前没有排名的款
+    不出现,那一周以前表是空的 = None。
+
+    整张表里找,不只是回看的那半年;可是**只看站着的那一周以前的**,和 `load` 别的一样:钉住截止日回放的时候看不见后来的事,
+    交出来的和判过季用的也是同一段排名。正式跑的时候这一条平常什么也不挡(排名周表只收过完了的整周),**只有一个时候挡**:
+    排名周表按北京时间收(`season_sync`),`store_review` 的截止日是 UTC 的日期,周一北京时间 8 点以前,刚收进来的上一周还是
+    「站着的那一周」,这一趟看不见它(判过季用的排名也一样,晚一周)。那一周才第一次有排名的款这一趟不出现,过了 8 点再跑就有了。
+    一款只读一行,表再大也不扫(`_SQL_EARLIEST`)。
+    """
+    asins, first = sorted({a for a in asins if a}), {}
+    with conn.cursor() as cur:
+        cur.execute(_SQL_START, {"monday": monday})
+        start = next((w for w, in cur.fetchall()), None)
+        for i in range(0, len(asins), _CHUNK):
+            cur.execute(_SQL_EARLIEST, {"asins": asins[i:i + _CHUNK], "monday": monday})
+            first.update(cur.fetchall())
+    return first, start
 
 
 def _now(rows: list[tuple], back: int = MEMORY) -> tuple:
@@ -638,7 +695,7 @@ def _tide(rows: list[tuple], remember: date | None = None) -> Tide:
 
 
 def load(conn, day: date, asins=()) -> Tide:
-    """输入:连接 + 站在哪一天 + 在架的 ASIN → 输出:那天能用的 `Tide`;一周都没算过 = 空的。
+    """输入:连接 + 站在哪一天 + 在架的 ASIN → 输出:那天能用的 `Tide`;一周都没算过 = 除了 `first` `start` 都是空的。
 
     只用那天所在的那一周以前算好的:退潮词取此前 `MEMORY` 周里算出来过的,各记最后一次和这一阵头一次;排名线取最近算过的
     那一周;`own` 里只有那一周或前一周有排名的款。还没上架的款另用 `held_back`。
@@ -646,10 +703,16 @@ def load(conn, day: date, asins=()) -> Tide:
     词的行往回多读一个季度:整类拦的那一个季度(`Tide.late`)从这一阵头一次退潮算起,一个词安静了半年以后再退潮才算新的一阵
     (`_tide`)。只读 `MEMORY` 周的话,早先那几周一过期,后面零星的一周就成了「头一次」,隔了半年又拦一回;多读的这一个季度,
     正好够看清近一个季度里开始的那一阵,之前是不是真的安静了半年。
+
+    `first` `start`(在架各款最早哪一周有排名、排名周表最早的一周,`_earliest`)词算没算过都读:只给人看(`Tide.facts`),不进判断。
+    也只看那一周以前的行,往回不设限。
     """
+    asins = list(asins)
+    seen = _earliest(conn, asins, week_of(day))
     with conn.cursor() as cur:
         cur.execute(_SQL_TERMS, {"monday": week_of(day), "back": (MEMORY + QUARTER + 1) * 7})
         tide = _tide(cur.fetchall(), week_of(day) - timedelta(weeks=MEMORY))
+        tide.first, tide.start = seen
         if tide.week is None:
             return tide
         cur.execute(_SQL_TOPS, {"week": tide.week, "top": TOP, "steady": STEADY, "least": MIN_GOODS})

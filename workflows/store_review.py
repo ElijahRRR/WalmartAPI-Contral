@@ -19,9 +19,12 @@
   店铺诊断.csv      每店达成率拆成五个数、主要短板(还没开卖的店不诊断)、走势、停售日期、浏览量、还差几款高产货、各类处置的款数
   货位产出表.csv    类目 × 采购价带:每个货位每月大约卖多少,补货先补哪里就看它
   在架逐款.csv      每个在架款一行:处置、依据、浏览量(两份报表各是哪天的、只到一份的也写)、沃尔玛库存(没读到的空着;
-                    只是给人看,库存是 0 的照判)、过季的依据、退货、预计月销售额(同类款的平均,照这一款在本店自己
-                    近 180 天卖过几单、可卖了几天修正;只给过季的排先后,不当下架的理由。**数的大小没校准**:
-                    卖过的款估出来是之后实际卖出的三倍多,表头写着「只排先后」,别加起来当一家店的月销售额)
+                    只是给人看,库存是 0 的照判)、过季的依据、这一款自己的排名史三列(「第一次有排名的那一周」
+                    「自己的排名跌没跌」「从哪一周起大跌」:带不带退潮词的款都写,**只给人看,不进任何判断**;排名
+                    不够新的那一周后两列空着;排名周表是从哪一周开始有的,摘要「过季」那一段写着)、退货、预计月销售额
+                    (同类款的平均,照这一款在本店自己近 180 天卖过几单、可卖了几天修正;只给过季的排先后,不当下架的
+                    理由。**数的大小没校准**:卖过的款估出来是之后实际卖出的三倍多,表头写着「只排先后」,别加起来
+                    当一家店的月销售额)
   高产候选.csv      手里过审、还没上架的高产货:归属店是谁、收不收得了
   retire_plan.csv   本周下架计划:已排队、断货、高退货、过季、流量不好(列 = 标准选品技能 B4);
                     要执行仍走 retire_push 写飞书删除表
@@ -71,6 +74,8 @@ FIRST = {
 #: 在架逐款里预计月销售额那一列的表头:数只排得出谁高谁低,大小没校准(`docs/store_review.md`「预计月销售额」的限度),
 #: 表头上就写明,免得被加起来当金额用
 EST = "预计月销售额(美元,只排先后,数没校准)"
+#: 在架逐款里「过季」后面的三列:这一款自己的排名史(`season.Tide.facts` 的三项,照这个次序)。只给人看,不进任何判断
+RANKED = ("第一次有排名的那一周", "自己的排名跌没跌", "从哪一周起大跌")
 #: 摘要里过季的款按带的词分,列几个词
 SEASON_TERMS = 6
 #: 下架计划「原因」一列写什么
@@ -185,6 +190,7 @@ def run(params: dict) -> str:
     for r in live:
         r["mature"], r["returned"] = mature.get(r["asin"], (0, 0))
         r["qty"] = raw["qty"].get((r["store"], r["sku"]))                     # 此刻的沃尔玛库存;只给人看,不拿来判
+        r["ranked"] = raw["tide"].facts(r["asin"], as_of, r["last"])          # 它自己的排名史(`RANKED` 那三列);和判过季是同一份排名,也只给人看
 
     # ── 每家店差在哪 ────────────────────────────────────────────────────
     metrics, avg = sr.measure(raw, rows, table, stores, as_of)
@@ -332,11 +338,14 @@ def _later(live: list[dict], what: str) -> str:
 def _season_lines(live: list[dict], tide, as_of: date) -> list[str]:
     """输入:处置完的在架行 + 排名与退潮词 + 截止日 → 输出:过季的一共多少、带的是哪些词、本周下多少;
     带退潮词可是没算过季的各是什么原因;对照(不带退潮词的款里,自己那三条碰巧都满足的占多少);哪些词快到线了
-    (实际占比和保守估计都写:没过线的是保守估计,实际占比可能已经过半)。"""
+    (实际占比和保守估计都写:没过线的是保守估计,实际占比可能已经过半)。
+    最后一句是排名周表从哪一周开始有(表里有数就写,本周判不判过季都写):在架逐款「第一次有排名的那一周」等于它的款,
+    只是至少从那时起就有排名。"""
+    start = [f"  排名周表最早的一周是 {tide.start}:在架逐款「{RANKED[0]}」写着这一周的款,是至少从那时起就有排名,不一定是那时才第一次有"] if tide.start else []
     if tide.gap(as_of):
-        return [f"▍过季:本周不判({tide.gap(as_of)},先跑 season_sync)"]
+        return [f"▍过季:本周不判({tide.gap(as_of)},先跑 season_sync)"] + start
     if not tide.tops:
-        return [f"▍过季:本周判不了(排名收到 {tide.week:%m-%d} 那一周,可是各大类前一成的排名线算不出来,见数据确认)"]
+        return [f"▍过季:本周判不了(排名收到 {tide.week:%m-%d} 那一周,可是各大类前一成的排名线算不出来,见数据确认)"] + start
     names = Counter(r["season"].name for r in live if r["hit"] == sr.SEASON)
     base = f"排名收到 {tide.week:%m-%d} 那一周,全部货里 {tide.down / max(tide.goods, 1):.1%} 的排名比近一个季度掉了 {season.FALL} 倍以上"
     top = names.most_common(SEASON_TERMS)
@@ -357,7 +366,7 @@ def _season_lines(live: list[dict], tide, as_of: date) -> list[str]:
         lines.append(f"  快到线的词(算不算退潮看保守估计,就是 95% 把握的下限,要到 {season.line(tide.goods, tide.down):.0%};"
                      "款数少的词,实际占比过了半也可能是碰巧,不算):"
                      + "、".join(f"「{off.name}」{n:,} 款里 {k / n:.0%}(保守估计 {off.sure:.0%})" for t, (n, k) in near for off in (season.Off(t, n, k),)))
-    return lines
+    return lines + start
 
 
 def _cap_lines(caps: dict) -> list[str]:
@@ -541,12 +550,12 @@ def _write(out: Path, checks, metrics, diag, opens, by_store, rates, cells, live
 
     two = {s: _two(days) for s, days in seen_days.items()}
     save("在架逐款.csv", ["店铺", "SKU", "ASIN", "处置", "依据", "近30天浏览量", "31~60天前浏览量", "浏览量报表(两份都有才判流量)", "沃尔玛库存",
-                      "过季", EST, "亚马逊类目",
+                      "过季", *RANKED, EST, "亚马逊类目",
                       "采购价", "售价", "亚马逊排名", "上架日期", "上架天数", "可卖天数", "本店近60天单数", f"本店近{sr.SOLD_DAYS}天单数",
                       f"全店近{sr.SOLD_DAYS}天单数",
                       "成熟销量", "实物退货", "退货判定", "最新采集", "标题"],
          [[r["store"], r["sku"], r["asin"], r["act"], r["why"], *(blank(v) for v in r["views"]), two.get(r["store"], "没有,或者太旧"),
-           blank(r["qty"], 0), r["season"] or "", blank(r["est"], 3),
+           blank(r["qty"], 0), r["season"] or "", *(v or "" for v in r["ranked"]), blank(r["est"], 3),
            r["cat"], blank(r["cost"]), blank(r["price"]), r["bsr"], r["listed"], r["age"], r["sell_days"], r["o60"], r["own"], r["sold"],
            r["mature"], r["returned"], sr.return_verdict(r["mature"], r["returned"]) if r["mature"] else "",
            r["scraped"], r["title"]] for r in live])

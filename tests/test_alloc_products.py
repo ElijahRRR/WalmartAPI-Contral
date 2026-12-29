@@ -129,6 +129,12 @@ def test_low_coverage_signal_is_called_out(monkeypatch, tmp_path):
             assert "150" not in ln
 
 
+def test_a_season_gate_that_never_got_ranks_is_named(monkeypatch, tmp_path):
+    """一周排名都没收过的时候过季闸不拦:体检报告里要点名,不能悄悄开着。"""
+    _wire(monkeypatch, tmp_path)
+    assert "\n  ⚠ 过季闸:亚马逊排名一周都没收过,新过季的货拦不住。先跑 season_sync" in wf.run({})
+
+
 def test_risk_view_failure_degrades_instead_of_crashing(monkeypatch, tmp_path):
     """product_risk 是罚分项不是主线:视图缺了要降级并明说,不能拖垮整份体检。"""
     conn = _wire(monkeypatch, tmp_path, _Cur(risk_fails=True))

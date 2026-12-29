@@ -81,8 +81,11 @@
   看评分、销量、货期,看不出一个货位每月能卖多少钱;W51 只按产品分排,过审的高产货有三分之二没排上,位置给了低产的。
   判据唯一出处 `store_review.ahead`。
 
-**过季的不分**(2026-12-24):现在再上架已经来不及卖的季节款(圣诞、万圣节、秋季……)在硬闸那一步就拦下,原因写
-「过季(圣诞,12-20 过季,09-01 再开卖;现在上架已来不及)」,不管哪种分配都一样。判据唯一出处 `services/season.too_late`。
+**过季的不分**(2026-12-24;12-29 起不认节日、只看亚马逊排名):刚过季的款在硬闸那一步就拦下,原因写
+「过季(带「christmas tree」的 1,000 款里 70% 的排名比近一个季度掉了 3 倍以上;这一类刚过季,先不上)」,不管哪种分配都
+一样。判据唯一出处 `services/season`(`Tide.late`);排名周表要先由 `season_sync` 收好:一周都没收过的时候这道闸不拦,
+收旧了的时候只拦得住记得的那些词,一条前一成的排名线都算不出来的那一周排名再好的候选也拦着:三种情况摘要里都有一行
+「⚠ 过季闸」点名(`season.Tide.gate`)。
 
 **逐款表 `alloc_限定池逐款.csv`**(2026-12-01):给了 `pool_csv` 就多出这一张,清单里
 **每个 ASIN 恰好一行**,不抽样、不截断(方案表只有分到的,未入选表的排队只写
@@ -586,6 +589,8 @@ def run(params: dict) -> str:
             f"{k} {v:,}" for k, v in result["dropped"].most_common()))
     if data["risk_err"]:
         L.append(f"  ⚠ product_risk 读不到({data['risk_err']}):黑历史罚分全为 0")
+    if data.get("season_err"):
+        L.append(f"  ⚠ 过季闸:{data['season_err']}")
     L += brand_lines
 
     if keep:
@@ -1829,6 +1834,8 @@ def _run_sheet(params: dict) -> str:
           f"未分配 {n_flow[FLOW_NONE]} 件"]
     if why_ct:
         L.append("  未分配原因:" + " · ".join(f"{k} {v}" for k, v in why_ct.most_common()))
+    if data.get("season_err"):
+        L.append(f"  ⚠ 过季闸:{data['season_err']}")
     if by_store:
         L.append("  按店:" + " · ".join(f"{s} {n}" for s, n in by_store.most_common()))
     L.append(f"▍参与分配的店 {len(stores)} 家(发牌序 = 缺口大的先挑、梯队拍平;"
@@ -1971,6 +1978,7 @@ def _run_csv(params):
                                 risk_gate.load_gate(conn), why=why)
         counts = Counter(want.values())
         head = "定向清单:" + "、".join(f"{s} {n} 款" for s, n in sorted(counts.items()))
+        stale = f";⚠ 过季闸:{data['season_err']}" if data.get("season_err") else ""
         if not params.get("execute"):
             # 报"将落品牌 N + 产品 M 条",并点名新落的品牌排他去哪家店 —— 品牌占用
             # 一落,同品牌的别的货都只能去这家(人眼闸门要看得见)。只数**真会新落**的:
@@ -1981,7 +1989,7 @@ def _run_csv(params):
                       if c["kind"] == claims.BRAND]
             n_prod = sum(1 for c in new if c["kind"] == claims.PRODUCT)
             n_kept = len(to_claim) - len(new)
-            return (f"🧪 {head};全部通过现行硬闸;将落品牌 {len(brands)} + 产品 {n_prod} 条"
+            return (f"🧪 {head};全部通过现行硬闸{stale};将落品牌 {len(brands)} + 产品 {n_prod} 条"
                     + (f"(品牌排他:{'、'.join(brands[:20])}"
                        f"{f' …另 {len(brands) - 20} 个' if len(brands) > 20 else ''})"
                        if brands else "")
@@ -1993,4 +2001,4 @@ def _run_csv(params):
             raise ValueError(f"并发占用冲突，整批回滚:{conflicts[:10]}")
         se.record_many(conn, claims.claim_created_rows(landed, "alloc_plan_csv"))
     return (f"✅ {head}；占用核验成功 {ok} 条，实际新增 {len(landed)} 条"
-            "；未释放他店占用、未写上架表、未执行上架")
+            f"；未释放他店占用、未写上架表、未执行上架{stale}")

@@ -8,8 +8,9 @@
 **只取数与打分,不做业务判断**:占用怎么排除、批量怎么切、分给谁,
 全在调用方(见三条铁律第二条的同理:这里越界就会出现两套分配口径)。
 
-**过季的在硬闸这一步就拦下**(2026-12-24):现在再上架已经来不及卖的季节款(`season.too_late`)不打分、不分配。
-每周下架计划按同一条规则把过季的下掉(`store_review`),这里不拦的话,刚腾出来的位置又分给它们。
+**过季的在硬闸这一步就拦下**(2026-12-24;12-29 起不认节日、只看亚马逊排名):过了季、现在先不上的款
+(`season.held_back`)不打分、不分配。每周下架计划按同一套数据把过季的下掉(`store_review`),这里不拦的话,
+刚腾出来的位置又分给它们。
 """
 
 import logging
@@ -57,13 +58,10 @@ WHERE p.marketplace = 'US'
 # 缺省路径(asins=None)的 SQL 逐字不变 —— 体检与全库分配看到的池子还是同一个。
 _POOL_ASIN_FILTER = "  AND p.asin = ANY(%(asins)s)\n"
 
-# 标题里可能是季节款的。另开一条,不往 _SQL_POOL 里加列;正则先在库里筛一遍,全库的标题不用都拉回来
-_SQL_SEASONAL = """
-SELECT p.asin, p.title, p.browse_node_chain,
-       (SELECT max(o.order_date) FROM orders.order_lines o WHERE o.asin = p.asin
-           AND o.order_date < %(as_of)s::timestamptz AND coalesce(o.sale_status, '') <> 'Cancelled')::date
-FROM catalog.products p
-WHERE p.marketplace = 'US' AND p.audit_status = 'approved' AND p.title ~* %(words)s
+# 过审款的标题与类目链:过季的「词」从它来。另开一条,不往 _SQL_POOL 里加列
+_SQL_TITLES = """
+SELECT p.asin, p.title, p.browse_node_chain FROM catalog.products p
+WHERE p.marketplace = 'US' AND p.audit_status = 'approved' AND btrim(coalesce(p.title, '')) <> ''
 """
 
 # 窗口内销量与销售额:**按 asin 聚合**(A1.5 补的列,99.2% 行有值)。
@@ -125,9 +123,11 @@ WHERE delete_times > 0 OR unexplained_missing OR audit_reject_times > 0
 
 
 def load(conn, win: dict, asins: list | None = None) -> dict:
-    """输入:连接 + 销量窗口(+ 点名 ASIN 白名单)→ 输出:{pool, season, sales, gross, refund, risk, risk_err}。
+    """输入:连接 + 销量窗口(+ 点名 ASIN 白名单)→ 输出:{pool, season, season_err, sales, gross, refund, risk, risk_err}。
 
-    `season` = {ASIN: 赶不上哪一季},按窗口右端那天判。
+    `season` = {ASIN: 为什么算过季},按窗口右端那天判(`_late`);`season_err` = 这道闸拦得不对的话是哪里不对
+    (`season.Tide.gate`,整句;None = 没毛病)。排名不够新的时候闸照旧用记得的退潮词拦,只是那以后才过季的货拦不住;
+    一条前一成的排名线都算不出来的时候,排名再好的候选也拦着:两种都**必须让人看见**。
 
     `product_risk` 读不到只降级(黑历史罚分全为 0)并把错误回传 —— 视图缺了
     不该拖垮整条分配链,但**必须让人看见**,否则"这批怎么没人扣分"查不出来。
@@ -143,11 +143,7 @@ def load(conn, win: dict, asins: list | None = None) -> dict:
         else:
             cur.execute(_SQL_POOL + _POOL_ASIN_FILTER, {"asins": list(asins)})
         pool = cur.fetchall()
-        cur.execute(_SQL_SEASONAL + ("" if asins is None else _POOL_ASIN_FILTER),
-                    {"words": season.MAYBE, "as_of": win["as_of"], "asins": None if asins is None else list(asins)})
-        today = date.fromisoformat(win["as_of"][:10])
-        late = {a: f"过季({off};现在上架已来不及)" for a, title, chain, last in cur.fetchall()
-                if (off := season.too_late(title, chain, today, last))}
+        late, season_err = _late(conn, date.fromisoformat(win["as_of"][:10]), asins)
         cur.execute(_SQL_SALES, win)
         rows = cur.fetchall()
         sales = {a: int(u) for a, u, _g in rows}
@@ -164,8 +160,23 @@ def load(conn, win: dict, asins: list | None = None) -> dict:
             risk, risk_err = {}, str(e).strip().splitlines()[0]
         else:
             risk_err = None
-    return {"pool": pool, "season": late, "sales": sales, "gross": gross, "refund": refund,
+    return {"pool": pool, "season": late, "season_err": season_err, "sales": sales, "gross": gross, "refund": refund,
             "risk": risk, "risk_err": risk_err}
+
+
+def _late(conn, today: date, asins: list | None) -> tuple[dict[str, str], str | None]:
+    """输入:连接 + 今天 + 点名 ASIN 白名单 → 输出:({ASIN: 硬闸原因}, 这道闸拦得不对的话是哪里不对):过了季、现在先不上的过审款。
+
+    标题逐款过一遍退潮词(`season.Tide.term`,先粗筛),只把带词的、当过季下掉过的那些交给 `season.held_back`。
+    """
+    tide = season.load(conn, today)
+    if not (tide.terms or tide.gone):
+        return {}, tide.gate(today)
+    with conn.cursor(name="pool_titles") as cur:
+        cur.execute(_SQL_TITLES + ("" if asins is None else _POOL_ASIN_FILTER), None if asins is None else {"asins": list(asins)})
+        maybe = {a: (title, chain) for a, title, chain in cur if a in tide.gone or tide.term(title, chain)}
+    late = season.held_back(conn, tide, today, maybe)
+    return {a: f"过季({off.kind},先不上)" for a, off in late.items()}, tide.gate(today)
 
 
 def lifetime_sales(conn) -> dict:

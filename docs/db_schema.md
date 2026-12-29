@@ -210,6 +210,29 @@ CREATE TABLE catalog.item_traffic (
 ```
 
 ```sql
+-- 每款每周的亚马逊排名(2026-12-29 所有者:过季不许靠写死的节日表,改成只看数据)
+-- season_sync 每周把 catalog.snapshots 里有货时采到的大类排名收成一款一行;只收过完了的整周(周一起,北京时间),
+-- 同一周重跑整份替换。只存事实:什么算大跌、什么算过季都在读的时候算,改判法不用重收。
+CREATE TABLE catalog.rank_weekly (
+    asin text NOT NULL, week date NOT NULL,  -- PK (asin, week);另有 (week) 索引
+    rank integer NOT NULL,                   -- 那一周的中位数(一天一个数)
+    cat text NOT NULL,                       -- 亚马逊大类;一周里换过的取天数多的那个
+    days smallint NOT NULL,                  -- 有排名的天数;在架款天天采,候选只采一次
+    family text NOT NULL                     -- 父 ASIN(没有的是自己):统计时同一个家族只算一款。只在库里用,永不外发
+);
+-- 每周统计的词:带这个词的货里多少款这一个季度刚大跌。过半的才算「退潮词」;到了线的一半的都记下来,
+-- 过没过线读的时候再判。词是程序自己统计的,没有人写的词表
+CREATE TABLE catalog.season_terms (
+    week date NOT NULL, term text NOT NULL,  -- PK (week, term);term = '' 那一行是那一周全部货的两个数
+    n integer NOT NULL, fell integer NOT NULL    -- 带这个词的款数(变体合并以后)、其中刚大跌的
+);
+-- 读写都在 services/season;读者是 store_review(过季)和候选池的硬闸(services/product_pool)。
+-- season_terms 的行不删:退过潮的词要记半年;改了判法的数字,用 `season_sync -p relearn=1` 整张重算
+-- (只调「过半」那条线 `MOST` 的话连重算都不用)。
+-- **加表后须 `python cli.py db_init`**。
+```
+
+```sql
 -- 产品来源登记簿(2026-08-07 所有者定稿):每个上架产品登记"出身"
 -- sku=asin 只对 amz 搬运品成立;跟卖/自建/1688 各有身份。谁上架谁登记,
 -- 自动化按出身路由(源数据缺失驱动的破坏动作必须限定 source_type;

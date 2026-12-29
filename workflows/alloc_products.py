@@ -195,6 +195,8 @@ def run(params: dict) -> str:
                  f"({_pct(len(passed), n_scored)} 的可判分产品)")
     if risk_err:
         L.append(f"  ⚠ product_risk 读不到({risk_err}):黑历史罚分本轮全为 0")
+    if data.get("season_err"):
+        L.append(f"  ⚠ 过季闸:{data['season_err']}")
 
     if not export:
         L += ["", "(-p export=0:未落 csv)"]

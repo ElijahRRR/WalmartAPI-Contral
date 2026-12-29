@@ -188,6 +188,34 @@ CREATE TABLE IF NOT EXISTS catalog.item_traffic (
     PRIMARY KEY (store, day, sku)
 );
 
+-- ── 每款每周的亚马逊排名(2026-12-29 所有者:过季不许靠写死的节日表)──────────────
+-- season_sync 每周把 catalog.snapshots 里有货时采到的大类排名收成一款一行;只收过完了的整周(周一起,北京时间),
+-- 同一周重跑整份替换。**只存事实**:什么算大跌、什么算过季都在读的时候算(services/season),改判法不用重收。
+-- family = 父 ASIN(没有的是自己),统计退潮词时同一个家族只算一款;只在库里用,永不外发。
+-- 读写都在 services/season;读者是 store_review(过季)和候选池的硬闸。
+CREATE TABLE IF NOT EXISTS catalog.rank_weekly (
+    asin    text NOT NULL,
+    week    date NOT NULL,
+    rank    integer NOT NULL,       -- 那一周的中位数(一天一个数)
+    cat     text NOT NULL,          -- 亚马逊大类;一周里换过的取天数多的那个
+    days    smallint NOT NULL,      -- 有排名的天数;在架款天天采,候选只采一次
+    family  text NOT NULL,
+    PRIMARY KEY (asin, week)
+);
+CREATE INDEX IF NOT EXISTS rank_weekly_week_idx ON catalog.rank_weekly (week);
+
+-- 每周统计的词:带这个词的货 n 款(变体合并以后),其中 fell 款这一个季度刚大跌。过半的才算「退潮词」,到了线的一半的
+-- 都记下来(报告里说得出哪些词还没过半),过没过线读的时候再判(services/season._tide)。词是标题里的词、相邻两个词、
+-- `node:<亚马逊类目 ID>`,程序自己统计,没有人写的词表。term = '' 那一行是那一周全部货的两个数(哪怕一个词都没有,
+-- 也看得出这一周算过了)。行不删:退过潮的词要记半年。
+CREATE TABLE IF NOT EXISTS catalog.season_terms (
+    week  date NOT NULL,
+    term  text NOT NULL,
+    n     integer NOT NULL,
+    fell  integer NOT NULL,
+    PRIMARY KEY (week, term)
+);
+
 -- ── 产品事件账本(2026-08-06 所有者需求:产品全生命周期追踪)────────────────
 -- 一个 SKU(=ASIN,业务约定贯通)一生的病历:何时上架/何时下架及官方原因/
 -- 何时提交删除/删除是否真生效/报了什么错。只追加永不改。

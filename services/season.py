@@ -1,178 +1,710 @@
-"""过季款:标题写的是哪个节日、季节的货,今天还在不在它的销售期里。
+"""过季款:亚马逊排名大跌、同词的货也大多跟着跌了的货。**不认节日,只看数据**。
 
-输入→输出:标题 + 亚马逊类目 ID 链 + 哪一天(+ 最近一次卖出是哪天)→ `Off`(哪一季、哪天过的、下一季哪天开卖);
-不是季节款、正在季内、离下一季开卖不远、或者过了季还在卖的 = None。
-**纯函数**:不连库、不调接口。「什么算过季」只有这一处:在架的该不该下看 `off()`(`services/store_review`),
-还没上的该不该上看 `too_late()`(`store_review.ahead` 的高产货、`services/product_pool` 的候选池)。
+输入→输出一览:
+  parse_rank(text)                    采集的排名原文 → (大类排名, 大类名)
+  week_of(day)                        哪一天 → 那一周的周一
+  levels(before)                      此前各周的排名(从早到晚)→ (最好水平, 那以后的最低水平)
+  fell(rank, peak, low)               排名 + 这两个水平 → 是不是大跌了、还没回升
+  words(title, node_chain)            标题 + 亚马逊类目 ID 链 → 这款货的词
+  ebbing(counts, goods, down)         {词: (款数, 大跌的)} + 全部货的两个数 → 退潮词
+  pending(conn, today)                → 还没收的整周
+  roll(conn, week)                    把一周的采集收成每款一行,写 `catalog.rank_weekly`
+  learn(conn, week)                   统计那一周的退潮词,写 `catalog.season_terms`
+  load(conn, day, asins)              → `Tide`:近半年的退潮词、各大类前一成的排名线、在架各款自己的排名、当过季下掉还没到下一季的款
+  held_back(conn, tide, today, goods) 还没上架的一批货 → 现在先不上的那些
+  Tide.judge(…) / Tide.late(…)        在架的一款算不算过季(不算的话为什么)/ 还没上的一款该不该上
+  Tide.alone(…)                       在架的一款不看词、只看它自己,为什么不算(对照用)
 
-怎么认(2026-12-24 用 2,833 个在架款的真标题核对过,其中 1,000 款是随机抽的):
-  · 季节词写在标题**前 45 个字符**里,或者前 150 个字符里写了两次以上。只在后面提一次的多半是蹭词
-    (「马克杯……Christmas Birthday Gift」),不算;
-  · 在亚马逊「节日装饰」类目里的,写在哪都算;
-  · 「Christmas gifts for dad」「stocking stuffers」这种**送礼的说法不算**:礼物一年四季都卖。
-    后面跟着袋子、盒子、标签的(「Christmas gift bags」)是真的圣诞货,照算;
-  · 收纳圣诞树、彩灯的袋子箱子不算:过了节正是买的时候;
-  · 秋季要有两个秋天的词(fall、pumpkin、maple……),或者写明感恩节:只写一个 fall 的多半是颜色或花环,
-    冬天也在卖;同时写了 winter、spring、summer 的不止卖一季;
-  · 标题写明年份的只看那一年,过了就没有下一季(「Class of 2026」「Advent Calendar 2026」)。
-    写着年份的日历、计划本也按这个算。
+「什么算过季」只有这一处。在架的看 `Tide.judge`(`services/store_review.arrange`),四条都满足才下:
+  ① 自己大跌:上一个整周的排名,是它近半年里连续四周都达到过的最好水平的 `FALL` 倍以上(同一个大类里比),
+     而且还没从那以后的最低水平回升 `FALL` 倍;
+  ② 同词的货过半也在同一阵大跌:它的词里有近半年的「退潮词」,而且那个词退潮和它自己大跌是同一阵(`Tide.term`)。
+     词 = 标题里的词、相邻两个词、亚马逊类目 ID,**程序每周自己统计**(`learn`),没有人写的词表;同一个父 ASIN 的变体
+     只算一款;统计只和近一个季度比,算的是这一个季度刚掉下来的货,早就掉下去、一直躺在底下的不算;
+  ③ 已经掉出本大类的前一成:掉了以后还排在前面的,还在大量卖;
+  ④ 没有店在近 `STILL_SELLS` 天卖出过,也没有店在它大跌满 `STILL_SELLS` 天以后卖出过(掉下来以后还卖得动的是普通货)。
+还没上的看 `Tide.late`(候选池的硬闸、`store_review.ahead`、找回清单):它的词开始退潮还不到一个季度的,整类先不上;
+过了一个季度,只拦它自己也大跌了的。两种都不拦退潮以后采到、还排在本大类前一成的。**排名是退潮以前采的不算数**:
+旺季里的数说明不了现在,先不上、等重新采到,一直没重采的到上次采集满一年前 `LEAD` 周放行。**当过季下掉的另算**(`_gone`):
+按一年一季,拦到它下一季开卖前 `LEAD` 周,不然半年以后它旺季的水平不在「近半年」里了,离下一季还有好几个月就会被重新分出去。
 
-**不按日历判的**:泳池、花园、露营、暖冬这类夏天冬天的货。它们整年都有人买,量少的时候也没有「过了就没人要」
-的那一天;真没人看的,由流量那一条去下。母亲节、父亲节的礼物同理。
+**下一季怎么放行**,也只看数据:① 只和近半年比:节日一年一次,过了半年,去年旺季的水平就不拿来比了(和去年旺季比
+的话,今年旺季刚起来就会被当成过季);② 排名已经从谷底回升 `FALL` 倍的不算大跌(夏季、冬季这种一季好几个月的货,
+淡季没有半年那么长);③ 整类拦的那一个季度从这个词**开始**退潮那一周算起,不从最后一次算:旺季长的货退潮会拖好几个
+月,从最后一次算会一直拦到下一季起量(一个词安静了半年以后重新退潮,才算新的一阵,`load`)。数字都是通用的,没有哪一个
+跟某个节日、某个日期有关;来历与验证见 `docs/store_review.md`「过季」。
+
+表里只存事实(每款每周的排名),判断全在读的时候算:改了上面的数字,只要重算退潮词(`season_sync -p relearn=1`),
+不用重读采集。排名周表由 `workflows/season_sync` 每周收一次;没收到上一周或上上周的,`Tide.judge` 谁也不判。
 """
 
+import math
 import re
-from collections.abc import Iterator
-from dataclasses import dataclass
-from datetime import date, timedelta
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
+from functools import cached_property
+from itertools import groupby
 
+from registry import resources
+from services import product_events as pe
+from services import variant_group
 from services.category_blacklist import chain_ids
+from services.kpi import CN_TZ
 
-#: 季节词要写在标题的前这么多个字符里;再往后的,在前 `HEAD` 个字符里写了两次以上才算
-FRONT, HEAD = 45, 150
-#: 节日前这么多天算过季:再晚下单,多半送不到了
-CUTOFF = 5
-#: 离下一季开卖不到这么多天的不算过季:下掉过不了多久又要重新上
-NEAR = 60
-#: 从上架到有人看大约要这么多天:到那时已经过季的,现在就不该再上
-LEAD = 21
-#: 过季满这么多天以后还有店卖出过的,是当普通货在卖,不算过季
+#: 排名变成最好水平的这么多倍算大跌
+FALL = 3
+#: 最好水平 = 此前连续这么多周都达到过的排名;此前不满 `MIN_BEFORE` 周的没得比
+SUSTAIN, MIN_BEFORE = 4, 2
+#: 一个季度几周
+QUARTER = 13
+#: 统计退潮词往回比这么多周:一个季度,加上守住水平的那四周(一个季度里从守住过的水平掉下来的,才算刚掉下来)
+LEARN = QUARTER + SUSTAIN
+#: 最好水平只往回找这么多周(半年),退潮词也只记这么久
+MEMORY = 2 * QUARTER
+#: 排名是这么多周以内的才算新:统计退潮词只算上周、上上周有排名的货;排名周表比这更旧就不拿去下架
+RECENT = 2
+#: 一周里这么多天采到过排名的才算常采的货(在架款天天采,候选只采一次):前一成的排名线只按它们算
+STEADY = 3
+#: 一个词至少这么多款(变体合并以后)、一个大类至少这么多款才统计
+MIN_GOODS = 30
+#: 退潮词:带这个词的货里大跌的占比(95% 把握的下限)到这个数,而且是全部货平均的 `LIFT` 倍
+MOST, LIFT = 0.5, 3
+#: 排名还在本大类前这么多的不算过季
+TOP = 0.10
+#: 近这么多天还有店卖出的本周先留;大跌满这么多天以后还有店卖出过的,当普通货
 STILL_SELLS = 14
-#: 亚马逊「节日装饰」(Seasonal Décor)的类目 ID
-DECOR_NODE = "13679381"
+#: 当过季下掉的款,拦到它下一季开卖前 `LEAD` 周:下一季 = 它这一季开头的一年(`YEAR` 周)以后。最短拦一个季度,最长三个季度
+YEAR, LEAD = 52, 8
+#: 下架原因里的「过季」:下架计划写这个词,删除表和事件账本照抄,回头按它认(`_SQL_GONE`)
+NAME = "过季"
+#: 还没上的款凭什么先不上(`Tide.late`):整类拦、自己也掉了、以前有排名现在采不到、排名是退潮以前采的、当过季下掉的
+HELD_CLASS, HELD_OWN, HELD_LOST, HELD_STALE, HELD_GONE = (
+    "这一类刚过季", "这一款自己也掉了", "以前有排名、现在采不到排名了", "它的排名是这个词退潮以前采的,说明不了现在",
+    f"当{NAME}下掉的,还没到它下一季开卖前 {LEAD} 周")
+#: 带退潮词、可是没算过季的原因(`Tide.judge`)
+NO_RANK, TOO_NEW, NOT_FALLEN, NOT_TOGETHER, NO_LINE, STILL_TOP, STILL_SOLD = (
+    "上周和上上周都没有排名", "排名史不满三周", "自己没大跌", "自己大跌和同词的货不是同一阵", "所在大类货太少、没有排名线", "还在本大类前一成",
+    f"近 {STILL_SELLS} 天、或大跌满 {STILL_SELLS} 天以后有店卖出过")
 
-_DAY = r"christmas|xmas|holiday|new year'?s?|thanksgiving|valentine'?s?(?: day)?|easter|graduation|secret santa|white elephant"
-_WHO = (r"new|expecting|dads?|moms?|cat|dog|men|mens|men's|women|womens|women's|bulk|gag|birthday|coworkers?|teachers?|nurse|boss"
-        r"|family|kids?|funny|unique|day|fathers?|father's|mothers?|mother's|diy|fiance|small|cute|and|or|for|secret santa|stocking stuffers?"
-        r"|white elephant|anniversary|housewarming|hostess|thank you")
-_PACK = r"bag|tag|box|boxe|wrap|wrapping|card|basket|sack|envelope|holder|ribbon|bow|label|sticker|tissue"
-#: 送礼的说法:先从标题里抹掉,再找季节词
-_GIFT = re.compile(
-    rf"\b(?:{_DAY})\b(?:[ ,&/-]+(?:{_WHO})){{0,4}}[ ,&/-]+(?:gifts?|presents?)\b(?!(?:[ -]+\w+){{0,2}}[ -]+(?:{_PACK})s?\b)"
-    rf"|\b(?:gifts?|presents?)(?: ideas)? for (?:{_DAY})s?\b"
-    r"|\b(?:(?:christmas|xmas) )?stocking stuffers?\b(?: for(?: \w+){0,2} (?:christmas|xmas)\b(?! \w))?", re.I)
-#: 收纳节日装饰的袋子箱子
-_PUT_AWAY = re.compile(r"\b(?:christmas|xmas|holiday)(?: \w+){0,2} storage\b|\bstorage(?: \w+){0,3} for (?:\w+ )?(?:christmas|xmas|holiday)\b", re.I)
+_CHUNK = 5000
 
-_FALL = (r"thanksgiving|\bautumn\b|\bpumpkins?\b|(?<!anti[ -])\bfall\b"
-         r"(?![ -](?:protection|prevention|arrest|risk|alarm|mats?|detect\w*|safety|restraint|limiter|monitor|sensor|proof|resistant))")
-_AUTUMN = re.compile(_FALL + r"|\bmaple\b|\bharvest\b|\bscarecrows?\b|\bacorns?\b|\bturkeys?\b|halloween", re.I)
-_NOT_AUTUMN = re.compile(r"\b(?:winter|spring|summer|all[ -]seasons?|four seasons|year[ -]round)\b", re.I)
+#: 有效观测:完整采集、邮编生效(与 alloc_survey / maintenance_intents 同一口径)
+VALID = ("coalesce(outcome, 'ok') = 'ok' "
+         "AND coalesce(scrape_params ->> 'zip_verify', '') <> 'mismatch'")
 
-#: 「2026 Upgraded」「New 2026」说的是哪年出的款,「2032 Batteries」是电池的型号,都不算写明年份
-_YEAR = re.compile(r"(?<!new )(?<!newest )(?<!latest )(?<!updated )(?<!upgraded )(?<!cr[ -])\b(20[2-9]\d)\b"
-                   r"(?!\s*(?:new(?! year)|newest|upgrade\w*|updated?|version|model|latest|batter\w+)\b)", re.I)
-#: 「2026-27」是两年
-_SHORT_YEAR = re.compile(r"\b(20)(\d\d[-/])(\d\d)\b(?![-/])")
-_DATED = re.compile(r"(?<!advent )\b(?:calendars?|planners?|agendas?|appointment books?)\b", re.I)
+#: 有货:没货的时候排名自己会往下掉,那不是没人要
+IN_STOCK = "coalesce(stock_state = 'in_stock' OR stock_count > 0, false)"
+
+# 一周里有货时采到的排名和父 ASIN,哪一天采的按北京时间。时间两头直接比 scraped_at,用得上它的索引
+_SQL_WEEK = f"""
+SELECT asin, (scraped_at AT TIME ZONE '{CN_TZ.key}')::date, raw ->> '{resources.AMZ_RANK_KEY}', raw ->> 'parent_asin'
+FROM catalog.snapshots
+WHERE scraped_at >= %(since)s AND scraped_at < %(until)s AND marketplace = 'US' AND {VALID} AND {IN_STOCK}
+"""
+
+_SQL_SAVE = """
+INSERT INTO catalog.rank_weekly (asin, week, rank, cat, days, family)
+SELECT t.asin, %(week)s, t.rank, t.cat, t.days, t.family
+FROM unnest(%(asin)s::text[], %(rank)s::int[], %(cat)s::text[], %(days)s::int[], %(family)s::text[])
+     AS t(asin, rank, cat, days, family)
+"""
+
+# 点名的款各周的排名(从早到晚)
+_SQL_SERIES = """
+SELECT asin, week, rank, cat FROM catalog.rank_weekly
+WHERE asin = ANY(%(asins)s::text[]) AND week >= %(first)s AND week <= %(last)s ORDER BY asin, week
+"""
+
+# 全部款各周的排名:统计退潮词用
+_SQL_ALL = """
+SELECT asin, week, rank, cat, family FROM catalog.rank_weekly
+WHERE week >= %(first)s AND week <= %(last)s ORDER BY asin, week
+"""
+
+_SQL_TITLES = """
+SELECT asin, title, browse_node_chain FROM catalog.products
+WHERE marketplace = 'US' AND asin = ANY(%(asins)s::text[]) AND btrim(coalesce(title, '')) <> ''
+"""
+
+# 点名的款最新一次有效采集的排名原文和哪天采的:逐个 ASIN 从最新往回摸,不扫整张快照表
+_SQL_LATEST = f"""
+SELECT t.asin, s.rank_text, s.day
+FROM unnest(%(asins)s::text[]) AS t(asin)
+JOIN LATERAL (
+    SELECT raw ->> '{resources.AMZ_RANK_KEY}' AS rank_text, (scraped_at AT TIME ZONE '{CN_TZ.key}')::date AS day
+    FROM catalog.snapshots
+    WHERE marketplace = 'US' AND asin = t.asin AND {VALID}
+    ORDER BY scraped_at DESC LIMIT 1
+) s ON true
+"""
+
+# 当过季下掉的款、最后一次是哪天下的:事件账本里下架原因以「过季」开头的(用得上 product_events_event_idx)
+_SQL_GONE = f"""
+SELECT coalesce(asin, sku), max((occurred_at AT TIME ZONE '{CN_TZ.key}')::date) FROM catalog.product_events
+WHERE event IN ('{pe.DELETE_SUBMITTED}', '{pe.RETIRE_SUBMITTED}') AND starts_with(detail ->> 'reason', '{NAME}')
+  AND occurred_at >= %(since)s AND occurred_at < %(until)s
+GROUP BY 1
+"""
+
+# 此前各周记下来的词(从早到晚);term = '' 那一行是那一周全部货的两个数
+_SQL_TERMS = """
+SELECT term, week, n, fell FROM catalog.season_terms
+WHERE week < %(monday)s::date AND week >= %(monday)s::date - %(back)s::int ORDER BY week, term
+"""
+
+# 各大类前一成的排名线:只按常采的货算。算上只采一次的候选的话,哪一周选品多,线就跟着变严
+_SQL_TOPS = """
+SELECT cat, (percentile_disc(%(top)s) WITHIN GROUP (ORDER BY rank))::int FROM catalog.rank_weekly
+WHERE week = %(week)s AND days >= %(steady)s GROUP BY cat HAVING count(*) >= %(least)s
+"""
 
 
-def easter(y: int) -> date:
-    """输入:年份 → 输出:那年的复活节(公历,Butcher 算法)。"""
-    a, b, c = y % 19, y // 100, y % 100
-    d = (19 * a + b - b // 4 - (b - (b + 8) // 25 + 1) // 3 + 15) % 30
-    e = (32 + 2 * (b % 4) + 2 * (c // 4) - d - c % 4) % 7
-    f = d + e - 7 * ((a + 11 * d + 22 * e) // 451) + 114
-    return date(y, f // 31, f % 31 + 1)
+def parse_rank(text) -> tuple[int | None, str | None]:
+    """输入:采集的排名原文(`#16,324 in Kitchen & Dining #341 in Food Container Sets`)
+    → 输出:(大类排名, 大类名);没采到返回 (None, None)。取第一段,后面的是小类。"""
+    m = re.search(r"([0-9][0-9,]*)\s+in\s+([^(#|;\n]+)", str(text or ""))
+    if not m:
+        return None, None
+    return int(m.group(1).replace(",", "")), m.group(2).strip()
 
 
-def _thanksgiving(y: int) -> date:
-    """输入:年份 → 输出:十一月的第四个星期四。"""
-    return date(y, 11, 22 + (3 - date(y, 11, 1).weekday()) % 7)
+def week_of(day: date) -> date:
+    """输入:哪一天 → 输出:那一周的周一。"""
+    return day - timedelta(days=day.weekday())
 
 
-def _until(day: date) -> date:
-    return day - timedelta(days=CUTOFF)
+def levels(before: list[int], whole: bool = True) -> tuple[int | None, int | None]:
+    """输入:此前各周的排名(从早到晚,同一个大类)+ 这是不是它全部的排名史 → 输出:(最好水平, 那以后的最低水平);
+    周数不够 = (None, None)。
+
+    最好水平 = 连续 `SUSTAIN` 周都达到过的最好排名:每 `SUSTAIN` 周一段,取段里最差的那一周,再在各段里取最好的。
+    只好了一两周的(促销、碰巧)不算数:拿最好的一周来比,常年货五款里有一款会被当成大跌;这样比不到百分之四。
+    **刚开始采的头两三周也各算一段**(`whole`):旺季前两三周才开始采的货(刚上架的),在旺季里凑不满四周,不这样它永远
+    判不出来。往回还有排名史、只是被回看的周数截掉了的(`whole=False`)不这样算:不然每过一周,就有另外两周轮到当「开头」,
+    半年前碰巧好过两周的常年货也会被当成从那儿掉下来的。
+    最低水平 = 最好的那一段以后,连续 `SUSTAIN` 周都没超过的最差排名(那以后不满 `MIN_BEFORE` 周 = None):谷底在哪。
+    """
+    first = MIN_BEFORE if whole else SUSTAIN
+    if len(before) < first:
+        return None, None
+    held = [max(before[max(0, end - SUSTAIN):end]) for end in range(first, len(before) + 1)]
+    peak = min(held)
+    after = before[len(held) - held[::-1].index(peak) - 1 + first:]
+    if len(after) < MIN_BEFORE:
+        return peak, None
+    m = min(SUSTAIN, len(after))
+    return peak, max(min(after[i:i + m]) for i in range(len(after) - m + 1))
 
 
-#: 季节名 → (标题里的词, 那一年的销售期:从哪天开卖、哪天是最后一天)。跨年份的按节日当天的年份算
-SEASONS = {
-    "圣诞": (r"christmas|\bx-?mas\b|\bsanta\b(?! (?:fe|cruz|monica|barbara|clara|maria|ana|rosa|muerte|lucia|teresa)\b)|reindeer(?! (?:moss|organ))"
-             r"|advent calendar|nativity|gingerbread|\bgrinch\b|happy holidays",
-             lambda y: (date(y, 9, 1), _until(date(y, 12, 25)))),
-    "光明节": (r"hanukkah|chanukah", lambda y: (date(y, 9, 1), _until(date(y, 12, 25)))),      # 日子每年不同,同圣诞算
-    "万圣节": (r"halloween|trick or treat|trunk or treat|jack.?o.?.?lantern",
-               lambda y: (date(y, 8, 1), _until(date(y, 10, 31)))),
-    "秋季": (_FALL, lambda y: (date(y, 8, 1), _until(_thanksgiving(y)))),
-    "跨年": (r"(?<!chinese )(?<!lunar )new year'?s?\b", lambda y: (date(y - 1, 11, 15), _until(date(y - 1, 12, 31)))),
-    "农历新年": (r"(?:chinese|lunar) new year", lambda y: (date(y - 1, 12, 1), date(y, 1, 31))),
-    "情人节": (r"valentine", lambda y: (date(y - 1, 12, 26), _until(date(y, 2, 14)))),
-    "狂欢节": (r"mardi gras", lambda y: (date(y, 1, 1), _until(easter(y) - timedelta(days=47)))),
-    "圣帕特里克节": (r"\b(?:st\.?|saint) patrick|\bst\.? patty|shamrock(?! green)|leprechaun", lambda y: (date(y, 1, 15), _until(date(y, 3, 17)))),
-    "复活节": (r"\beaster\b(?! island)", lambda y: (easter(y) - timedelta(days=62), _until(easter(y)))),
-    "毕业季": (r"\bgraduation\b(?! (?:mark|line))|class of 20\d\d", lambda y: (date(y, 3, 1), date(y, 6, 20))),
-    "独立日": (r"4th (?:of )?july|fourth of july|\bjuly (?:4(?:th)?|fourth)\b|independence day", lambda y: (date(y, 4, 15), _until(date(y, 7, 4)))),
-}
-#: 只有 2026 年这一次的
-_ONCE = re.compile(r"\b250th\b|\b250 (?:(?:years?|usa?|american?'?s?) )?anniversary|\b250 (?:years?|usa?|american?'?s?) birthday"
-                   r"|america'?s? 250\b(?! ?(?:pieces?|pcs?|packs?|counts?)\b)|1776\W{0,3}2026", re.I)
-_WORDS = {name: re.compile(words, re.I) for name, (words, _) in SEASONS.items()}
+def fell(rank: int | None, peak: int | None, low: int | None = None) -> bool:
+    """输入:排名 + `levels()` 的两个水平 → 输出:是不是大跌了、还没回升(排名数字越大越差)。
 
-#: 标题里有没有可能是季节款(在库里先筛一遍用,PostgreSQL 与 Python 都认):比 `seasons()` 宽,只多不少
-MAYBE = (r"christmas|x-?mas|santa|reindeer|advent|nativity|gingerbread|grinch|holidays|halloween|treat|lantern|thanksgiving|autumn"
-         r"|pumpkin|fall|hanukkah|chanukah|new year|valentine|mardi|patrick|patty|shamrock|leprechaun|easter|graduation|class of|july"
-         r"|independence|250|1776"
-         r"|calendar|planner|agenda|appointment")
+    比最好水平差 `FALL` 倍以上算大跌;已经比那以后的最低水平好了 `FALL` 倍的不算:那是下一季起来了。
+    """
+    return bool(rank and peak) and rank >= FALL * peak and not (low and rank * FALL <= low)
+
+
+_WORD = re.compile(r"[a-z0-9]+")
+_ENTITY = re.compile(r"&#?\w+;")
+
+
+def _plain(title: str | None) -> str:
+    """输入:标题 → 输出:去掉 HTML 转义和重音符号的小写文本(`Décor` 与 `decor` 是同一个词)。
+    别的非 ASCII 字符(弯撇号、长横线)当空格:`Valentine’s` 和 `Valentine's` 拆出来的是同一个词。"""
+    text = _ENTITY.sub(" ", title or "")
+    if not text.isascii():
+        text = "".join(c if c.isascii() else " " for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    return text.lower()
+
+
+def words(title: str | None, node_chain: str | None = "") -> frozenset[str]:
+    """输入:标题 + 亚马逊类目 ID 链(`catalog.products.browse_node_chain`)→ 输出:这款货的词:
+    标题里三个字母以上的词和四位数(年份)、相邻的两个词、`node:<类目 ID>`。"""
+    ws = [w for w in _WORD.findall(_plain(title)) if (len(w) >= 3 and not w.isdigit()) or (len(w) == 4 and w.isdigit())]
+    return frozenset(ws) | {f"{a} {b}" for a, b in zip(ws, ws[1:])} | {f"node:{i}" for i in chain_ids(node_chain or "")}
+
+
+def _floor(k: int, n: int) -> float:
+    """输入:n 款里 k 款 → 输出:真实占比的下限(Wilson,95%)。款数少的时候,碰巧过半的不算数。"""
+    if not n:
+        return 0.0
+    z, p = 1.96, k / n
+    return (p + z * z / (2 * n) - z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / (1 + z * z / n)
+
+
+def ebbing(counts: dict[str, tuple[int, int]], goods: int, down: int, most: float | None = None) -> dict[str, tuple[int, int]]:
+    """输入:{词: (带这个词的款数, 其中大跌的)} + 全部货的款数、其中大跌的(+ 占比的线,不给 = `MOST`)→ 输出:退潮词 {词: (款数, 大跌的)}。
+
+    过半才算:只比「是平均的几倍」的话,red、holiday 这种到处都有的词也会进来(圣诞后带 red 的货两成大跌,
+    是平均的五倍,可是红色的锅铲不是圣诞货)。全部货里大跌的多到六分之一以上(整体行情不好)时线跟着抬高,
+    到三分之一哪个词都过不了。
+    """
+    line = max(MOST if most is None else most, LIFT * down / goods) if goods else 1.0
+    return {t: (n, k) for t, (n, k) in counts.items() if n >= MIN_GOODS and _floor(k, n) >= line}
 
 
 @dataclass(frozen=True)
 class Off:
-    """过了季的一款。`ended` 最后一季哪天结束;`back` 下一季哪天开卖(写死了年份、不会再有的 = None)。"""
-    name: str
-    ended: date
-    back: date | None
+    """过了季的一款。`term` 命中的退潮词,带它的 `goods` 款里 `down` 款刚大跌,`week` 是哪一周的数(就是最近一周 = None);
+    `rank` `peak` 是这一款自己的排名和最好水平(只凭词拦下的候选没有,两个都是 None)。
+    `how` 只有还没上的款有:凭什么先不上(`HELD_*`);`back` 是估计哪一天以后放行(当过季下掉的、排名是退潮以前采的才有;
+    当过季下掉的不看词,`term` 是空的)。"""
+    term: str
+    goods: int
+    down: int
+    week: date | None = None
+    rank: int | None = None
+    peak: int | None = None
+    back: date | None = None
+    how: str = ""
+
+    @property
+    def name(self) -> str:
+        return self.term.replace("node:", "亚马逊类目 ")
+
+    @property
+    def drop(self) -> float:
+        return self.rank / self.peak if self.rank and self.peak else 0.0
+
+    @property
+    def kind(self) -> str:
+        """这一类货怎么了、凭什么先不上(不带这一款自己的数:候选池里原因相同的要能并成一行)。"""
+        if not self.term:
+            return self.how
+        when = f"{self.week:%m-%d} 那一周," if self.week else ""
+        return (f"{when}带「{self.name}」的 {self.goods:,} 款里 {self.down / self.goods:.0%} 的排名比近一个季度掉了 {FALL} 倍以上"
+                + (f";{self.how}" if self.how else ""))
 
     def __str__(self) -> str:
-        return f"{self.name},{self.ended:%m-%d} 过季," + (f"{self.back:%m-%d} 再开卖" if self.back else "以后没有这一季了")
+        if self.back:
+            return f"{self.kind}(估计 {self.back:%Y-%m-%d} 以后放行)"
+        return (f"排名从 #{self.peak:,} 掉到 #{self.rank:,};" if self.peak else "") + self.kind
 
 
-def seasons(title: str, node_chain: str | None = "") -> tuple[str, ...]:
-    """输入:标题 + 亚马逊类目 ID 链(`catalog.products.browse_node_chain`)→ 输出:是哪几季的货;不是季节款 = 空。"""
-    text = _GIFT.sub(lambda m: "·" * len(m.group()), title.replace("’", "'"))[:HEAD]
-    if _PUT_AWAY.search(text):
-        return ()
-    decor = DECOR_NODE in chain_ids(node_chain)
-    names = []
-    for name, words in _WORDS.items():
-        at = [m.start() for m in words.finditer(text)]
-        if at and (decor or at[0] < FRONT or len(at) > 1):
-            names.append(name)
-    if "秋季" in names and (len(_AUTUMN.findall(text)) < 2 and "thanksgiving" not in text.lower() or _NOT_AUTUMN.search(text)):
-        names.remove("秋季")
-    return tuple(names)
+@dataclass
+class Tide:
+    """潮水:`week` 排名算到哪一周(没算过 = None)、`terms` 近半年的退潮词 {词: (款数, 大跌的, 最后一次是哪一周, 这一阵头一次是哪一周)}、
+    `goods` `down` 最近一周全部货的款数和其中大跌的、`tops` {大类: 前一成的排名线}、
+    `own` 在架的 {ASIN: (排名, 最好水平, 那以后的最低水平, 大类, 哪一周, 从哪一周起一直大跌)}、
+    `past` 还没上架的 {ASIN: {大类: (最好水平, 那以后的最低水平)}}、
+    `gone` 当过季下掉、还没到下一季的 {ASIN: (哪一周放行, 下掉时的最好水平, 大类)}(`_gone`)、
+    `near` 最近一周到了线的一半、还没过线的词 {词: (款数, 大跌的)}(只拿来说明,不拿来判)。空的(缺省)= 谁也不判。"""
+    week: date | None = None
+    terms: dict[str, tuple[int, int, date, date]] = field(default_factory=dict)
+    goods: int = 0
+    down: int = 0
+    tops: dict[str, int] = field(default_factory=dict)
+    own: dict[str, tuple] = field(default_factory=dict)
+    past: dict[str, dict[str, tuple]] = field(default_factory=dict)
+    gone: dict[str, tuple[date, int, str]] = field(default_factory=dict)
+    near: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+    def fresh(self, today: date) -> bool:
+        """输入:今天 → 输出:排名是不是算到了上一周或上上周。再旧的不拿去下架。"""
+        return self.week is not None and (week_of(today) - self.week).days <= RECENT * 7
+
+    def gap(self, today: date) -> str | None:
+        """输入:今天 → 输出:排名不够新的话缺在哪(一句话);够新 = None。"""
+        if self.fresh(today):
+            return None
+        return f"亚马逊排名只收到 {self.week:%m-%d} 那一周" if self.week else "亚马逊排名一周都没收过"
+
+    def gate(self, today: date) -> str | None:
+        """输入:今天 → 输出:还没上的款这道闸现在拦得对不对:不对的话一句话(缺在哪、后果、先做什么);没毛病 = None。
+
+        排名不够新:只拦得住记得的词,那以后才过季的货拦不住。够新、可是一条前一成的排名线都算不出来(那一周采集停过):
+        带退潮词的候选排名再好也先不上。两种都得让人看见(分配的摘要里「⚠ 过季闸」那一行)。
+        """
+        if why := self.gap(today):
+            return f"{why},新过季的货拦不住。先跑 season_sync"
+        if self.terms and not self.tops:
+            return (f"排名收到 {self.week:%m-%d} 那一周,可是没有哪个大类常采的货够 {MIN_GOODS} 款,前一成的排名线算不出来:"
+                    "带退潮词的候选排名再好也先不上。先查采集和 season_sync 的摘要")
+        return None
+
+    @cached_property
+    def _maybe(self):
+        """粗筛:标题里有没有退潮词用到的词、类目链里有没有退潮的类目。候选池几十万款,不用逐款拆词。"""
+        parts = sorted({w for t in self.terms if not t.startswith("node:") for w in t.split()})
+        return (re.compile(r"(?<![a-z0-9])(?:" + "|".join(parts) + r")(?![a-z0-9])") if parts else None,
+                {t[5:] for t in self.terms if t.startswith("node:")})
+
+    def term(self, title: str | None, node_chain: str | None, since: date | None = None) -> tuple[str, int, int, date, date] | None:
+        """输入:标题 + 类目 ID 链(+ 这一款从哪一周起一直大跌)→ 输出:它带的退潮词 (词, 款数, 大跌的, 最后一次是哪一周, 头一次是哪一周);
+        一个都不带 = None。
+
+        带好几个的,取开始退潮最晚的(刚过的那一季);一样晚的先取标题里的词(比类目编号好认),再取大跌占比高的。
+        **给了 `since` 就只认和它同一阵退潮的词**:它开始大跌那一周,不早于这个词开始退潮前一个季度,不晚于这个词最后一次退潮后
+        `RECENT` 周。词要记半年,这半年里带这个词的常年货因为别的事大跌(断供、被跟卖)的不少,那不是过季。
+        """
+        if not self.terms:
+            return None
+        text, nodes = self._maybe
+        if not (text and text.search(_plain(title)) or nodes.intersection(chain_ids(node_chain or ""))):
+            return None
+        hits = [(first, not t.startswith("node:"), k / n, n, t)
+                for t in words(title, node_chain) if t in self.terms for n, k, last, first in [self.terms[t]]
+                if since is None or first - timedelta(weeks=QUARTER) <= since <= last + timedelta(weeks=RECENT)]
+        if not hits:
+            return None
+        t = max(hits)[-1]
+        n, k, last, first = self.terms[t]
+        return t, n, k, last, first
+
+    def strong(self, rank: int | None, cat: str | None) -> bool:
+        """输入:排名 + 大类 → 输出:是不是还在本大类的前一成(没排名、大类太小没有线的 = 不是)。"""
+        return rank is not None and cat in self.tops and rank <= self.tops[cat]
+
+    def _hit(self, hit: tuple, rank=None, peak=None, how: str = "", back: date | None = None) -> Off:
+        """输入:`term()` 的产物 + 这一款自己的排名与最好水平(+ 还没上的款凭什么拦、估计哪天以后放行)
+        → 输出:`Off`(词是最近一周退的潮就不写哪一周)。"""
+        term, n, k, week, _first = hit
+        return Off(term, n, k, None if week == self.week else week, rank, peak, back, how)
+
+    def judge(self, asin: str | None, title: str | None, node_chain: str | None, today: date,
+              last: date | None = None) -> Off | str | None:
+        """输入:在架的一款(ASIN、标题、类目 ID 链)+ 今天 + 最近一次有店卖出是哪天
+        → 输出:过季的依据(`Off`);带退潮词、可是没算过季的,是没算的原因(一句话);不带退潮词、或排名不够新 = None。
+
+        还在卖的留着:近 `STILL_SELLS` 天有店卖出过的本周先留;**大跌满 `STILL_SELLS` 天以后还有店卖出过的当普通货**,
+        这一轮大跌里都不下(头两周卖出的是旺季的尾单,不算数)。
+        """
+        hit = self.term(title, node_chain) if self.fresh(today) else None
+        if not hit:
+            return None
+        why = self.alone(asin, today, last)
+        if why in (NO_RANK, TOO_NEW, NOT_FALLEN):
+            return why
+        rank, peak, _low, _cat, _week, since = self.own[asin]
+        if not (hit := self.term(title, node_chain, since)):
+            return NOT_TOGETHER
+        return why or self._hit(hit, rank, peak)
+
+    def alone(self, asin: str | None, today: date, last: date | None = None) -> str | None:
+        """输入:在架的一款 + 今天 + 最近一次有店卖出是哪天 → 输出:不看词、只看它自己,它为什么不算(一句话);自己那三条都满足 = None。
+
+        `judge` 的①③④就是它。不带退潮词的在架款也拿它数一遍当对照(`store_review` 的摘要):常年货里碰巧三条都满足的占多少,
+        带退潮词的常年货被错当成过季的机会就拿这个比例估。
+        """
+        rank, peak, low, cat, week, since = self.own.get(asin) or (None,) * 6
+        if rank is None or (self.week - week).days >= RECENT * 7:
+            return NO_RANK
+        if peak is None:
+            return TOO_NEW
+        if not fell(rank, peak, low):
+            return NOT_FALLEN
+        if cat not in self.tops:
+            return NO_LINE
+        if rank <= self.tops[cat]:
+            return STILL_TOP
+        if last and ((today - last).days <= STILL_SELLS or (last - since).days >= STILL_SELLS):
+            return STILL_SOLD
+        return None
+
+    def off(self, asin: str | None, title: str | None, node_chain: str | None, today: date, last: date | None = None) -> Off | None:
+        """输入:同 `judge` → 输出:过季的依据;不算过季 = None。(只要结论、不要原因的时候用;下架计划走 `judge`。)"""
+        got = self.judge(asin, title, node_chain, today, last)
+        return got if isinstance(got, Off) else None
+
+    def late(self, asin: str | None, title: str | None, node_chain: str | None, today: date,
+             rank: int | None = None, cat: str | None = None, seen: date | None = None) -> Off | None:
+        """输入:还没上架的一款(ASIN、标题、类目 ID 链)+ 今天 + 最新一次采集的排名、大类、哪天采的
+        → 输出:现在先不上的依据;可以上 = None。
+
+        **当过季下掉的,拦到它下一季开卖前**(`gone`):不看词还记不记得,也不看那个旧排名。只有近 `RECENT` 周新采到的排名
+        已经回到它原来水平的 `FALL` 倍以内(或者回到本大类前一成)才提前放行:它那一季回来了。
+        其余的看它带不带记着的退潮词。**排名是这个词这一阵开始退潮以前采的,不算数**:那是旺季里的数,说明不了现在(候选只采
+        一次,旺季里排在前一成的圣诞货,过了节拿着那个排名照样像好货)。这种先不上,等重新采到;一直没重采的,按一年一季,
+        到上次采集满一年前 `LEAD` 周放行,那以后当它没有排名。
+        排名是退潮以后采的:还在本大类前一成的照常上;它的词开始退潮还不到一个季度,这一类还在往下掉,自己还没掉的也不上;
+        过了一个季度,只拦自己也大跌了的(最新排名和它自己近半年的水平比,`recall` 取),以前采到过排名、现在连排名都没有了
+        的也拦。带同一个词的常年货、没有排名史的新款照常上。
+        """
+        until, level, home = self.gone.get(asin) or (None, None, None)
+        if until and week_of(today) < until:
+            new = rank is not None and seen is not None and (today - seen).days <= RECENT * 7
+            if not (new and (self.strong(rank, cat) or (cat == home and rank < FALL * level))):
+                return Off("", 0, 0, back=until, how=HELD_GONE)
+        hit = self.term(title, node_chain)
+        if not hit:
+            return None
+        if seen is not None and week_of(seen) < hit[4]:
+            if today < (back := seen + timedelta(weeks=YEAR - LEAD)):
+                return self._hit(hit, how=HELD_STALE, back=back)
+            rank = cat = None
+        if self.strong(rank, cat):
+            return None
+        if (week_of(today) - hit[4]).days <= (QUARTER + 1) * 7:
+            return self._hit(hit, how=HELD_CLASS)
+        past = self.past.get(asin) or {}
+        if rank is None:
+            return self._hit(hit, how=HELD_LOST) if past else None
+        peak, low = past.get(cat, (None, None))
+        return self._hit(hit, rank, peak, HELD_OWN) if fell(rank, peak, low) else None
 
 
-def _windows(title: str, names: tuple[str, ...], today: date) -> Iterator[tuple[str, date, date]]:
-    """输入:标题 + 哪几季 + 今天 → 输出:各个销售期 (季节, 开卖, 最后一天):标题写明年份的只看那几年,没写的看前后两年。"""
-    years = [int(y) for y in _YEAR.findall(_SHORT_YEAR.sub(r"\1\2\1\3", title[:HEAD]))]
-    for name in names:
-        for y in years or range(today.year - 2, today.year + 3):
-            yield name, *SEASONS[name][1](y)
-    if _ONCE.search(title[:FRONT + 15]):
-        yield "建国 250 年", date(2025, 9, 1), _until(date(2026, 7, 4))
-    if years and (m := _DATED.search(title)) and m.start() < FRONT + 15:
-        yield f"{max(years)} 年的日历、计划本", date(min(years) - 1, 7, 1), date(max(years), 3, 1)
+def _median(xs: list[int]) -> int:
+    """输入:几个排名 → 输出:中位数(偶数个取靠前的那个,不取平均:排名是整数)。"""
+    return sorted(xs)[(len(xs) - 1) // 2]
 
 
-def off(title: str | None, node_chain: str | None, today: date, last: date | None = None) -> Off | None:
-    """输入:标题 + 亚马逊类目 ID 链 + 哪一天 + 最近一次有店卖出是哪天(没卖过 = None)→ 输出:过了哪一季;
-    不是季节款、在季内、`NEAR` 天内就要开卖的、过季以后还当普通货在卖的(`STILL_SELLS`)= None。
+def _series(conn, asins, first: date, last: date):
+    """输入:连接 + ASIN + 从哪一周到哪一周 → 逐款给出 (ASIN, [(周, 排名, 大类), …]),从早到晚;没有排名的款不出现。"""
+    asins = sorted({a for a in asins if a})
+    with conn.cursor() as cur:
+        for i in range(0, len(asins), _CHUNK):
+            cur.execute(_SQL_SERIES, {"asins": asins[i:i + _CHUNK], "first": first, "last": last})
+            for asin, rows in groupby(cur.fetchall(), key=lambda r: r[0]):
+                yield asin, [r[1:] for r in rows]
 
-    一款占了好几季的(「万圣节 / 感恩节通用」),有一季还在卖就不算过季;都过了的,报最近结束的那一季。
+
+def _now(rows: list[tuple], back: int = MEMORY) -> tuple:
+    """输入:一款各周的 (周, 排名, 大类),从早到晚,最后一行是站在的那一周 + 往回比几周
+    → 输出:(排名, 最好水平, 那以后的最低水平, 大类, 哪一周)。两个水平只在同一个大类、此前 `back` 周里找。
+    `rows` 里带着回看以前的排名(同一个大类)的,它就不是刚开始采的;没带的才靠 `_whole` 猜。"""
+    at, rank, cat = rows[-1]
+    mine = [(w, r) for w, r, c in rows[:-1] if c == cat]
+    before = [(w, r) for w, r in mine if (at - w).days <= back * 7]
+    return (rank, *levels([r for _w, r in before], len(before) == len(mine) and _whole(before, at, back)), cat, at)
+
+
+def _state(rows: list[tuple], week: date, back: int = MEMORY, dated: bool = True) -> tuple | None:
+    """输入:一款各周的 (周, 排名, 大类),从早到晚 + 算到哪一周 + 往回比几周(+ 要不要问从哪一周起)
+    → 输出:(排名, 最好水平, 那以后的最低水平, 大类, 哪一周, 从哪一周起一直算大跌);那一周和前一周都没有排名 = None。
+
+    **从哪一周起**:往回一周一周地问「站在那一周、用那一周自己的回看,它算不算大跌」,连着算的头一周(最多往回 `back` 周;
+    现在没大跌的、`dated=False` 的就是这一周)。不能拿现在的最好水平去量以前各周:旺季的水平出了回看以后,「最好水平」
+    会换成回落途中的某一段,开头跟着往后挪,掉下来以后卖出过的那一单就成了「大跌以前的」(2026-12-29 评审:留了一个淡季
+    的货在下一季开头被判过季)。要问得准,`rows` 得往回带够 2 × `back` 周。
     """
-    title = title or ""
-    spans = list(_windows(title, seasons(title, node_chain), today))
-    if any(a <= today <= b or 0 < (a - today).days <= NEAR for _, a, b in spans):
+    if (week - rows[-1][0]).days >= RECENT * 7:
         return None
-    past = [(b, name) for name, _, b in spans if b < today]
-    if not past:
-        return None
-    ended, name = max(past)
-    if last and (last - ended).days >= STILL_SELLS:
-        return None
-    return Off(name, ended, min((a for _, a, _ in spans if a > today), default=None))
+    rank, peak, low, cat, at = _now(rows, back)
+    since = at
+    if dated and fell(rank, peak, low):
+        for i in range(len(rows) - 2, -1, -1):
+            if (at - rows[i][0]).days > back * 7:
+                break
+            if rows[i][2] == cat:
+                if not fell(*_now(rows[:i + 1], back)[:3]):
+                    break
+                since = rows[i][0]
+    return rank, peak, low, cat, at, since
 
 
-def too_late(title: str | None, node_chain: str | None, today: date, last: date | None = None) -> Off | None:
-    """输入:同 `off()` → 输出:现在再上架已经来不及的是哪一季:已经过季,或者 `LEAD` 天以内就要过季;来得及 = None。"""
-    return off(title, node_chain, today, last) or off(title, node_chain, today + timedelta(days=LEAD), last)
+def _whole(before: list[tuple], at: date, back: int) -> bool:
+    """输入:回看的那几周里的 (周, …),从早到晚 + 站在哪一周 + 回看几周 → 输出:这是不是它(在这个大类里)全部的排名史。
+
+    看头一行落在哪:回看的头 `SUSTAIN` 周里就有排名的,多半更早也有、只是被截掉了;头一行更晚才出现,才是刚开始采的。
+    只是猜:更早有排名、回看的头四周正好断货没采到的常年货,也会被当成刚开始采的,断货回来碰巧好过两三周的话,半年以后有一周
+    会被算成大跌。所以要下架的款不只靠它:`load` 给大跌的款往回多读半年,读到更早的排名就不这样算(`_now`)。
+    """
+    return not before or (at - before[0][0]).days <= (back - SUSTAIN) * 7
+
+
+def pending(conn, today: date) -> list[date]:
+    """输入:连接 + 今天 → 输出:还没收的整周(周一,从早到晚)。一周都没收过的,从 `MEMORY` 周以前收起。"""
+    last = week_of(today) - timedelta(days=7)
+    with conn.cursor() as cur:
+        cur.execute("SELECT max(week) FROM catalog.season_terms WHERE term = ''")
+        have, = cur.fetchone()
+    first = have + timedelta(days=7) if have else last - timedelta(weeks=MEMORY)
+    return [first + timedelta(weeks=i) for i in range((last - first).days // 7 + 1)]
+
+
+def learned(conn) -> list[date]:
+    """输入:连接 → 输出:算过退潮词的各周(从早到晚)。"""
+    with conn.cursor() as cur:
+        cur.execute("SELECT week FROM catalog.season_terms WHERE term = '' ORDER BY week")
+        return [w for w, in cur.fetchall()]
+
+
+def covered(conn, week: date) -> int:
+    """输入:连接 + 哪一周(周一)→ 输出:那一周常采的货(采到 `STEADY` 天以上)收了多少款。只采一次的候选哪一周选品多就多,不算。"""
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM catalog.rank_weekly WHERE week = %s AND days >= %s", (week, STEADY))
+        return cur.fetchone()[0]
+
+
+def roll(conn, week: date) -> int:
+    """输入:连接 + 哪一周(周一,北京时间)→ 输出:写了多少款。那一周整份替换。
+
+    一款一行,只存事实:大类(一周里换过大类的取天数多的那个,一样多取后出现的)、那个大类里排名的中位数(一天一个数,
+    一天采了几次的先取当天的中位数)、有排名的天数、家族键(父 ASIN,没有的是自己)。只算有货时采到的。
+    """
+    since = datetime.combine(week, time.min, CN_TZ)
+    seen: dict[str, dict] = {}
+    parent: dict[str, str] = {}
+    with conn.cursor(name="rank_week") as cur:
+        cur.execute(_SQL_WEEK, {"since": since, "until": since + timedelta(days=7)})
+        for asin, day, text, up in cur:
+            rank, cat = parse_rank(text)
+            if rank and rank < 2 ** 31:                                   # 采坏了的天文数字不收:一条就会让整周写不进库
+                seen.setdefault(asin, {}).setdefault((cat, day), []).append(rank)
+                if up:
+                    parent[asin] = up
+    rows = []
+    for asin in sorted(seen):
+        days = Counter(c for c, _d in seen[asin])
+        cat = max(days, key=lambda c: (days[c], max(d for c2, d in seen[asin] if c2 == c)))
+        daily = [_median(r) for (c, _d), r in seen[asin].items() if c == cat]
+        rows.append((asin, _median(daily), cat, len(daily), variant_group.family_key(parent.get(asin), asin)))
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM catalog.rank_weekly WHERE week = %s", (week,))
+        for i in range(0, len(rows), _CHUNK):
+            cols = list(zip(*rows[i:i + _CHUNK]))
+            cur.execute(_SQL_SAVE, {"week": week, "asin": list(cols[0]), "rank": list(cols[1]), "cat": list(cols[2]),
+                                    "days": list(cols[3]), "family": list(cols[4])})
+    return len(rows)
+
+
+def learn(conn, week: date) -> Tide:
+    """输入:连接 + 哪一周(周一,已经收好)→ 输出:那一周的 `Tide`(只有词和全部货的两个数),同时写 `catalog.season_terms`。
+
+    那一周整份替换。只算那一周或前一周有排名、而且有得比的货。**只和近一个季度比**(`LEARN` 周:一个季度,加上守住水平的
+    那四周):算的是这一个季度刚掉下来的货;和半年比的话,早就过了季、一直躺在底下的货也算在里面,词会多「退潮」一个季度,
+    全部货里大跌的占比也跟着涨、把线抬高。只看 13 周又太短:每周掉一成出头的季节货(入秋以后的泳池用品)过不了线。**同一个父 ASIN 的变体只算
+    一款**(过半的变体大跌才算它大跌,词取 ASIN 最小的那个变体的):变体的排名常常是同一个,一款货三十个颜色一起掉,
+    不说明这一类货都在掉。全部货的两个数记在 term = '' 那一行:哪怕一个词都没有,也看得出这一周算过了。
+    **到了线的一半的词都记下来**,过没过线读的时候再判(`_tide`):报告里说得出哪些词「还没过半」,调 `MOST` 也不用重算。
+    """
+    state = {}
+    with conn.cursor(name="season_all") as cur:
+        cur.execute(_SQL_ALL, {"first": week - timedelta(weeks=LEARN + RECENT - 1), "last": week})
+        for asin, rows in groupby(cur, key=lambda r: r[0]):
+            rows = list(rows)
+            now = _state([r[1:4] for r in rows], week, LEARN, dated=False)
+            if now and now[1]:
+                state[asin] = (fell(*now[:3]), rows[-1][4])
+    fams: dict[str, list] = {}
+    asins = sorted(state)
+    with conn.cursor() as cur:
+        for i in range(0, len(asins), _CHUNK):
+            cur.execute(_SQL_TITLES, {"asins": asins[i:i + _CHUNK]})
+            for asin, title, chain in cur.fetchall():
+                f = fams.setdefault(state[asin][1], [0, 0, asin, title, chain])
+                f[0], f[1] = f[0] + 1, f[1] + state[asin][0]
+                if asin < f[2]:
+                    f[2:] = asin, title, chain
+    goods = [(2 * k > n, title, chain) for n, k, _asin, title, chain in fams.values()]
+    down = Counter(t for f, title, chain in goods if f for t in words(title, chain))
+    maybe = {t for t, k in down.items() if k >= MIN_GOODS * MOST / 4}      # 大跌的款里出现得够多的词才到得了半条线,只数它们
+    with_term = Counter(t for _f, title, chain in goods for t in words(title, chain) if t in maybe)
+    total, fallen = len(goods), sum(f for f, _t, _c in goods)
+    terms = ebbing({t: (with_term[t], down[t]) for t in maybe}, total, fallen, MOST / 2)
+    rows = [("", week, total, fallen), *((t, week, n, k) for t, (n, k) in sorted(terms.items()))]
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM catalog.season_terms WHERE week = %s", (week,))
+        cur.execute("INSERT INTO catalog.season_terms (week, term, n, fell) "
+                    "SELECT %s, t.term, t.n, t.fell FROM unnest(%s::text[], %s::int[], %s::int[]) AS t(term, n, fell)",
+                    (week, [r[0] for r in rows], [r[2] for r in rows], [r[3] for r in rows]))
+    return _tide(rows)
+
+
+def _tide(rows: list[tuple], remember: date | None = None) -> Tide:
+    """输入:`catalog.season_terms` 的行 (词, 周, 款数, 大跌的),从早到晚(+ 最后一次退潮不早于哪一周的词才记着)
+    → 输出:`Tide`(只有词和全部货的两个数);一周都没算过 = 空的。
+
+    过没过线在这里判(`ebbing`,各周用各周全部货的两个数):过线的记最后一次的两个数和这一阵头一次是哪一周;最近一周没过线的
+    进 `near`。**一阵**:上一次退潮还在 `MEMORY` 周以内(这个词还记着)的接着算同一阵;安静了半年以后再退潮,才是新的一阵。
+    """
+    base = {w: (n, k) for t, w, n, k in rows if not t}
+    if not base:
+        return Tide()
+    tide = Tide(week=max(base), goods=base[max(base)][0], down=base[max(base)][1])
+    for week, group in groupby((r for r in rows if r[0]), key=lambda r: r[1]):
+        counts = {t: (n, k) for t, _w, n, k in group}
+        ebb = ebbing(counts, *base.get(week, (0, 0)))
+        for t, (n, k) in ebb.items():
+            was = tide.terms.get(t)
+            tide.terms[t] = (n, k, week, was[3] if was and (week - was[2]).days <= MEMORY * 7 else week)
+        if week == tide.week:
+            tide.near = {t: x for t, x in counts.items() if t not in ebb}
+    if remember:
+        tide.terms = {t: x for t, x in tide.terms.items() if x[2] >= remember}
+    return tide
+
+
+def load(conn, day: date, asins=()) -> Tide:
+    """输入:连接 + 站在哪一天 + 在架的 ASIN → 输出:那天能用的 `Tide`;一周都没算过 = 空的。
+
+    只用那天所在的那一周以前算好的:退潮词取此前 `MEMORY` 周里算出来过的,各记最后一次和这一阵头一次;排名线取最近算过的
+    那一周;`own` 里只有那一周或前一周有排名的款。还没上架的款另用 `held_back`。
+
+    词的行往回多读一个季度:整类拦的那一个季度(`Tide.late`)从这一阵头一次退潮算起,一个词安静了半年以后再退潮才算新的一阵
+    (`_tide`)。只读 `MEMORY` 周的话,早先那几周一过期,后面零星的一周就成了「头一次」,隔了半年又拦一回;多读的这一个季度,
+    正好够看清近一个季度里开始的那一阵,之前是不是真的安静了半年。
+    """
+    with conn.cursor() as cur:
+        cur.execute(_SQL_TERMS, {"monday": week_of(day), "back": (MEMORY + QUARTER + 1) * 7})
+        tide = _tide(cur.fetchall(), week_of(day) - timedelta(weeks=MEMORY))
+        if tide.week is None:
+            return tide
+        cur.execute(_SQL_TOPS, {"week": tide.week, "top": TOP, "steady": STEADY, "least": MIN_GOODS})
+        tide.tops = dict(cur.fetchall())
+    for asin, rows in _series(conn, asins, tide.week - timedelta(weeks=MEMORY + RECENT - 1), tide.week):
+        if now := _state(rows, tide.week, dated=False):
+            tide.own[asin] = now
+    down = [a for a, now in tide.own.items() if fell(*now[:3])]            # 大跌的款再往回多读半年:更早有没有排名、是从哪一周起大跌的
+    for asin, rows in _series(conn, down, tide.week - timedelta(weeks=2 * MEMORY + RECENT - 1), tide.week):
+        tide.own[asin] = _state(rows, tide.week)
+    tide.gone = _gone(conn, day)
+    return tide
+
+
+def _gone(conn, day: date) -> dict[str, tuple[date, int, str]]:
+    """输入:连接 + 站在哪一天 → 输出:当过季下掉、还没到下一季的款 {ASIN: (哪一周放行, 下掉时的最好水平, 大类)}。
+
+    下掉以后不再采它,排名史停在下架那一周:过半年,它旺季的水平就不在「近半年」里了,只看自己的排名会把它放出来,
+    离下一季还有好几个月;再晚一点连词也不记得了。所以当过季下掉的另算:**按一年一季**,这一季从它守在最好水平的头一周算起,
+    一年以后再来,提前 `LEAD` 周放行好赶上开卖。也就是拦到「开始大跌那一周 + (`YEAR` − 守了几周 − `LEAD`) 周」,
+    最短一个季度、最长三个季度。守了几周 = 开始大跌以前三个季度里排名在最好水平 `FALL` 倍以内的周数(只数近半年的话,一季
+    五个月以上、掉下来好几周才下掉的货会少数几周);旺季过了一半才开始采的货数出来偏少,拦得偏久(到上限为止),不会偏短。
+    下架那一周以前的排名史读不出大跌的(排名表重收过)不拦。
+    """
+    monday, most = week_of(day), 3 * QUARTER
+    with conn.cursor() as cur:
+        cur.execute(_SQL_GONE, {"since": datetime.combine(monday - timedelta(weeks=most), time.min, CN_TZ),
+                                "until": datetime.combine(day + timedelta(days=1), time.min, CN_TZ)})
+        left = dict(cur.fetchall())
+    out = {}
+    for asin, rows in _series(conn, left, monday - timedelta(weeks=2 * most + MEMORY + RECENT), monday - timedelta(weeks=1)):
+        rows = [r for r in rows if r[0] < week_of(left[asin])]
+        now = _state(rows, rows[-1][0]) if rows else None
+        if not now or not fell(*now[:3]):
+            continue
+        _rank, peak, _low, cat, at, since = now
+        held = sum(c == cat and w < since and (since - w).days <= most * 7 and r < FALL * peak for w, r, c in rows)
+        until = since + timedelta(weeks=min(max(YEAR - held - LEAD, QUARTER), most))
+        if until > monday:
+            out[asin] = (until, peak, cat)
+    return out
+
+
+def recall(conn, tide: Tide, today: date, asins) -> None:
+    """输入:连接 + `Tide` + 今天 + 还没上架的 ASIN → 把它们各自近 `MEMORY` 周、各个大类里的两个水平读进 `tide.past`(原地)。"""
+    asins, monday = {a for a in asins if a} - set(tide.past), week_of(today)
+    tide.past.update({a: {} for a in asins})
+    for asin, rows in _series(conn, asins, monday - timedelta(weeks=MEMORY), monday - timedelta(weeks=1)):
+        for cat in {c for _w, _r, c in rows}:
+            mine = [(w, r) for w, r, c in rows if c == cat]
+            tide.past[asin][cat] = levels([r for _w, r in mine], _whole(mine, monday, MEMORY))
+
+
+def held_back(conn, tide: Tide, today: date, goods: dict[str, tuple]) -> dict[str, Off]:
+    """输入:连接 + `Tide` + 今天 + 还没上架的 {ASIN: (标题, 类目 ID 链)} → 输出:{ASIN: 现在先不上的依据}。
+
+    候选池的硬闸和 `store_review.ahead` 都走这里,同一款两边判得一样。只对带退潮词的、当过季下掉过的款去读它最新一次
+    有效采集的排名和它自己的排名史。
+    """
+    maybe = {a: g for a, g in goods.items() if a in tide.gone or tide.term(*g)}
+    recall(conn, tide, today, maybe)
+    names, ranks = sorted(maybe), {}
+    with conn.cursor() as cur:
+        for i in range(0, len(names), _CHUNK):
+            cur.execute(_SQL_LATEST, {"asins": names[i:i + _CHUNK]})
+            ranks.update({a: (*parse_rank(text), day) for a, text, day in cur.fetchall()})
+    return {a: off for a, (title, chain) in maybe.items()
+            if (off := tide.late(a, title, chain, today, *ranks.get(a, (None, None, None))))}

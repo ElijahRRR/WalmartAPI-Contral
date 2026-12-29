@@ -131,6 +131,9 @@ AMZ_OFFER_CONDITION_KEY = "offer_condition"
 # `#16,324 in Kitchen & Dining #341 in Food Container Sets`,没采到是 `N/A`。
 # `services/store_review` 靠它的第一段认亚马逊大类。改了名大类会全空,
 # `store_review` 的「字段齐全」报不通过,补货方向本周不用(不会悄悄算错)。
+# `services/season` 每周把它收成排名周表(判过季用,2026-12-29):改了名的那一周
+# `season_sync` 一条排名都收不到,直接报失败、不落库;`store_review` 再沿用一周
+# 上上周的排名,之后过季整类不判。
 AMZ_RANK_KEY = "best_sellers_rank"
 
 # SKU 身份|来源字母登记(所有者定稿 2026-09-02;sku_plan §2)。

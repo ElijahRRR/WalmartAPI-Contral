@@ -21,6 +21,7 @@ from services import store_review as sr
 from workflows import retire_push, store_review as wf
 
 AS_OF = dt.date(2026, 12, 20)
+WEEK = dt.date(2026, 12, 7)             # 截止日以前最后一个整周
 UTC = dt.timezone.utc
 
 
@@ -30,7 +31,7 @@ def _at(days_ago, hour=12, tz=UTC):
 
 def _raw(**kw):
     raw = {"items": [], "gaps": [], "orders": [], "kpi": [], "rates": {}, "returns": [], "queued": [], "book": {"A001": 1}, "mine": set(),
-           "reported": {}, "goods": {}, "views": {}, "seen_to": {"A001": AS_OF},
+           "reported": {}, "goods": {}, "views": {}, "seen_to": {"A001": AS_OF}, "tide": season.Tide(week=WEEK),
            "tried": set(), "shelf": {}, "stale": set(), "order_sync": 1.0, "upc_free": 100, "snaps": [], "oos": [], "lost": []}
     raw.update(kw)
     raw["orders"] = [o if len(o) == 6 else (*o, f"PO{i}") for i, o in enumerate(raw["orders"])]      # 没写订单号的各算一单
@@ -159,13 +160,6 @@ def test_looking_back_uses_only_what_was_known_that_day():
     assert got["3"]["online"] and not got["4"]["online"] and got["4"]["d30"] == 9  # 离开前 10 天里停过 1 天
 
 
-@pytest.mark.parametrize("text, want", [
-    ("#16,324 in Kitchen & Dining (See Top 100 in Kitchen & Dining) #341 in Food Container Sets", (16324, "Kitchen & Dining")),
-    ("#5 in Patio, Lawn & Garden | #1 in Hoses", (5, "Patio, Lawn & Garden")), ("N/A", (None, None)), (None, (None, None))])
-def test_parse_rank_takes_the_top_level_category(text, want):
-    assert sr.parse_rank(text) == want
-
-
 def test_no_stock_needs_evidence():
     assert sr.no_stock("out_of_stock", None) and sr.no_stock(None, 0)
     assert not sr.no_stock("in_stock", 0) and not sr.no_stock(None, None)
@@ -217,6 +211,16 @@ def test_confirm_reports_what_the_model_cannot_see():
     assert said["整店停售"][1] == "A001 3 天(12-07~12-09,没有日报也没有订单)" and said["突然没单"][3] == "通过"
     assert "不在架的 3 款里,2 款查不到" in said["离开货架的日子"][1] and "又回来的 1 款" in said["离开货架的日子"][1]
     assert said["离开货架的日子"][3] == "提示"
+
+
+def test_confirm_counts_how_many_listed_goods_have_a_rank():
+    """数据确认里「亚马逊排名」那个比例是数出来的:在架款里上一周或上上周有排名的占多少,不到一半是提示。"""
+    items = [_item(f"B0{i:08d}") for i in range(10)]
+    def said(ranked):
+        raw = _raw(items=items, kpi=_kpi("A001"), tide=_tide([f"B0{i:08d}" for i in range(ranked)]))
+        return {c[0]: c for c in sr.confirm(raw, sr.build(raw, AS_OF), ["A001"], AS_OF)[0]}["亚马逊排名"]
+    assert said(4)[1] == "收到 12-07 那一周,40% 的在架款那一周或前一周有排名" and said(4)[3] == "提示"
+    assert said(5)[3] == "通过" and said(10)[1].startswith("收到 12-07 那一周,100% 的在架款")
 
 
 def test_confirm_catches_a_renamed_rank_field_and_old_out_of_stock_readings():
@@ -407,10 +411,24 @@ def _open(gap=0, waiting=0, limit=9999):
 LIMIT = {"A001": {"retire": 300, "list": 999}}
 
 
+GONE = "Pumpkin Mug"
+FELL = "排名从 #1,000 掉到 #9,000;带「pumpkin」的 40 款里 75% 的排名比近一个季度掉了 3 倍以上"
+
+
+def _tide(rows=(), week=WEEK, **own):
+    """带 pumpkin 的货上一周过半大跌;`rows` 这几款(行或 ASIN)自己的排名也从 #1,000 掉到了 #9,000,掉出了本大类前一成(#500)。
+    另给 `ASIN=几倍` 的,掉到最好水平的那么多倍。"""
+    at = lambda rank: (rank, 1000, None, "Home & Kitchen", week, week)      # noqa: E731
+    return season.Tide(week=week, terms={"pumpkin": (40, 30, week, week)}, goods=4000, down=160, tops={"Home & Kitchen": 500},
+                       own={**{r["asin"] if isinstance(r, dict) else r: at(9000) for r in rows}, **{a: at(1000 * x) for a, x in own.items()}})
+
+
 def _arrange(rows, seen=0, queued=None, oos=None, returns=None, limits=LIMIT, opens=None, **kw):
-    """`seen`:每一款的浏览量(近 30 天, 再往前 30 天),给一个数的话两份都是它。"""
+    """`seen`:每一款的浏览量(近 30 天, 再往前 30 天),给一个数的话两份都是它。每一款自己的排名都大跌了:标题里带不带
+    退潮词(`GONE`),就是它过不过季。"""
     pair = lambda v: v if isinstance(v, tuple) else (v, v)      # noqa: E731
     views = {("A001", r["sku"]): pair(seen[i] if isinstance(seen, list) else seen) for i, r in enumerate(rows)}
+    kw.setdefault("tide", _tide(rows))
     return sr.arrange(rows, queued or {}, oos or {}, returns or {}, views, limits, opens or _open(60), AS_OF, **kw)["A001"]
 
 
@@ -418,26 +436,37 @@ def _acts(rows):
     return [r["act"] for r in rows]
 
 
-XMAS, HALLOWEEN = "Christmas Tree Skirt", "Halloween Mug"
-LATE = dt.date(2026, 12, 30)
-
-
 def test_first_matching_rule_wins():
-    rows = [_row(i, title=HALLOWEEN) for i in range(4)] + [_row(4), _row(5, lv.SOLD)]
+    rows = [_row(i, title=GONE) for i in range(4)] + [_row(4), _row(5, lv.SOLD)]
     fill = _arrange(rows, queued={("A001", "S0"): ("q", "停用")}, oos={"B0": "o", "B1": "o"}, returns={"B1": "r", "B2": "r"})
     assert _acts(rows) == [sr.QUEUED, sr.OOS, sr.RETURNS, sr.SEASON, sr.UNSEEN, lv.SOLD]
-    assert [r["why"] for r in rows] == ["q", "o", "r", "万圣节,10-26 过季,08-01 再开卖", "近 60 天浏览 0 次;没单", "没单"]
+    assert [r["why"] for r in rows] == ["q", "o", "r", FELL, "近 60 天浏览 0 次;没单", "没单"]
     assert [r["do"] for r in rows] == ["停用"] + ["删除"] * 5                      # 已排队的照原来的动作写,不改成删除
-    assert [r["hit"] for r in rows] == ["", "", "", sr.SEASON, sr.UNSEEN, ""] and str(rows[0]["season"]).startswith("万圣节")
+    assert [r["hit"] for r in rows] == ["", "", "", sr.SEASON, sr.UNSEEN, ""] and str(rows[0]["season"]) == FELL
     assert fill == 65
 
 
-def test_goods_that_still_sell_after_the_season_are_ordinary_goods():
-    """万圣节 10-26 过季。过季以后满 14 天还有店卖出过的,当普通货在卖;季末那几天卖出的、卖过很多的都不算例外。"""
-    last = lambda n: _row(n, lv.SOLD, title=HALLOWEEN, last=dt.date(2026, 10, 26) + dt.timedelta(days=n))      # noqa: E731
-    rows = [last(-5), last(13), last(14), last(50)]
+def test_out_of_season_needs_its_own_fall_and_no_recent_sale():
+    """带退潮词还不够:自己的排名没大跌的、还排在本大类前一成的、近 14 天还有店卖出的,都当普通货;没给排名的谁也不判。
+    大跌满 14 天以后还卖出过的也是普通货,哪怕那一单已经过去一个月。"""
+    last = lambda n: _row(n, lv.SOLD, title=GONE, last=AS_OF - dt.timedelta(days=n))      # noqa: E731
+    rows = [last(1), last(14), last(15), last(90)]
     _arrange(rows)
-    assert _acts(rows) == [sr.SEASON, sr.SEASON, lv.SOLD, lv.SOLD]
+    assert _acts(rows) == [lv.SOLD, lv.SOLD, sr.SEASON, sr.SEASON]
+    rows, tide = [last(30), last(50)], _tide()
+    since = AS_OF - dt.timedelta(days=45)                                         # 两款都是 45 天前掉下去的:一款掉了半个月以后还卖出过,一款是掉以前卖的
+    tide.own.update({r["asin"]: (9000, 1000, None, "Home & Kitchen", WEEK, since) for r in rows})
+    _arrange(rows, tide=tide)
+    assert _acts(rows) == [lv.SOLD, sr.SEASON] and rows[0]["spared"] == season.STILL_SOLD
+    rows = [_row(i, lv.SOLD, title=GONE) for i in range(4)]
+    tide = _tide(rows[:1], B1=2.9, B2=3)
+    tide.own["B3"] = (480, 100, None, "Home & Kitchen", WEEK, WEEK)                      # 掉了快五倍,可是还在前一成里
+    _arrange(rows, tide=tide)
+    assert _acts(rows) == [sr.SEASON, lv.SOLD, sr.SEASON, lv.SOLD]
+    for none in (None, season.Tide(), _tide(rows, week=WEEK - dt.timedelta(days=14))):      # 不给、一周都没收过、收到的太旧
+        rows = [_row(0, title=GONE)]
+        _arrange(rows, 5, tide=none)
+        assert _acts(rows) == [lv.KEEP] and rows[0]["season"] is None
 
 
 def test_poor_traffic_needs_both_months_and_a_fair_chance():
@@ -449,8 +478,8 @@ def test_poor_traffic_needs_both_months_and_a_fair_chance():
     assert rows[1]["views"] == (None, 0)
     _arrange(rows, seen, poor=2)
     assert [i for i, r in enumerate(rows) if r["act"] == sr.UNSEEN] == [0, 3, 7]
-    rows = [_row(0), _row(1, title=HALLOWEEN), _row(2)]
-    assert sr.arrange(rows, {}, {"B2": "o"}, {}, {}, LIMIT, _open(60), AS_OF) == {"A001": 62}       # 报表里没有这个 SKU
+    rows = [_row(0), _row(1, title=GONE), _row(2)]
+    assert sr.arrange(rows, {}, {"B2": "o"}, {}, {}, LIMIT, _open(60), AS_OF, tide=_tide(rows)) == {"A001": 62}       # 报表里没有这个 SKU
     assert _acts(rows) == [lv.KEEP, sr.SEASON, sr.OOS]
     _arrange(rows, skip={"A001"}, oos={"B2": "o"})
     assert _acts(rows) == [lv.KEEP, sr.SEASON, sr.OOS]                                             # 不判流量的店,另外两类照下
@@ -459,7 +488,7 @@ def test_poor_traffic_needs_both_months_and_a_fair_chance():
 def test_poor_traffic_goes_only_as_far_as_the_week_can_refill():
     """一周的上架额度先留给在途的、空位和前几类腾出来的;剩几款的额度,流量不好的就下几款,没人看的先下。"""
     def removed(limits, opens, **kw):
-        rows = [_row(0), _row(1, title=HALLOWEEN)] + [_row(i, est=1 - i / 100) for i in range(2, 42)]
+        rows = [_row(0), _row(1, title=GONE)] + [_row(i, est=1 - i / 100) for i in range(2, 42)]
         fill = _arrange(rows, limits={"A001": limits}, opens=opens, oos={"B0": "o"}, **kw)
         assert [r["hit"] for r in rows] == ["", sr.SEASON] + [sr.UNSEEN] * 40
         return fill, sum(r["act"] == sr.UNSEEN for r in rows)
@@ -475,18 +504,19 @@ def test_poor_traffic_goes_only_as_far_as_the_week_can_refill():
     assert rows[0]["act"] == sr.WAIT and rows[0]["hit"] == sr.UNSEEN and rows[0]["why"] == "流量不好(近 60 天浏览 1 次;没单),本周额度不够"
 
 
-def test_out_of_season_goods_go_oldest_season_first():
-    """过季的空着也比摆着强,不看补不补得上,只受一周的下架额度管;额度不够,过得早的先下。"""
-    rows = [_row(0, title=XMAS), _row(1, title=HALLOWEEN), _row(2, title=XMAS, est=0.01), *(_row(i) for i in range(3, 9))]
-    fill = sr.arrange(rows, {}, {f"B{i}": "o" for i in range(3, 8)}, {}, {}, {"A001": {"retire": 1, "list": 0}}, _open(0), LATE)
+def test_out_of_season_goods_go_worst_fall_first():
+    """过季的空着也比摆着强,不看补不补得上,只受一周的下架额度管;额度不够,排名掉得多的先下,一样的下预计卖得少的。"""
+    rows = [_row(0, title=GONE), _row(1, title=GONE), _row(2, title=GONE, est=0.01), *(_row(i) for i in range(3, 9))]
+    fill = sr.arrange(rows, {}, {f"B{i}": "o" for i in range(3, 8)}, {}, {}, {"A001": {"retire": 1, "list": 0}}, _open(0), AS_OF,
+                      tide=_tide(B0=4, B1=9, B2=4))
     assert fill == {"A001": 7} and [r["act"] for r in rows[:3]] == [sr.WAIT, sr.SEASON, sr.SEASON]
-    assert rows[0]["why"] == "过季(圣诞,12-20 过季,09-01 再开卖),本周额度不够"
+    assert rows[0]["why"] == "过季(排名从 #1,000 掉到 #4,000;带「pumpkin」的 40 款里 75% 的排名比近一个季度掉了 3 倍以上),本周额度不够"
 
 
 def test_places_freed_by_retiring_do_not_count_against_the_item_cap():
     """停用的款还占着目录名额,只有删除才腾得出来;两个上限都快满的,各算各的,取小的。"""
     for limit, fill in ((9999, 13), (11, 13), (10, 12), (5, 7)):
-        rows = [_row(i, title=HALLOWEEN if i == 2 else "mug") for i in range(4)]
+        rows = [_row(i, title=GONE if i == 2 else "mug") for i in range(4)]
         assert _arrange(rows, 5, queued={("A001", "S0"): ("q", "停用")}, oos={"B1": "o"}, opens=_open(10, limit=limit)) == fill
 
 
@@ -523,13 +553,24 @@ def test_lost_items_say_who_took_them_down():
     assert not got["K4"]["stock_ok"]                                                    # 40 天前采到的「有货」说明不了现在
 
 
-def test_lost_items_follow_the_same_season_rule_as_the_shelf():
-    """过了季的找回来也卖不了,不列;产品库里没有标题的看沃尔玛的品名;过季很久还有店卖出的是普通货,照列。"""
-    keys = ("XMAS", "NAME", "MASK", "OTHER")
-    raw = _raw(orders=[("A001", k, f"B0{k}", _at(60), 10.0) for k in keys] + [("A002", "Z", "B0OTHER", _at(9), 10.0), ("A001", "MASK", "B0MASK", _at(9), 10.0)],
-               lost=[("A001", k, HALLOWEEN if k == "NAME" else None, _at(2), None, None, None, "过季", _at(3), "product_clear") for k in keys],
-               goods={"B0XMAS": (XMAS, None), "B0MASK": (HALLOWEEN, None), "B0OTHER": (HALLOWEEN, None)})
-    assert sorted(x["sku"] for x in sr.lost_items(raw, AS_OF)) == ["MASK", "OTHER"]              # 万圣节 10-26 过季,12-11 还有店卖出
+def test_lost_items_that_are_out_of_season_are_not_worth_bringing_back():
+    """同词的货刚退潮的找回来也卖不了,不列,刚卖出过也一样;产品库里没有标题的看沃尔玛的品名。还排在本大类前一成的照列。
+    开始退潮已经一个季度以上的词,只拦自己的排名也大跌了的。排名是这个词退潮以前采的不算数:排在前一成也不列。"""
+    keys = ("GONE", "NAME", "SOLD", "TOP", "PLAIN", "OLD", "BACK", "STALE")
+    tide = _tide()
+    tide.terms["skull"] = (50, 40, WEEK - dt.timedelta(weeks=6), WEEK - dt.timedelta(weeks=20))
+    tide.past = {"B0OLD": {"Home & Kitchen": (1000, None)}, "B0BACK": {"Home & Kitchen": (1000, 30000)}}
+    raw = _raw(orders=[("A001", k, f"B0{k}", _at(60), 10.0) for k in keys] + [("A001", "SOLD", "B0SOLD", _at(2), 10.0)],
+               lost=[("A001", k, GONE if k == "NAME" else None, _at(2), None, None, None, "过季", _at(3), "product_clear") for k in keys],
+               goods={"B0GONE": (GONE, None), "B0SOLD": (GONE, None), "B0TOP": (GONE, None), "B0STALE": (GONE, None), "B0PLAIN": ("Mug", None),
+                      "B0OLD": ("Skull Mug", None), "B0BACK": ("Skull Mug", None)},
+               snaps=[("B0TOP", 9.0, "in_stock", 5, _at(1), "#480 in Home & Kitchen"), ("B0GONE", 9.0, "in_stock", 5, _at(1), "#501 in Home & Kitchen"),
+                      ("B0STALE", 9.0, "in_stock", 5, _at(20), "#480 in Home & Kitchen"),                 # 20 天前采的:词还没退潮
+                      ("B0OLD", 9.0, "in_stock", 5, _at(1), "#9,000 in Home & Kitchen"), ("B0BACK", 9.0, "in_stock", 5, _at(1), "#9,000 in Home & Kitchen")],
+               tide=tide)
+    late = []
+    assert sorted(x["sku"] for x in sr.lost_items(raw, AS_OF, late)) == ["BACK", "PLAIN", "TOP"]      # BACK 已经从 #30,000 的谷底爬回来了
+    assert sorted(k for _s, k in late) == ["GONE", "NAME", "OLD", "SOLD", "STALE"]                    # 没列的要数得出来:静默的闸没人记得它关着
 
 
 # ── 工作流 ──────────────────────────────────────────────────────────────────
@@ -566,9 +607,10 @@ def _ready(i, store="A001", fit=sr.FITS):
 
 @pytest.fixture
 def world(monkeypatch):
-    """一家店 9,000 款,一半上架 130 天、一半 45 天:家居几乎不出单,办公出单多;外加一款断货、一款高退货、一款万圣节的、
+    """一家店 9,000 款,一半上架 130 天、一半 45 天:家居几乎不出单,办公出单多;外加一款断货、一款高退货、一款过季的、
     两款已经在删除链里。每 4 款有 1 款近 60 天没人看,其余的都有人看(两款在报表里是空白、一款不在报表里)。
-    上限 9,500,手里有 1,000 款收得了的高产货、另有 60 款没有归属店、5 款货期超了。"""
+    上限 9,500,手里有 1,000 款收得了的高产货、另有 60 款没有归属店、5 款货期超了。
+    前 8,000 款上周有亚马逊排名;带退潮词的有三款:一款自己也大跌了(过季),一款没动,一款上周没有排名。"""
     rng, items, snaps, orders = random.Random(1), [], [], []
     for i in range(9000):
         sku, office, age = f"B{i:09d}", i % 3 == 0, 45 if i % 2 else 130
@@ -581,15 +623,19 @@ def world(monkeypatch):
     views["A001", "B000000044"], views["A001", "B000000052"] = (None, 0), (0, None)
     del views["A001", "B000000056"]
     raw = _raw(items=items, snaps=snaps, orders=orders, kpi=kpi, book={"A001": 9100}, oos=[("B000000020", 5, 9)], views=views,
-               shelf={i[1]: {"A001"} for i in items}, rates={"A001": (99.5, 1.25, None)}, goods={"B000000010": ("Halloween Mug", None)},
+               shelf={i[1]: {"A001"} for i in items}, rates={"A001": (99.5, 1.25, None)},
+               goods={"B000000010": (GONE, None), "B000000011": (GONE, None), "B000008999": (GONE, None)},
+               tide=_tide(["B000000010"], **{i[1]: 1 for i in items[:8000] if i[1] != "B000000010"}),
                returns=[("B000000022", 10, 4), ("B000000023", 5, 5), ("B0RETURNED", 10, 4)], queued=[("A001", "B000000041", "缺货", "停用")])
     raw["ready"] = [_ready(i) for i in range(1000)] + [_ready(i, store="", fit=sr.NO_OWNER) for i in range(1000, 1060)] + [
         _ready(i, fit="货期超出归属店现在的配送时长限制") for i in range(1060, 1065)]
     conn = _Conn()
 
-    def stock(c, cfg, taken, mine, look, today):
+    def stock(c, cfg, taken, mine, look, today, tide, late):
         assert c is conn and set(cfg) == {"A001"} and "B000000000" in taken and mine is raw["mine"] and today == AS_OF
+        assert tide is raw["tide"]                                              # 在架的和手里的按同一周的排名判
         raw["taken"], raw["look"] = taken, look
+        late.extend(raw.get("gated", ()))
         return [x for x in raw["ready"] if x["asin"] not in taken and (x["sold"] or look("#9 in Office Products", 8.0)[0] in lv.GOOD)]
     monkeypatch.setattr(wf.db, "pg_conn", lambda **k: contextlib.nullcontext(conn))
     monkeypatch.setattr(wf.kpi, "latest_store_status", lambda c: {"A001": "ACTIVE"})
@@ -627,7 +673,9 @@ def test_run_writes_a_plan_that_retire_push_accepts(world, tmp_path):
     assert conn.read_only is True and "$-" not in text and "inf" not in text
     # 每周能上 1,050 款:先补 500 个空位和前几类腾出来的 5 个,剩下 545 款的额度才轮到流量不好的
     assert text.splitlines()[0] == ("✅ 本周下架 550 款(1 家店,截止 2026-12-20):周初已排队 2、持续断货 1、高退货 1、过季 1、流量不好 545")
-    assert "▍过季 1 款(万圣节 1):本周下 1 款\n" in text
+    assert ("▍过季 1 款(排名收到 12-07 那一周,全部货里 4.0% 的排名比近一个季度掉了 3 倍以上;按带的词分:「pumpkin」1):本周下 1 款\n"
+            "  带退潮词、没算过季的在架款 2 款:自己没大跌 1、上周和上上周都没有排名 1\n"
+            "  对照:不带退潮词的在架款 8,997 款里,0 款(0.0%)自己的排名也大跌、掉出了前一成、掉下来以后没卖出过;带退潮词的常年货被错判的机会拿这个比例估\n▍") in text
     assert (f"▍流量不好 {len(poor):,} 款(可卖满 60 天、近 180 天没有店卖出过、近 60 天浏览不超过 0 次;浏览量看到 12-20):"
             f"本周下 545 款,{len(poor) - 545:,} 款排到下周(本周的额度补得上才下)") in text and len(poor) > 1500
     assert "另有 3 款也一直没卖过,但两张报表里至少一张没有它的浏览量,没判" in text
@@ -641,7 +689,7 @@ def test_run_writes_a_plan_that_retire_push_accepts(world, tmp_path):
     assert checks[0]["检查"] == "参与的店" and checks[-1]["检查"] == "补货方向回测" and all(c["状态"] == "通过" for c in checks)
 
     plan = _read(tmp_path / "retire_plan.csv")
-    assert len(act) == 9000 and act["B000000010"]["过季"] == "万圣节,10-26 过季,08-01 再开卖" and act["B000000010"]["标题"] == "Halloween Mug"
+    assert len(act) == 9000 and act["B000000010"]["过季"] == FELL and act["B000000010"]["标题"] == GONE
     by = {r["SKU"]: r for r in plan}
     assert [by[f"B0000000{n}"]["原因"] for n in (10, 20, 22)] == ["过季", "持续断货", "高退货"] and by["B000000020"]["状态"] == "计划"
     assert by["B000000040"]["来源"] == "周初已排队" and by["B000000040"]["状态"] == "已写入"
@@ -686,6 +734,20 @@ def test_run_says_where_to_restock(world, tmp_path):
     assert len(ready) == 1065 and Counter(r["收不收得了"] for r in ready)["收得了"] == 1000
     assert list(ready[0].values()) == ["B100000000", "A001", "收得了", "多补", "2.5", "1", "Office Products", "8.0", "Office", "4",
                                        "61.2", "2026-12-20"]
+
+
+def test_goods_the_season_gate_keeps_out_are_counted(world, tmp_path):
+    """过季闸拦下的款,摘要里要有个数(conventions「静默的闸没人记得它关着」):手里的高产货少了多少、找回清单少了多少。
+    一家店「还缺几款高产货」变多了,得看得出是不是因为整类被拦。"""
+    raw = world[0]
+    text = _run(tmp_path)
+    assert "被过季闸拦下" not in text and "过了季,没算进来" not in text
+    raw["gated"] = ["B0HELD0001", "B0HELD0002"]
+    raw["orders"] = [*raw["orders"], ("A001", "LOSTPUMPKIN", "B0LOSTPUMP", sr.datetime(2026, 12, 1, tzinfo=sr.timezone.utc), 30.0, "PO-LOST")]
+    raw["lost"] = [("A001", "LOSTPUMPKIN", "Pumpkin Lantern", sr.datetime(2026, 12, 5, tzinfo=sr.timezone.utc), None, None, None, None, None, None)]
+    text = _run(tmp_path)
+    assert "收得了 1,000、没有归属店 60、货期超出归属店现在的配送时长限制 5。另有 2 款被过季闸拦下,没算在里面" in text
+    assert "▍近 90 天卖过、现在不在架 0 款(共卖过 $0;另有 1 款过了季,没算进来):" in text
 
 
 def test_goods_already_sent_to_a_store_take_a_place_and_are_not_counted_again(world, tmp_path):
@@ -749,6 +811,56 @@ def test_without_page_views_only_that_class_is_skipped(world, tmp_path):
     assert "先跑 traffic_sync" in wf._traffic_lines([], world[0], set(), 0, True)[0]
     row, = _read(tmp_path / "店铺诊断.csv")
     assert row["每款近30天浏览量"] == "" and row[sr.UNSEEN] == row[sr.WAIT] == "0" and row["周目标补货量"] == "505"
+
+
+@pytest.mark.parametrize("week, said", [(None, "一周都没收过"), (WEEK - dt.timedelta(days=14), "只收到 11-23 那一周")])
+def test_without_fresh_amazon_ranks_only_that_class_is_skipped(world, tmp_path, week, said):
+    """没跑 season_sync(或者落下了两周以上):过季整类不判,第一行就说出来,其余四类照下。"""
+    world[0]["tide"] = _tide(["B000000010"], week=week) if week else season.Tide()
+    text = _run(tmp_path)
+    assert text.startswith("⚠ 本周下架 550 款") and "流量不好 546;亚马逊排名没过" in text.splitlines()[0] and "过季 1" not in text
+    assert f"▍过季:本周不判(亚马逊排名{said},先跑 season_sync)" in text
+    assert "全部店本周不判过季,先跑 season_sync" in text
+    assert {r["SKU"]: r for r in _read(tmp_path / "在架逐款.csv")}["B000000010"]["过季"] == ""
+
+
+def test_without_any_category_bar_the_report_says_it_cannot_judge(world, tmp_path):
+    """排名收到了、可是一个大类的排名线都算不出来(那一周采集停过):过季写「本周判不了」,不写「没有」。"""
+    world[0]["tide"].tops = {}
+    text = _run(tmp_path)
+    assert "▍过季:本周判不了(排名收到 12-07 那一周,可是各大类前一成的排名线算不出来,见数据确认)\n▍" in text
+    assert "亚马逊排名没过" in text.splitlines()[0] and "过季 1" not in text and "过季:没有" not in text
+
+
+def test_a_week_with_nothing_out_of_season_says_so_and_names_the_words_that_are_close(world, tmp_path):
+    """一款都没判出来的那一周,看得出是「还没到」还是「没有」:快到线的词连同占比列出来(节后头两周排名还在往下掉)。"""
+    world[0]["goods"] = {}
+    text = _run(tmp_path)
+    # 标题读不到了,南瓜那一款认不出词:它自己三条都满足,落进对照里(常年货里碰巧满足的就是这样数出来的)
+    control = "  对照:不带退潮词的在架款 9,000 款里,1 款(0.0%)自己的排名也大跌、掉出了前一成、掉下来以后没卖出过;带退潮词的常年货被错判的机会拿这个比例估\n"
+    assert ("▍过季:没有(排名收到 12-07 那一周,全部货里 4.0% 的排名比近一个季度掉了 3 倍以上)\n" + control + "▍") in text and "快到线的词" not in text
+    world[0]["tide"].near = {"xmas": (400, 150), "node:77": (90, 40), "gift": (600, 180)}
+    assert ("▍过季:没有(排名收到 12-07 那一周,全部货里 4.0% 的排名比近一个季度掉了 3 倍以上)\n" + control
+            + "  快到线的词(带这个词的货要过半大跌才算退潮):「亚马逊类目 77」90 款里 44%、「xmas」400 款里 38%、「gift」600 款里 30%\n▍") in _run(tmp_path)
+    world[0]["tide"].terms = {}
+    assert control in _run(tmp_path)                                            # 一个退潮词都没有的那几个月也照数:平时的底数就是这么来的
+    world[0]["orders"] = [*world[0]["orders"], ("A001", "B000000010", "B000000010", _at(3), 20.0, "PO-JUST-SOLD")]
+    assert control.replace("1 款(0.0%)", "0 款(0.0%)") in _run(tmp_path)        # 三天前还卖出过的不算:和判过季问的是同一句
+
+
+def test_the_rank_check_fails_only_when_nothing_can_be_judged():
+    """数据确认里「亚马逊排名」那一行:没收到上一周或上上周、或者一条排名线都算不出来,是不通过(本周谁也判不了过季);
+    只是有排名的在架款不到一半,是提示。"""
+    check = lambda tide, weekly=0.9: sr._ranks_check(tide, weekly, AS_OF)[1:]      # noqa: E731
+    line = "收到上一周或上上周,50% 以上的在架款有排名"
+    assert check(_tide()) == ("收到 12-07 那一周,90% 的在架款那一周或前一周有排名", line, "通过", "没有排名的在架款本周判不了过季")
+    assert check(_tide(), 0.49)[2] == "提示" and check(_tide(), 0.5)[2] == "通过"
+    assert check(season.Tide()) == ("一周都没收过", line, "不通过", "全部店本周不判过季,先跑 season_sync")
+    assert check(_tide(week=WEEK - dt.timedelta(days=14)))[::2] == ("只收到 11-23 那一周", "不通过")
+    bare = _tide()
+    bare.tops = {}
+    assert check(bare) == ("收到 12-07 那一周,90% 的在架款那一周或前一周有排名;没有哪个大类常采的货够 30 款,前一成的排名线算不出来", line,
+                           "不通过", "全部店本周判不了过季,先查采集和 season_sync 的摘要")
 
 
 def test_the_summary_owns_up_to_goods_nobody_saw_that_were_not_judged():
@@ -824,7 +936,7 @@ def test_no_orders_at_all_still_leaves_the_data_check(world, tmp_path):
     world[0]["orders"] = []
     text = _run(tmp_path)
     assert text.startswith("⛔") and "没有任何订单" in text
-    assert [p.name for p in tmp_path.iterdir()] == ["数据确认.csv"] and len(_read(tmp_path / "数据确认.csv")) == 10
+    assert [p.name for p in tmp_path.iterdir()] == ["数据确认.csv"] and len(_read(tmp_path / "数据确认.csv")) == 11
 
 
 def test_stale_orders_stop_the_traffic_class_only(world, tmp_path):
@@ -941,8 +1053,13 @@ def test_high_yield_goods_in_hand_on_a_real_database(shop, monkeypatch):
     cur, today = shop.cur, dt.datetime.now(UTC).date()
     pt, category = "Sandbox Mugs", "Home"
     cur.execute("INSERT INTO catalog.risk_product_types(product_type,category) VALUES (%s,%s)", (pt, category))
-    late, off = next((t, x) for t in ("Christmas Mug", "4th of July Mug")                                  # 不管哪天跑,总有一个来不及
-                     if (x := season.too_late(t, None, today)) and (today - x.ended).days < 170)
+    last = season.week_of(today) - dt.timedelta(days=7)                        # 上一周:带 pumpkin 的货过半大跌;skull 是 20 周以前退的潮
+    cur.execute("DELETE FROM catalog.season_terms")
+    cur.execute("DELETE FROM catalog.rank_weekly")
+    cur.execute("INSERT INTO catalog.season_terms(week,term,n,fell) VALUES (%s,'',4000,160),(%s,'pumpkin',40,30),(%s,'',4000,160),(%s,'skull',50,40)",
+                (last, last, last - dt.timedelta(weeks=20), last - dt.timedelta(weeks=20)))
+    cur.executemany("INSERT INTO catalog.rank_weekly(asin,week,rank,cat,days,family) VALUES (%s,%s,%s,'Office Products',7,%s)",
+                    [(f"B0SRRANK{i:02d}", last, 100 * (i + 1), f"B0SRRANK{i:02d}") for i in range(30)])       # 办公类前一成的线 = #300
 
     def goods(asin, rank="#9 in Office Products", brand="", ago=1, status="approved", title="mug", lead=3, sold=0, sold_ago=40, stock=50):
         cur.execute("INSERT INTO catalog.products(marketplace,asin,title,brand,walmart_pt,audit_status) VALUES ('US',%s,%s,%s,%s,%s)",
@@ -960,8 +1077,9 @@ def test_high_yield_goods_in_hand_on_a_real_database(shop, monkeypatch):
     goods("B0STOCKAGO", ago=20)
     goods("B0STOCKREJ", status="rejected")
     goods("B0STOCKOUT", stock=0)
-    goods("B0STOCKXMS", title=late, sold=1, sold_ago=max((today - off.ended).days, 1))                     # 过季,季末还卖过
-    goods("B0STOCKSTL", title="Class of 2020 Graduation Mug", sold=1)          # 过季好几年了还有店卖出:普通货
+    goods("B0STOCKXMS", title="Pumpkin Mug", rank="#5,000 in Office Products", sold=1)      # 同词的货刚退潮:卖过也不算
+    goods("B0STOCKTOP", title="Pumpkin Bowl")                                  # 一样的词,可是还排在本大类前一成
+    goods("B0STOCKSTL", title="Skull Mug", rank="#5,000 in Office Products")   # 退潮一个季度以上、自己没有排名史:普通货
     goods("B0STOCKLAT", brand="Mine", lead=9)                                  # 归属店货期不收
     goods("B0STOCKOTH", brand="Theirs")                                        # 归一家不参与的店
     goods("B0STOCKHAS")                                                        # 已在架
@@ -977,6 +1095,7 @@ def test_high_yield_goods_in_hand_on_a_real_database(shop, monkeypatch):
     got = {x["asin"]: x for x in sr.stock(cur.connection, cfg, {"B0STOCKHAS"}, mine, look, today) if x["asin"].startswith("B0STOCK")}
     assert {a: (x["store"], x["fit"]) for a, x in got.items()} == {
         "B0STOCKNEW": (shop.st, sr.FITS), "B0STOCKPIN": (shop.st, sr.FITS), "B0STOCKOLD": ("", sr.NO_OWNER), "B0STOCKSTL": ("", sr.NO_OWNER),
+        "B0STOCKTOP": ("", sr.NO_OWNER),
         "B0STOCKLAT": (shop.st, "货期超出归属店现在的配送时长限制"), "B0STOCKOTH": ("GONE", sr.AWAY),
         "B0STOCKUNP": (shop.st, sr.HERE)}
     old = got["B0STOCKOLD"]
@@ -985,8 +1104,9 @@ def test_high_yield_goods_in_hand_on_a_real_database(shop, monkeypatch):
     more = sr.ahead(cur.connection, ["B0STOCKLOW", "B0STOCKXMS", "B0NEVERSAW"], look, today)
     assert [more[a]["first"] for a in ("B0STOCKLOW", "B0STOCKXMS", "B0NEVERSAW")] == [False] * 3
     assert more["B0STOCKXMS"]["sold"] == 1 and more["B0NEVERSAW"]["way"] == lv.THIN
-    pool = sr.product_pool.load(cur.connection, sr.alloc_survey.sales_window(), asins=["B0STOCKXMS", "B0STOCKSTL", "B0STOCKNEW"])
-    assert set(pool["season"]) == {"B0STOCKXMS"} and len(pool["pool"]) == 3                              # 分配用的是同一条
+    pool = sr.product_pool.load(cur.connection, sr.alloc_survey.sales_window(), asins=["B0STOCKXMS", "B0STOCKSTL", "B0STOCKNEW", "B0STOCKTOP"])
+    assert pool["season"] == {"B0STOCKXMS": "过季(带「pumpkin」的 40 款里 75% 的排名比近一个季度掉了 3 倍以上;这一类刚过季,先不上)"}      # 分配用的是同一条
+    assert len(pool["pool"]) == 4
 
 
 UP, DOWN = {"published_status": "PUBLISHED"}, {"old": "PUBLISHED", "new": "UNPUBLISHED"}
@@ -1059,13 +1179,27 @@ def test_every_query_on_a_real_database(shop):
                                                  wf.kpi.latest_store_status(cur.connection))[0]      # 最新一天状态是空的:照算
 
 
-def test_titles_and_page_views_come_from_the_database(shop):
-    """真库一轮:过季按亚马逊标题认(沃尔玛的商品名里看不出来),没人看的按两张浏览量表认,都进处置;卖过的不下。"""
+def test_titles_ranks_and_page_views_come_from_the_database(shop):
+    """真库一轮:过季按亚马逊标题和每周收的排名认(沃尔玛的商品名里看不出来),没人看的按两张浏览量表认,都进处置;卖过的不下。"""
     from services import item_traffic
     for sku in ("B0SRXMASS1", "B0SRNOVIEW", "B0SRSEEN01", "B0SRSOLD01"):
         shop.item(sku, 90, events=[(90, "item_appeared", UP)])
-    shop.cur.execute("INSERT INTO catalog.products(marketplace,asin,title,browse_node_chain) VALUES ('US','B0SRXMASS1','Halloween Mug','1055398,284507'),"
+    shop.cur.execute("INSERT INTO catalog.products(marketplace,asin,title,browse_node_chain) VALUES ('US','B0SRXMASS1','Pumpkin Mug','1055398,284507'),"
                      "('US','B0SRNOVIEW',' ',NULL)")
+    shop.cur.execute("DELETE FROM catalog.season_terms")
+    shop.cur.execute("DELETE FROM catalog.rank_weekly")
+    shop.cur.execute("INSERT INTO catalog.season_terms(week,term,n,fell) VALUES (%s,'',4000,160),(%s,'pumpkin',40,30)", (WEEK, WEEK))
+    weekly = [(f"B0SRRANK{i:02d}", WEEK, 100 * (i + 1)) for i in range(30)]                             # 加上下面两款,本大类前一成的线 = #400
+    weekly += [(a, WEEK - dt.timedelta(weeks=n), 9000 if n == 0 else 1000) for a in ("B0SRXMASS1", "B0SRSEEN01") for n in range(5)]
+    shop.item("B0SRLOST01", 90, missing=4)                                                             # 卖过、现在不在架:找回清单要它的排名史
+    shop.order("B0SRLOST01", 20, "B0SRLOST01")
+    weekly += [("B0SRLOST01", WEEK - dt.timedelta(weeks=n), 700) for n in range(4)]
+    ahead = [WEEK + dt.timedelta(weeks=1), WEEK + dt.timedelta(weeks=2)]                               # 截止日那一周和下一周:那天还不知道
+    weekly += [("B0SRXMASS1", w, 1000) for w in ahead]
+    shop.cur.execute("INSERT INTO catalog.season_terms(week,term,n,fell) VALUES (%s,'',4000,160),(%s,'mug',40,30),(%s,'',4000,160)",
+                     (ahead[0], ahead[0], ahead[1]))
+    shop.cur.executemany("INSERT INTO catalog.rank_weekly(asin,week,rank,cat,days,family) VALUES (%s,%s,%s,'Home & Kitchen',7,%s)",
+                         [(a, w, r, a) for a, w, r in weekly])
     shop.order("B0SRSOLD01", 50, "B0SRSOLD01")
     seen = {"B0SRXMASS1": 9, "B0SRNOVIEW": 0, "B0SRSEEN01": 1, "B0SRSOLD01": 0}
     last = AS_OF - dt.timedelta(days=2)
@@ -1076,12 +1210,19 @@ def test_titles_and_page_views_come_from_the_database(shop):
     raw = shop.load()
     assert raw["seen_to"] == {shop.st: last} and raw["views"][shop.st, "B0SRSEEN01"] == (1, 0)
     rows = {r["sku"]: r for r in sr.build(raw, AS_OF)}
-    assert (rows["B0SRXMASS1"]["title"], rows["B0SRXMASS1"]["node"], rows["B0SRNOVIEW"]["title"]) == ("Halloween Mug", "1055398,284507", "t")
+    assert (rows["B0SRXMASS1"]["title"], rows["B0SRXMASS1"]["node"], rows["B0SRNOVIEW"]["title"]) == ("Pumpkin Mug", "1055398,284507", "t")
+    tide = raw["tide"]
+    assert (tide.week, tide.tops, tide.terms) == (WEEK, {"Home & Kitchen": 400}, {"pumpkin": (40, 30, WEEK, WEEK)})
+    assert tide.own == {**{a: (9000, 1000, None, "Home & Kitchen", WEEK, WEEK) for a in ("B0SRXMASS1", "B0SRSEEN01")},     # 两款都掉了,带退潮词的只有一款
+                        "B0SRLOST01": (700, 700, None, "Home & Kitchen", WEEK, WEEK)}
+    assert tide.past == {"B0SRLOST01": {"Home & Kitchen": (700, None)}}                             # 不在架的那一款:近半年的水平读进来了
+    assert [c[3] for c in sr.confirm(raw, list(rows.values()), [shop.st], AS_OF)[0] if c[0] == "亚马逊排名"] == ["通过"]
     lv.judge(rows.values(), lv.fit(list(rows.values())))
     fill = sr.arrange(list(rows.values()), {}, {}, {}, raw["views"], {shop.st: {"retire": 300, "list": 999}},
-                      {shop.st: {"most": 5, "limit": 5, "waiting": 0}}, AS_OF)
-    assert {k: r["act"] for k, r in rows.items()} == {
+                      {shop.st: {"most": 5, "limit": 5, "waiting": 0}}, AS_OF, tide=tide)
+    assert {k: r["act"] for k, r in rows.items() if r["online"]} == {
         "B0SRXMASS1": sr.SEASON, "B0SRNOVIEW": sr.UNSEEN, "B0SRSEEN01": lv.KEEP, "B0SRSOLD01": lv.SOLD} and fill == {shop.st: 7}
+    assert rows["B0SRXMASS1"]["why"] == FELL
 
 
 def test_empty_shelves_count_as_stopped_on_a_real_database(shop):

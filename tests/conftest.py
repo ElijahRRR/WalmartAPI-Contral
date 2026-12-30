@@ -79,3 +79,26 @@ def _listing_sheet_layout_matches_the_registry(monkeypatch):
     monkeypatch.setattr(
         listing_sheet, "_LAYOUT",
         {f: i for i, f in enumerate(resources.LISTING_SHEET.columns, 1)})
+
+
+@pytest.fixture(autouse=True)
+def _the_season_calendar_is_never_the_real_one(monkeypatch, tmp_path):
+    """季节日历一律读临时目录里的一份:只有一个编出来的词,哪条用例的标题都不带它。
+
+    真的那一份在 <DATA_ROOT> 里,是所有者的数据:用例读到它,结论就跟着机器和年份变。给一份用得了的、不是「没有这份文件」:
+    数据确认和摘要里那几行平常就该是用得了的样子。日子是写死的、都已经过去:用例站在 2026-12-20 前后,那时候这个词已经过季,
+    结束日不旧,那几行在哪天跑都一样。
+
+    ⚠ 目录必须惰性建(同 `_reports_never_touch_the_real_data_root`):没读过日历的用例,磁盘上不该多出任何东西。
+    """
+    from registry import paths
+    f = tmp_path / "_season_calendar_guard" / "season_calendar.csv"
+
+    def _file():
+        if not f.exists():
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("搜索词,别的写法,单独出现不算、要再配一个词,往年旺季结束的那个周六,旺季一般几周\n"
+                         "zzyx qwib,,,2024-08-24 / 2025-08-23 / 2026-08-22,6\n", encoding="utf-8")
+        return f
+
+    monkeypatch.setattr(paths, "season_calendar_file", _file)

@@ -59,6 +59,9 @@ class _Cur:
     def fetchall(self):
         return self._r
 
+    def __iter__(self):
+        return iter(self._r)
+
     def __enter__(self):
         return self
 
@@ -71,7 +74,7 @@ class _Conn:
         self._cur = cur
         self.rolled_back = False
 
-    def cursor(self):
+    def cursor(self, name=None):
         return self._cur
 
     def rollback(self):

@@ -185,10 +185,10 @@ def test_pool_load_filters_in_sql_only_when_asins_are_named():
         assert sql.endswith(product_pool._POOL_ASIN_FILTER) and "ANY(%(asins)s)" in sql and args["asins"] == asins
 
 
-def test_goods_whose_season_just_ended_are_gated():
+def test_goods_whose_season_just_ended_are_gated(monkeypatch, tmp_path):
     """同词的货刚退潮的款不打分、不分配,原因写清是哪个词、多少款里多少掉了;不带那个词的、还排在本大类前一成的照常。
     开始退潮一个季度以后,只拦自己的排名也大跌了的。排名收旧了的时候照旧用记得的词拦,另回传一句缺在哪;
-    一周都没收过的时候这道闸不拦,也回传一句:分配的摘要要点名(闸关着不能没人知道)。"""
+    一周都没收过的时候这道闸不拦,也回传一句:分配的摘要要点名(闸关着不能没人知道)。季节日历也没有的时候连标题都不读。"""
     cur, why = _TideCur(), {}
     conn = _pool_conn(cur)
     data = product_pool.load(conn, {"as_of": "2026-12-24 00:00:00+00", "days": 365})
@@ -215,9 +215,12 @@ def test_goods_whose_season_just_ended_are_gated():
     assert product_pool.load(conn, {"as_of": "2026-12-24", "days": 365})["season"] == {
         "B0BBBB0002": "过季(当过季下掉的,还没到它下一季开卖前 8 周,先不上)"}
     cur.terms, cur.gone, cur.series = [], [], []
-    cur.calls.clear()
     never = product_pool.load(conn, {"as_of": "2026-12-24", "days": 365})
     assert never["season"] == {} and never["season_err"] == "亚马逊排名一周都没收过,新过季的货拦不住。先跑 season_sync"
+    monkeypatch.setattr(season.paths, "season_calendar_file", lambda: tmp_path / "none.csv")
+    cur.calls.clear()
+    bare = product_pool.load(conn, {"as_of": "2026-12-24", "days": 365})
+    assert bare["season"] == {} and bare["season_err"].startswith(never["season_err"] + ";季节日历用不了(")
     assert not any(sql.startswith(product_pool._SQL_TITLES) for sql, _args in cur.calls)
 
 

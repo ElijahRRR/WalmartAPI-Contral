@@ -1,20 +1,25 @@
 """每周店铺诊断与下架计划(services/store_review + workflows/store_review)。
 
 守的是口径:窗口左右端、停售日怎么扣、离开货架的款怎么算、回测时不许偷看后来的事、处置的先后次序、
-过季和流量不好各在什么时候不判、流量不好的补得上才下,以及产出的 retire_plan.csv 能直接交给 retire_push。
+过季和流量不好各在什么时候不判、流量不好的判出来的全下(只受一周的下架额度管,不看补不补得上),以及产出的 retire_plan.csv
+能直接交给 retire_push。
 """
 
 import contextlib
 import csv
+import dataclasses
 import datetime as dt
+import inspect
 import json
 import os
 import random
 import socket
 from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 
+from registry import resources
 from services import listing_value as lv
 from services import season
 from services import store_review as sr
@@ -467,7 +472,7 @@ def _open(gap=0, waiting=0, limit=9999):
     return {"A001": {"gap": min(gap, limit), "most": gap, "limit": limit, "waiting": waiting}}
 
 
-LIMIT = {"A001": {"retire": 300, "list": 999}}
+LIMIT = {"A001": {"retire": 300}}          # 每日下架额度;一周 2,100 款
 
 
 GONE = "Pumpkin Mug"
@@ -544,21 +549,24 @@ def test_poor_traffic_needs_both_months_and_a_fair_chance():
     assert _acts(rows) == [lv.KEEP, sr.SEASON, sr.OOS]                                             # 不判流量的店,另外两类照下
 
 
-def test_poor_traffic_goes_only_as_far_as_the_week_can_refill():
-    """一周的上架额度先留给在途的、空位和前几类腾出来的;剩几款的额度,流量不好的就下几款,没人看的先下。"""
-    def removed(limits, opens, **kw):
-        rows = [_row(0), _row(1, title=GONE)] + [_row(i, est=1 - i / 100) for i in range(2, 42)]
-        fill = _arrange(rows, limits={"A001": limits}, opens=opens, oos={"B0": "o"}, **kw)
+def test_all_poor_traffic_goods_go_within_the_weekly_removal_quota():
+    """所有者 2026-12-30:流量不好的判出来的全下,不管补不补得上。只受一周的下架额度管(每日下架额度 × 7,前三类和过季先用);
+    额度不够的排到下周,依据里写「本周额度不够」。要补的数 = 都下完以后空着几个位置。"""
+    def removed(retire, opens):
+        rows = [_row(0), _row(1, title=GONE)] + [_row(i) for i in range(2, 42)]
+        fill = _arrange(rows, limits={"A001": {"retire": retire}}, opens=opens, oos={"B0": "o"})
         assert [r["hit"] for r in rows] == ["", sr.SEASON] + [sr.UNSEEN] * 40
-        return fill, sum(r["act"] == sr.UNSEEN for r in rows)
-    assert removed({"retire": 300, "list": 1}, _open(2, waiting=1)) == (6, 2)        # 7 − 在途 1 − 空位 2 − 断货 1 − 过季 1
-    assert removed({"retire": 300, "list": 1}, _open(9)) == (11, 0)                  # 空位都补不满,一款不下
-    assert removed({"retire": 1, "list": 999}, _open(0)) == (7, 5)                   # 下架额度 7 − 断货 1 − 过季 1
-    assert removed({"retire": 300, "list": 999}, _open(0)) == (42, 40)
-    assert removed({"retire": 300, "list": 0}, _open(-12)) == (0, 10)                # 还超着上限:先降到上限以内
-    assert removed({"retire": 0, "list": 999}, _open(0))[1] == 0
-    rows = [_row(0, est=0.1), _row(1, est=0.3), _row(2, est=None), _row(3, est=0.2)]
-    _arrange(rows, [(1, 0), (0, 0), (0, 0), (0, 0)], limits={"A001": {"retire": 300, "list": 1}}, opens=_open(4), poor=1)
+        late = {r["why"] for r in rows[2:] if r["act"] == sr.WAIT}
+        assert late <= {"流量不好(近 60 天浏览 0 次;没单),本周额度不够"}
+        return fill, sum(r["act"] == sr.UNSEEN for r in rows), sum(r["act"] == sr.WAIT for r in rows[2:])
+    assert removed(300, _open(0)) == (42, 40, 0)                     # 40 款全下;加上断货 1、过季 1,腾出 42 个位置
+    assert removed(300, _open(9, waiting=1)) == (51, 40, 0)          # 原来空位都补不满就一款不下;现在照样全下
+    assert removed(6, _open(0)) == (42, 40, 0)                       # 一周的下架额度 42 款,正好用完
+    assert removed(1, _open(0)) == (7, 5, 35)                        # 下架额度 7 − 断货 1 − 过季 1 = 5 款,其余 35 款排到下周
+    assert removed(0, _open(0)) == (1, 0, 40)                        # 下架额度是 0:一款不下(断货的那一款不归这一条管)
+    # 没人看的先下:额度只够三款的时候,有人看过一次的那一款排到下周
+    rows = [_row(0, est=0.1), _row(1, est=0.3), _row(2, est=None), _row(3, est=0.2)] + [_row(i) for i in range(4, 8)]
+    _arrange(rows, [(1, 0), (0, 0), (0, 0), (0, 0)] + [0] * 4, limits={"A001": {"retire": 1}}, oos={f"B{i}": "o" for i in range(4, 8)}, poor=1)
     assert [r["sku"] for r in rows if r["act"] == sr.UNSEEN] == ["S1", "S2", "S3"]
     assert rows[0]["act"] == sr.WAIT and rows[0]["hit"] == sr.UNSEEN and rows[0]["why"] == "流量不好(近 60 天浏览 1 次;没单),本周额度不够"
 
@@ -566,15 +574,29 @@ def test_poor_traffic_goes_only_as_far_as_the_week_can_refill():
 def test_poor_traffic_goes_fewest_views_first_then_longest_on_sale():
     """没人看的先下;一样的,真正可卖得久的先下。不看预计月销售额:按它排是便宜的先下,而便宜的款出了一半以上的单。"""
     rows = [_row(0, sell_days=90, est=0.01), _row(1, sell_days=300, est=9.0), _row(2, sell_days=120, est=None), _row(3, sell_days=400, est=0.0),
-            _row(4, sell_days=120, est=5.0)]
-    seen = [(0, 0), (0, 0), (0, 0), (1, 0), (0, 0)]
-    _arrange(rows, seen, limits={"A001": {"retire": 300, "list": 1}}, opens=_open(5), poor=1)             # 7 − 空位 5:只下得了两款
+            _row(4, sell_days=120, est=5.0)] + [_row(i) for i in range(5, 10)]
+    seen = [(0, 0), (0, 0), (0, 0), (1, 0), (0, 0)] + [0] * 5
+    _arrange(rows, seen, limits={"A001": {"retire": 1}}, oos={f"B{i}": "o" for i in range(5, 10)}, poor=1)      # 下架额度 7 − 断货 5:只下得了两款
     assert [r["sku"] for r in rows if r["act"] == sr.UNSEEN] == ["S1", "S2"]                              # 预计卖得最多的那一款先下,最少的排到下周
-    assert [r["sku"] for r in sorted(rows, key=sr.poor_first)] == ["S1", "S2", "S4", "S0", "S3"]          # 一样久的按 SKU:每次跑都一样
+    assert [r["sku"] for r in sorted(rows[:5], key=sr.poor_first)] == ["S1", "S2", "S4", "S0", "S3"]      # 一样久的按 SKU:每次跑都一样
 
 
-def _stores(*names):
-    return {s: LIMIT["A001"] for s in names}, {s: _open(0)["A001"] for s in names}
+@pytest.mark.parametrize("limits, more", [
+    ({"retire": 300, "list": 0}, {}),                                # 上架额度是 0
+    ({"retire": 300, "list": 1}, {"waiting": 10}),                   # 一周只上得了 7 款,在途的就有 10 款
+    ({"retire": 300}, {"best": 0}),                                  # 近 8 周一款都没上架过
+    ({"retire": 300}, {"best": 6, "have": 0}),                       # 手里一款收得了的高产货都没有
+    ({"retire": 300, "list": 999}, {"best": 999, "have": 999}),      # 样样都宽
+])
+def test_poor_traffic_does_not_wait_for_refills(limits, more):
+    """下多少不看补不补得上:上架额度、在途的、实际上架的快慢、手里的货怎么给(原来量「补得上几款」的四样),结果都一样:
+    40 款全下、同一个先后、要补的数一样。UPC 池、量法、收集器这三个参数已经没有了,传不进来。"""
+    rows = [_row(i, sell_days=200 - i) for i in range(40)]
+    views, opens = {("A001", r["sku"]): (0, 0) for r in rows}, {"A001": {**_open(3)["A001"], **more}}
+    assert sr.arrange(rows, {}, {}, {}, views, {"A001": limits}, opens, AS_OF) == {"A001": 43}
+    assert _acts(rows) == [sr.UNSEEN] * 40 and {r["why"] for r in rows} == {"近 60 天浏览 0 次;没单"}
+    assert not {"upc", "by", "caps"} & set(inspect.signature(sr.arrange).parameters)
+    assert not any(hasattr(sr, name) for name in ("REFILL_BY", "PACE", "UPC", "HAND"))      # 三种量法连同开关一起拿掉了,不留第二条路
 
 
 def test_the_listing_pace_counts_each_week_on_its_own():
@@ -588,71 +610,30 @@ def test_the_listing_pace_counts_each_week_on_its_own():
     assert sr.pace(rows) == {"A001": Counter({0: 1, 1: 1})}                               # 离开货架的也是那一周上的,照数
 
 
-def test_poor_traffic_is_capped_by_what_a_store_really_lists():
-    """暂定的量法:上架额度没填的店按每天 999 款算,等于不限;一家店一周最多实际上过几款,流量不好的本周最多下几款。
-    还超着上限的那一段不用补,不受这一条管。排到下周的写明卡在哪;收集器里留着只按上架额度会下多少。"""
-    def run(best, gap=0, **kw):
-        rows, caps = [_row(i, sell_days=200 - i) for i in range(40)], {}
-        fill = sr.arrange(rows, {}, {}, {}, {("A001", r["sku"]): (0, 0) for r in rows}, LIMIT, {"A001": {**_open(gap)["A001"], "best": best}},
-                          AS_OF, caps=caps, **kw)
-        return fill["A001"], [r["sku"] for r in rows if r["act"] == sr.UNSEEN], caps, rows
-    fill, down, caps, rows = run(6)
-    assert (fill, down) == (6, [f"S{i}" for i in range(6)])                                # 可卖得最久的六款
-    assert caps["A001"] == {"hit": 40, "quota": 40, "own": 6, "down": 6, "why": "这家店近 8 周里一周最多上架过 6 款"} and caps[""] == {"upc": None}
-    assert rows[6]["act"] == sr.WAIT and rows[6]["why"] == "流量不好(近 60 天浏览 0 次;没单),本周补不上:这家店近 8 周里一周最多上架过 6 款"
-    assert run(0)[:2] == (0, []) and run(999)[:2] == (40, [f"S{i}" for i in range(40)])   # 近 8 周一款没上过的店:一款不下
-    fill, down, caps, _rows = run(6, gap=-10)
-    assert (fill, len(down)) == (6, 16) and caps["A001"]["own"] == 16                      # 先降到上限以内 10 款,再下补得上的 6 款
-    fill, down, caps, _rows = run(6, by=())                                                # 「只看上架额度」:改 REFILL_BY 一行就是它
-    assert len(down) == 40 and caps["A001"] == {"hit": 40, "quota": 40, "own": 40, "down": 40, "why": ""}
-    assert sr.REFILL_BY == (sr.PACE, sr.UPC)                                               # 现在用的是推荐方案(暂定,等所有者答复)
-
-
-def test_poor_traffic_can_be_capped_by_the_goods_in_hand_instead():
-    """「只看手里的货」:手里归属店收得了的高产货先补空位,剩几款就下几款;不看实际上架的快慢。"""
-    rows, caps = [_row(i) for i in range(40)], {}
-    opens = {"A001": {**_open(3)["A001"], "best": 2, "have": 12}}
-    fill = sr.arrange(rows, {}, {}, {}, {("A001", r["sku"]): (0, 0) for r in rows}, LIMIT, opens, AS_OF, by=(sr.HAND,), caps=caps)
-    assert fill == {"A001": 12} and sum(r["act"] == sr.UNSEEN for r in rows) == 9          # 12 款先补 3 个空位
-    assert caps["A001"]["why"] == "手里归属店收得了的高产货不够" and rows[-1]["why"].endswith("本周补不上:手里归属店收得了的高产货不够")
-    opens["A001"]["have"] = 2
-    assert sr.arrange(rows, {}, {}, {}, {("A001", r["sku"]): (0, 0) for r in rows}, LIMIT, opens, AS_OF, by=(sr.HAND,)) == {"A001": 3}
-
-
-def test_poor_traffic_shares_the_codes_left_across_stores():
-    """全公司的 UPC 先留给空位和前几类腾出来的位置,剩几个,流量不好的全公司合起来就下几款;不够分的时候各店的款放在一起,
-    没人看的、可卖得久的先下,不是一家一家轮。降到上限以内的那几款不占 UPC。"""
-    limits, opens = _stores("A001", "A002", "A003")
-    opens["A001"] = _open(4)["A001"]                                                       # 4 个空位
-    opens["A003"] = _open(-2)["A001"]                                                      # 还超着 2 款
-    rows = ([_row(i, sell_days=100 + i) for i in range(5)] + [_row(i, store="A002", sell_days=200 + i) for i in range(5, 10)]
-            + [_row(i, store="A003", sell_days=90) for i in range(10, 15)] + [_row(15, store="A002"), _row(16, store="A002", sell_days=999)])
-    views = {(r["store"], r["sku"]): (0, 0) for r in rows} | {("A002", "S16"): (1, 0)}
-    go = lambda **kw: sr.arrange(rows, {}, {"B15": "o"}, {}, views, limits, opens, AS_OF, poor=1, **kw)      # noqa: E731
-    down = lambda: sorted((r["store"], r["sku"]) for r in rows if r["act"] == sr.UNSEEN)      # noqa: E731
-    caps = {}
-    assert go(upc=11, caps=caps) == {"A001": 5, "A002": 6, "A003": 0}                      # 11 − 空位 4 − 断货腾出来的 1 = 6 个
-    assert caps[""] == {"upc": 6} and {s: c["down"] for s, c in caps.items() if s} == {"A001": 1, "A002": 5, "A003": 2}
-    # A002 的款可卖得久,6 个里它拿 5 个;A003 那两款是降到上限以内的,不占
-    assert down() == [("A001", "S4"), ("A002", "S5"), ("A002", "S6"), ("A002", "S7"), ("A002", "S8"), ("A002", "S9"), ("A003", "S10"), ("A003", "S11")]
-    assert caps["A002"] == {"hit": 6, "quota": 6, "own": 6, "down": 5, "why": ""}          # 这家店自己没卡住,是 UPC 不够
+def test_each_store_removes_its_poor_traffic_goods_on_its_own_quota():
+    """一家一家算:各店只受自己一周的下架额度管,不是全公司放在一起分。还超着上限的店照样全下:单店最大在线数超着的、
+    商品上限超着的都一样;下完才轮到补,下完还超着的不用补。"""
+    limits = {"A001": {"retire": 300}, "A002": {"retire": 1}, "A003": {"retire": 300}, "A004": {"retire": 300}}
+    opens = {"A001": _open(4)["A001"], "A002": _open(0)["A001"], "A003": _open(-2)["A001"], "A004": _open(60, limit=-9)["A001"]}
+    rows = ([_row(i, sell_days=100 + i) for i in range(5)] + [_row(i, store="A002", sell_days=200 + i) for i in range(5, 15)]
+            + [_row(i, store="A003") for i in range(15, 20)] + [_row(i, store="A004") for i in range(20, 25)]
+            + [_row(25, store="A002"), _row(26, store="A002", sell_days=999)])
+    views = {(r["store"], r["sku"]): (0, 0) for r in rows} | {("A002", "S26"): (1, 0)}
+    fill = sr.arrange(rows, {}, {"B25": "o"}, {}, views, limits, opens, AS_OF, poor=1)
+    down = lambda store: [r["sku"] for r in rows if r["store"] == store and r["act"] == sr.UNSEEN]      # noqa: E731
+    assert [len(down(s)) for s in ("A001", "A003", "A004")] == [5, 5, 5]                    # 额度够的店全下,超着上限的两家也是
+    # A002 一周只下得了 7 款,断货的先用 1 款:剩 6 款给可卖得最久的,有人看过一次的那一款(可卖得再久)排在最后
+    assert down("A002") == [f"S{i}" for i in range(9, 15)]
     why = {r["sku"]: r["why"].split(",")[-1] for r in rows if r["act"] == sr.WAIT}
-    assert set(why) == {"S0", "S1", "S2", "S3", "S12", "S13", "S14", "S16"} and set(why.values()) == {"本周补不上:全公司的 UPC 不够"}
-    assert go(upc=3) == {"A001": 4, "A002": 1, "A003": 0} and down() == [("A003", "S10"), ("A003", "S11")]      # 空位都不够补:只剩不用补的
-    assert go(upc=999) == go() == go(upc=0, by=(sr.PACE,)) == {"A001": 9, "A002": 7, "A003": 3}      # 够用、没给、不看 UPC:都不压
-    # 派了工、还没上架的不在空位里,可是上架时才领号:池里 10 个正好是在途那 10 款的,流量不好的一款不下;多 5 个才下 5 款
-    rows, caps = [_row(i, sell_days=200 - i) for i in range(30)], {}
-    sent = lambda upc: sr.arrange(rows, {}, {}, {}, {("A001", r["sku"]): (0, 0) for r in rows}, LIMIT, _open(0, waiting=10),      # noqa: E731
-                                  AS_OF, upc=upc, caps=caps)
-    assert sent(10) == {"A001": 0} and caps[""] == {"upc": 0} and sr.UNSEEN not in _acts(rows)
-    assert rows[0]["why"].endswith("本周补不上:全公司的 UPC 不够")
-    assert sent(15) == {"A001": 5} and caps[""] == {"upc": 5} and [r["sku"] for r in rows if r["act"] == sr.UNSEEN] == [f"S{i}" for i in range(5)]
+    assert set(why) == {"S5", "S6", "S7", "S8", "S26"} and set(why.values()) == {"本周额度不够"}
+    # 要补 = 都下完以后空着的位置:4 + 5;0 + 7;超着 2 款的下完 5 款空 3 个;商品上限超着 9 款的下完 5 款还超着,不用补
+    assert fill == {"A001": 9, "A002": 7, "A003": 3, "A004": 0}
 
 
 def test_out_of_season_goods_go_worst_fall_first():
     """过季的空着也比摆着强,不看补不补得上,只受一周的下架额度管;额度不够,排名掉得多的先下,一样的下预计卖得少的。"""
     rows = [_row(0, title=GONE), _row(1, title=GONE), _row(2, title=GONE, est=0.01), *(_row(i) for i in range(3, 9))]
-    fill = sr.arrange(rows, {}, {f"B{i}": "o" for i in range(3, 8)}, {}, {}, {"A001": {"retire": 1, "list": 0}}, _open(0), AS_OF,
+    fill = sr.arrange(rows, {}, {f"B{i}": "o" for i in range(3, 8)}, {}, {}, {"A001": {"retire": 1}}, _open(0), AS_OF,
                       tide=_tide(B0=4, B1=9, B2=4))
     assert fill == {"A001": 7} and [r["act"] for r in rows[:3]] == [sr.WAIT, sr.SEASON, sr.SEASON]
     assert rows[0]["why"] == "过季(排名从 #1,000 掉到 #4,000;带「pumpkin」的 40 款里 75% 的排名比近一个季度掉了 3 倍以上),本周额度不够"
@@ -795,14 +776,27 @@ def test_scope_says_why_a_store_is_left_out(monkeypatch):
                                                        "F": ("ACTIVE", "INACTIVE"), "G": ("ACTIVE", ""), "X": ("SUSPENDED", "ACTIVE"),
                                                        "Z": ("SUSPENDED", "ACTIVE")})
     assert set(take) == {"A", "D", "G"}                                     # 支付状态没拿到(G)不算停
-    assert take["A"] == {"gmv": 500.0, "orders": 12.0, "most": 5000.0, "limit": 4000.0, "cap": 4000.0, "list": wf.LIST_PER_DAY,
-                         "assumed": True, "retire": 300, "categories": ["Home"], "channel": "FBA", "lead_limit": None}
-    assert (take["D"]["list"], take["D"]["assumed"]) == (150, False)        # 上架限制填了的照填的算
+    assert take["A"] == {"gmv": 500.0, "orders": 12.0, "most": 5000.0, "limit": 4000.0, "cap": 4000.0,
+                         "retire": 300, "categories": ["Home"], "channel": "FBA", "lead_limit": None}
+    assert take["D"] == dict(take["A"], gmv=None, limit=9000.0, cap=5000.0)      # 那一行就算带着上架限制也不读:下多少不看补不补得上
     assert stopped == {"E": "店铺状态 SUSPENDED", "F": "支付状态 INACTIVE", "Z": "店铺状态 SUSPENDED"}      # 规划外的(X)、只是有效目标 0 的不在里面
     assert take["D"]["gmv"] is None                                         # 没填目标、状态没拿到的店照样算
     assert skip["B"] == skip["C"] == skip["Y"] == "有效目标为 0 或没填"      # 没填和填 0 都不参与
     assert skip["E"] == "店铺状态 SUSPENDED" and skip["X"] == "规划外"
     assert skip["F"] == "支付状态 INACTIVE"                                  # 支付状态掉了的店不再补货(标准选品技能 A1)
+
+
+def test_the_limits_loader_does_not_fetch_the_listing_limit(monkeypatch):
+    """限额表的「上架限制」原来只有流量不好的「补得上才下」用;所有者 2026-12-30 定了判出来的全下,没有人读它了。所以
+    `load_targets` 不向飞书要这一列、不回 `daily_list` 这个键(每天上几款由 list_new 自己读);本流程用的「商品上限」「下架限制」照取。"""
+    st, f, asked = wf.store_targets, resources.RETIRE_LIMITS.fields, []
+    table = dataclasses.replace(resources.RETIRE_LIMITS, app_token="x", table_id="y")      # 造一个"已登记"的副本,不动进程里那一份
+    monkeypatch.setattr(st, "resources", SimpleNamespace(RETIRE_LIMITS=table))
+    monkeypatch.setattr(st.feishu, "list_records", lambda t, field_names: asked.extend(field_names) or [
+        {"fields": {f.store: "A001", f.max_online: "9500", f.item_setup_limit: "9900", f.max_daily_list: "1", f.max_daily_retire: "100"}}])
+    row = st.load_targets()["A001"]
+    assert f.max_daily_list not in asked and "daily_list" not in row
+    assert {f.item_setup_limit, f.max_daily_retire} <= set(asked) and (row["setup_limit"], row["daily_retire"]) == (9900.0, 100.0)
 
 
 @pytest.mark.parametrize("bad", [{"days": "30"}, {"share": "0.1"}, {"views": "-1"}, {"views": "少"}, {"as_of": "昨天"}, {"held_csv": ""}])
@@ -826,6 +820,7 @@ def world(monkeypatch):
     """一家店 9,000 款,一半上架 130 天、一半 45 天:家居几乎不出单,办公出单多;外加一款断货、一款高退货、一款过季的、
     两款已经在删除链里。每 4 款有 1 款近 60 天没人看,其余的都有人看(两款在报表里是空白、一款不在报表里)。
     上限 9,500,手里有 1,000 款收得了的高产货、另有 60 款没有归属店、5 款货期超了。UPC 池 9,000 个,够用。
+    每日下架额度没填(缺省 300,一周 2,100 款):流量不好的 1,908 款一周下得完。
     每 8 款有 1 款沃尔玛库存是 0,每 100 款有 1 款没读到库存。
     前 8,000 款上周有亚马逊排名;带退潮词的有三款:一款自己也大跌了(过季),一款没动,一款上周没有排名。"""
     rng, items, snaps, orders = random.Random(1), [], [], []
@@ -871,8 +866,8 @@ def world(monkeypatch):
 
 
 def _limits(monkeypatch, **kw):
-    """限额表那一行:空位 500,每天最多上 150 款。"""
-    row = {"gmv": 500.0, "orders": 40.0, "max_online": 9500.0, "setup_limit": 9900.0, "daily_list": 150.0, **kw}
+    """限额表那一行(`load_targets` 回的样子):空位 500。「上架限制」不在里面,那一列已经不取了。"""
+    row = {"gmv": 500.0, "orders": 40.0, "max_online": 9500.0, "setup_limit": 9900.0, **kw}
     monkeypatch.setattr(wf.store_targets, "load_targets", lambda: {"A001": row})
 
 
@@ -891,28 +886,30 @@ def test_run_writes_a_plan_that_retire_push_accepts(world, tmp_path):
     act = {r["SKU"]: r for r in _read(tmp_path / "在架逐款.csv")}
     poor = {k for k, r in act.items() if r["处置"] in (sr.UNSEEN, sr.WAIT)}
     assert conn.read_only is True and "$-" not in text and "inf" not in text
-    # 每周能上 1,050 款:先补 500 个空位和前几类腾出来的 5 个,剩下 545 款的额度才轮到流量不好的
-    assert text.splitlines()[0] == ("✅ 本周下架 550 款(1 家店,截止 2026-12-20):周初已排队 2、持续断货 1、高退货 1、过季 1、流量不好 545")
+    # 流量不好的判出来的全下(所有者 2026-12-30):一周的下架额度 2,100 款,前四类用 5 款,1,908 款都轮得到
+    assert text.splitlines()[0] == ("✅ 本周下架 1,913 款(1 家店,截止 2026-12-20):周初已排队 2、持续断货 1、高退货 1、过季 1、流量不好 1,908")
     assert ("▍过季 1 款(排名收到 12-07 那一周,全部货里 4.0% 的排名比近一个季度掉了 3 倍以上;按带的词分:「pumpkin」1):本周下 1 款\n"
             "  带退潮词、没算过季的在架款 2 款:自己没大跌 1、上周和上上周都没有排名 1\n"
             "  对照:不带退潮词的在架款 8,997 款里,0 款(0.0%)自己的排名也大跌、掉出了前一成、掉下来以后没卖出过;带退潮词的常年货被错判的机会拿这个比例估\n▍") in text
-    assert (f"▍流量不好 {len(poor):,} 款(可卖满 60 天、近 180 天没有店卖出过、近 60 天浏览不超过 0 次;浏览量看到 12-20):"
-            f"本周下 545 款,{len(poor) - 545:,} 款排到下周(本周的额度补得上才下)") in text and len(poor) > 1500
+    # 判出来几款、本周下几款写在一行;下面一句写明是所有者哪天定的、补不补得上去哪两行看
+    assert ("▍流量不好 1,908 款(可卖满 60 天、近 180 天没有店卖出过、近 60 天浏览不超过 0 次;浏览量看到 12-20):本周下 1,908 款\n"
+            "  判出来的全下,不管补不补得上(所有者 2026-12-30 定):只受一周的下架额度管,额度不够的排到下周。"
+            "腾出来的位置本周补不补得上,看下面「补货的三个数」和「UPC 池」两行\n") in text
+    assert len(poor) == 1908 and "补得上才下" not in text and "暂定" not in text
     assert "另有 3 款也一直没卖过,但两张报表里至少一张没有它的浏览量,没判" in text
     assert "按 31~60 天前的浏览量分档,之后 30 天每千款卖出 0 次的 " in text and "1~2 次的 " in text
-    assert "Office Products > Home & Kitchen" in text and "1 家店自己的高产货不够,一共还缺 50 款" in text
-    # 补货方向值多少钱:只按收得进来的 1,000 款算(要补 1,050 款);近两个月上架的 4,500 款里家居 3,000 款不在高产格子里
+    # 本周要补 2,413 款 = 空位 500 + 下架腾出来的 1,913:手里收得了的只有 1,000 款,还缺 1,413 款(下架不等它)
+    assert "Office Products > Home & Kitchen" in text and "  本周要补 2,413 款,1 家店自己的高产货不够,一共还缺 1,413 款" in text
+    # 补货方向值多少钱:只按收得进来的 1,000 款算(要补 2,413 款);近两个月上架的 4,500 款里家居 3,000 款不在高产格子里
     assert ("\n  照这个方向补,本周大约每天多卖 $" in text and "):只算各店真正收得进来的高产货 1,000 款(每家店手里归属店收得了的,不超过它本周要补的;"
-            "本周一共要补 1,050 款,手里没有那么多);不照方向补,照近两个月上架的样子其中 67% 会是高产格子以外的款," in text)
+            "本周一共要补 2,413 款,手里没有那么多);不照方向补,照近两个月上架的样子其中 67% 会是高产格子以外的款," in text)
     assert "手里的高产货 1,065 款(过审、两周内采到过、还没上架;其中卖过的 54)" in text
     assert "收得了 1,000、没有归属店 60、货期超出归属店现在的配送时长限制 5" in text
-    assert "▍UPC 池剩 9,000 个,补满空位和下架腾出来的大约要 1,050 个\n" in text
-    # 本周下多少是暂定的量法:说清楚拿什么量的;这一周实际上架的快慢(一周上过 4,500 款)和 UPC 都没卡住
-    assert ("  本周下多少怎么定的(暂定,等所有者答复):每家店不超过上架额度补完空位以后还剩的,也不超过它近 8 周里实际上架最多的那一周;"
-            "全公司合起来不超过 UPC 池补完空位、已派工还没上架的和其余下架以后剩的(本周 8,495 个)\n  只按上架额度本周会下 545 款:另外几条本周都没卡住\n") in text
-    # 一半的款是 45 天前一起上的:最多的一周 4,500 款,最近一周一款没上;上架限制填了 150,不提「按每天 999 款算」
-    assert ("▍补货的三个数放在一起看:本周要补 1,050 款;参与的店近 8 周实际上架最多的一周 4,500 款、最近一周 0 款;"
-            "手里归属店收得了的高产货 1,000 款(另有没有归属店的 60 款)\n") in text
+    # 补不补得上只在这两行看得见,三处的「要补」是同一个数。UPC 池 9,000 个够补 2,413 个位置,不标 ⚠
+    assert "▍UPC 池剩 9,000 个,补满空位和下架腾出来的大约要 2,413 个\n" in text
+    # 一半的款是 45 天前一起上的:最多的一周 4,500 款,最近一周一款没上。限额表的上架限制不读,这一行也不提它
+    assert ("▍补货的三个数放在一起看:本周要补 2,413 款(空位 500 + 本周下架腾出来的 1,913);参与的店近 8 周实际上架最多的一周 4,500 款、"
+            "最近一周 0 款;手里归属店收得了的高产货 1,000 款(另有没有归属店的 60 款)\n") in text and "上架限制" not in text
     assert "A001         50%" in text and text.count("没有单店短板;货架上满、每款按全公司平均卖,也只到目标的 53%") == 1
     assert "截止日钉在 2026-12-20" in text and "没给 held_csv" in text and "明细 7 份" in text
     checks = _read(tmp_path / "数据确认.csv")
@@ -928,8 +925,9 @@ def test_run_writes_a_plan_that_retire_push_accepts(world, tmp_path):
     assert "B0RETURNED" in raw["taken"]                                      # 高退货的 ASIN 不在架了也不算手里的高产货
     assert act["B000000046"]["处置"] != sr.QUEUED                          # 已经执行过的行不算排队
     down = [r for r in plan if r["原因"] == "流量不好"]
-    assert len(down) == 545 and down[0]["证据"].startswith("近 60 天浏览 0 次;可卖 130 天没出过单")
-    assert {act[k]["可卖天数"] for k in poor} == {"130"} and [r["SKU"] for r in down] == sorted(poor)[:545]      # 一样没人看、可卖得一样久:按 SKU,不看预计卖多少
+    assert len(down) == 1908 and down[0]["证据"].startswith("近 60 天浏览 0 次;可卖 130 天没出过单")
+    assert {act[k]["可卖天数"] for k in poor} == {"130"} and [r["SKU"] for r in down] == sorted(poor)      # 一样没人看、可卖得一样久:按 SKU,不看预计卖多少
+    assert {act[k]["处置"] for k in poor} == {sr.UNSEEN}                      # 没有一款排到下周
     assert all(act[k]["近30天浏览量"] == act[k]["31~60天前浏览量"] == "0" for k in poor)
     assert {r["浏览量报表(两份都有才判流量)"] for r in act.values()} == {"两份都有:截到 2026-12-20、2026-11-20"}
     # 沃尔玛库存只是多一列给人看:没读到的空着,库存是 0 的照判(要不要因此不判,等所有者定)
@@ -960,8 +958,8 @@ def test_run_says_where_to_restock(world, tmp_path):
     assert row["主要短板"] == lv.EVEN and row["先做什么"] == wf.FIRST[lv.EVEN] + ";货架上满、每款按全公司平均卖,也只到目标的 53%"
     assert row["近30天可卖天数"] == "30" and row["停售日期(近60天)"] == ""
     assert [row[k] for k in ("在架", "有效目标", "待上架", "空位", "计划下架数", "周目标补货量", "手里的高产货", "还缺几款高产货")] == [
-        "9000", "9500", "0", "500", "550", "1050", "1000", "50"]                     # 周目标补货量 = 空位 + 计划下架数
-    assert [row[k] for k in sr.REMOVE] == ["2", "1", "1", "1", "545"] and int(row[sr.WAIT]) > 1000
+        "9000", "9500", "0", "500", "1913", "2413", "1000", "1413"]                  # 周目标补货量 = 空位 + 计划下架数
+    assert [row[k] for k in sr.REMOVE] == ["2", "1", "1", "1", "1908"] and row[sr.WAIT] == "0"
     assert row["每款近30天浏览量"] == "2.25"                                          # 四分之三的款 3 次,其余 0 次
     assert [row[k] for k in ("准时送达率(%)", "取消率(%)", "退款率(%)")] == ["99.5", "1.25", ""]
     assert float(row["单量达成率"]) == pytest.approx(float(row["近30天日均单"]) / 40, abs=0.001) and float(row["上个月店铺系数"]) == 1.0
@@ -1015,6 +1013,17 @@ def test_the_restock_direction_is_priced_on_the_goods_that_can_really_be_receive
     assert wf._refill_lines(lv.Check(), way, table, live, {}) == ["▍补货方向:没过回测,本周不用。补货照旧按产品分排,货位产出表只供参考"]
 
 
+def test_the_three_refill_numbers_add_up():
+    """下架不看补不补得上,补不补得上就看这一行,所以本周要补的拆开写:原有的空位 + 本周下架腾出来的,加起来就是要补的。
+    还超着上限的店没有空位;下架先抵掉超出的,抵完剩下的才算腾出来(乙超着 50 款、要补 30 款),抵不完的一个不算(丙)。"""
+    opens = {"甲": {"gap": 100, "fill": 400}, "乙": {"gap": -50, "fill": 30}, "丙": {"gap": -50, "fill": 0}}
+    rows = [{"store": "甲", "age": 3}] * 4 + [{"store": "乙", "age": 20}] * 9 + [{"store": "乙", "age": 60}]      # 60 天前上的不在近 8 周里
+    ready = [{"fit": sr.FITS}] * 7 + [{"fit": sr.NO_OWNER}] * 2
+    line, = wf._pace_lines(rows, opens, {s: {"主要短板": lv.EVEN} for s in opens}, ready)
+    assert line == ("▍补货的三个数放在一起看:本周要补 430 款(空位 100 + 本周下架腾出来的 330);参与的店近 8 周实际上架最多的一周 9 款、最近一周 4 款;"
+                    "手里归属店收得了的高产货 7 款(另有没有归属店的 2 款)")
+
+
 def test_goods_the_season_gate_keeps_out_are_counted(world, tmp_path):
     """过季闸拦下的款,摘要里要有个数(conventions「静默的闸没人记得它关着」):手里的高产货少了多少、找回清单少了多少。
     一家店「还缺几款高产货」变多了,得看得出是不是因为整类被拦。"""
@@ -1063,17 +1072,17 @@ def test_the_recover_list_says_who_took_each_good_down_and_whether_it_can_be_lis
 
 def test_a_store_that_has_not_started_selling_is_not_diagnosed(world, tmp_path, monkeypatch):
     """一款都不在架、近 30 天也没有单的店(比如刚恢复):写「还没开卖」,不拿短板去说它;它照样参与、数一个不改,
-    摘要里说出本周要补的有多少是它的。上架限制没填的店有几家也说出来(模型按每天 999 款算)。"""
+    摘要里说出本周要补的有多少是它的。"""
     raw = world[0]
     monkeypatch.setattr(wf.stores_svc, "enabled_names", lambda: {"A001", "NEW"})
     monkeypatch.setattr(wf.kpi, "latest_status", lambda c: {})
-    row = {"gmv": 500.0, "orders": 40.0, "max_online": 9500.0, "setup_limit": 9900.0, "daily_list": 150.0}
-    monkeypatch.setattr(wf.store_targets, "load_targets", lambda: {"A001": row, "NEW": dict(row, max_online=3000.0, daily_list=None)})
+    row = {"gmv": 500.0, "orders": 40.0, "max_online": 9500.0, "setup_limit": 9900.0}
+    monkeypatch.setattr(wf.store_targets, "load_targets", lambda: {"A001": row, "NEW": dict(row, max_online=3000.0)})
     raw["book"], raw["cfg"] = {"A001": 9100, "NEW": 0}, {"A001", "NEW"}
     text = _run(tmp_path)
-    assert ("▍补货的三个数放在一起看:本周要补 4,050 款;参与的店近 8 周实际上架最多的一周 4,500 款、最近一周 0 款;"
-            "手里归属店收得了的高产货 1,000 款(另有没有归属店的 60 款)。1 家店的限额表没填「上架限制」,按每天 999 款算(等于不限)\n"
-            "  要补的里面 3,000 款(74%)是还没开卖的店的(NEW 3,000):先上多少由所有者在确认预览时定\n") in text
+    assert ("▍补货的三个数放在一起看:本周要补 5,413 款(空位 3,500 + 本周下架腾出来的 1,913);参与的店近 8 周实际上架最多的一周 4,500 款、"
+            "最近一周 0 款;手里归属店收得了的高产货 1,000 款(另有没有归属店的 60 款)\n"
+            "  要补的里面 3,000 款(55%)是还没开卖的店的(NEW 3,000):先上多少由所有者在确认预览时定\n") in text
     assert "NEW           0%" in text and text.count(" 还没开卖\n") == 1
     new = {r["店铺"]: r for r in _read(tmp_path / "店铺诊断.csv")}["NEW"]
     assert (new["主要短板"], new["其余短板"], new["先做什么"]) == (lv.UNOPENED, "", wf.FIRST[lv.UNOPENED])
@@ -1081,19 +1090,22 @@ def test_a_store_that_has_not_started_selling_is_not_diagnosed(world, tmp_path, 
 
 
 def test_goods_already_sent_to_a_store_take_a_place_and_are_not_counted_again(world, tmp_path):
-    """派了工、还没上架的 100 款:空位少 100,也不再算手里的高产货。"""
+    """派了工、还没上架的 100 款:空位少 100,也不再算手里的高产货。它们上架时才领号,UPC 那一行另算;UPC 不够只标出来,
+    下架照下(流量不好的判出来的全下,不管补不补得上)。"""
     held = tmp_path / "held.csv"
     held.write_text("店铺,ASIN,状态\n" + "".join(f"A001,B1{i:08d},待上架\n" for i in range(100)), encoding="utf-8")
     text = _run(tmp_path / "out", held_csv=str(held))
     row, = _read(tmp_path / "out" / "店铺诊断.csv")
-    assert [row[k] for k in ("待上架", "空位", "周目标补货量", "手里的高产货")] == ["100", "400", "950", "900"] and "没给 held_csv" not in text
-    # 这 100 款上架时才领号:UPC 池 9,000 个,留给它们 100 个、空位 400 个、前几类腾出来的 5 个,流量不好的最多用 8,495 个
-    assert "和其余下架以后剩的(本周 8,495 个)\n" in text and "▍UPC 池剩 9,000 个,补满空位和下架腾出来的大约要 950 个,已派工、还没上架的另要 100 个\n" in text
-    world[0]["upc_free"] = 1000                                              # 够补 950 个位置,可是加上在途的 100 款就不够了
+    assert [row[k] for k in ("待上架", "空位", "周目标补货量", "手里的高产货")] == ["100", "400", "2313", "900"] and "没给 held_csv" not in text
+    # 这 100 款不在空位里,可是上架时才领号:要 2,313 个补位置,另要 100 个给它们
+    assert "▍UPC 池剩 9,000 个,补满空位和下架腾出来的大约要 2,313 个,已派工、还没上架的另要 100 个\n" in text
+    world[0]["upc_free"] = 2413                                              # 两样加起来正好够
     text = _run(tmp_path / "out", held_csv=str(held))
-    assert "▍UPC 池剩 1,000 个,补满空位和下架腾出来的大约要 900 个,已派工、还没上架的另要 100 个\n" in text and "流量不好 495" in text.splitlines()[0]
-    world[0]["upc_free"] = 450                                               # 连空位都不够补:流量不好的一款不下,而且点出不够
-    assert "大约要 405 个,已派工、还没上架的另要 100 个 ⚠ 不够\n" in _run(tmp_path / "out", held_csv=str(held))
+    assert "▍UPC 池剩 2,413 个,补满空位和下架腾出来的大约要 2,313 个,已派工、还没上架的另要 100 个\n" in text
+    world[0]["upc_free"] = 2412                                              # 够补 2,313 个位置,可是加上在途的 100 款就差一个:点出不够
+    text = _run(tmp_path / "out", held_csv=str(held))
+    assert "▍UPC 池剩 2,412 个,补满空位和下架腾出来的大约要 2,313 个,已派工、还没上架的另要 100 个 ⚠ 不够\n" in text
+    assert "流量不好 1,908" in text.splitlines()[0]                           # UPC 不够不压下架:原来会少下
 
 
 def test_goods_that_cannot_be_listed_again_are_not_in_hand(world, tmp_path, monkeypatch):
@@ -1120,59 +1132,91 @@ def test_brands_held_by_a_store_that_takes_no_part_are_named(world, tmp_path):
 
 
 def test_what_counts_as_poor_traffic_can_be_changed_for_one_run(world, tmp_path):
-    """其余的款近 60 天都有 4 次浏览:门槛放到 4 次,就全算流量不好了;本周下多少还是看补得上多少。"""
+    """其余的款近 60 天都有 4 次浏览:门槛放到 4 次,就全算流量不好了;判出来的全下,只是这一周的下架额度(2,100 款,
+    前四类用 5 款)不够了,剩下的排到下周。"""
     hit = lambda: Counter(r["处置"] for r in _read(tmp_path / "在架逐款.csv"))      # noqa: E731
     _run(tmp_path, views="3")
     few = hit()
     text = _run(tmp_path, views=4)
     many = hit()
-    assert few[sr.UNSEEN] == many[sr.UNSEEN] == 545 and few[lv.KEEP] > 1500 and many[lv.KEEP] == 3 and "近 60 天浏览不超过 4 次" in text
-    assert many[sr.WAIT] - few[sr.WAIT] == few[lv.KEEP] - 3
+    assert (few[sr.UNSEEN], few[sr.WAIT]) == (1908, 0) and few[lv.KEEP] > 1500 and many[lv.KEEP] == 3 and "近 60 天浏览不超过 4 次" in text
+    assert many[sr.UNSEEN] == 2095 and many[sr.WAIT] == few[sr.UNSEEN] + few[lv.KEEP] - 3 - 2095      # 多判出来的也都要下,下不完的才等
 
 
-def test_a_store_with_more_poor_goods_than_it_can_refill_keeps_the_rest(world, tmp_path, monkeypatch):
-    """没填上架限制的店一次下得完,只受一周的下架额度管;一天只能上 50 款的,空位都补不满,流量不好的一款不下。"""
-    n = []
-    for quota in ({"daily_list": None}, {"daily_list": None, "daily_retire": 100}, {"daily_list": 50}):
-        _limits(monkeypatch, **quota)
-        _run(tmp_path)
-        n.append(sum(r["原因"] == "流量不好" for r in _read(tmp_path / "retire_plan.csv")))
-    assert n[0] > 1500 and n[1:] == [700 - 5, 0]
-
-
-def test_the_codes_left_and_the_real_listing_pace_hold_poor_traffic_back(world, tmp_path):
-    """暂定的量法接在真数据上:UPC 池补完空位和前几类腾出来的只剩 195 个,流量不好的就只下 195 款,一个不剩就一款不下;
-    近 8 周一款都没上架过的店,额度再宽也一款不下。摘要里写明是哪一条压的、压了多少;排到下周的每一款写着卡在哪。"""
-    raw = world[0]
-    raw["upc_free"] = 700
+def test_poor_traffic_beyond_the_weekly_removal_quota_waits_for_next_week(world, tmp_path, monkeypatch):
+    """能压住流量不好的只有一周的下架额度(限额表「下架限制」× 7):一天只许下 100 款的店,一周 700 款,前四类先用 5 款,
+    流量不好的下 695 款,其余的排到下周,逐款写着「本周额度不够」;摘要里判出来几款、本周下几款、几款排到下周都说出来。"""
+    _limits(monkeypatch, daily_retire=100)
     text = _run(tmp_path)
-    assert text.splitlines()[0].endswith("过季 1、流量不好 195") and "本周下 195 款,1,713 款排到下周" in text
-    assert ("全公司合起来不超过 UPC 池补完空位、已派工还没上架的和其余下架以后剩的(本周 195 个)\n  只按上架额度本周会下 545 款;UPC 不够,最后下 195 款\n"
-            "  被压下来的店(只按上架额度下几款 → 本周下几款):A001 545 → 195(UPC 不够)\n") in text
-    assert "▍UPC 池剩 700 个,补满空位和下架腾出来的大约要 700 个\n" in text                  # 不会再排出 UPC 补不上的下架
-    late = Counter(r["依据"].split(",")[-1] for r in _read(tmp_path / "在架逐款.csv") if r["处置"] == sr.WAIT)
-    assert late == {"本周补不上:全公司的 UPC 不够": 350, "本周额度不够": 1363}
+    assert text.splitlines()[0] == "✅ 本周下架 700 款(1 家店,截止 2026-12-20):周初已排队 2、持续断货 1、高退货 1、过季 1、流量不好 695"
+    assert ("▍流量不好 1,908 款(可卖满 60 天、近 180 天没有店卖出过、近 60 天浏览不超过 0 次;浏览量看到 12-20):"
+            "本周下 695 款,1,213 款排到下周(本周的下架额度不够)\n"
+            "  判出来的全下,不管补不补得上(所有者 2026-12-30 定):只受一周的下架额度管,额度不够的排到下周。") in text
+    act = _read(tmp_path / "在架逐款.csv")
+    assert Counter(r["依据"].split(",")[-1] for r in act if r["处置"] == sr.WAIT) == {"本周额度不够": 1213}
+    plan = [r["SKU"] for r in _read(tmp_path / "retire_plan.csv") if r["原因"] == "流量不好"]
+    poor = sorted(r["SKU"] for r in act if r["处置"] in (sr.UNSEEN, sr.WAIT))
+    assert plan == poor[:695]                                                 # 一样没人看、可卖得一样久:按 SKU,排在前面的先下
     row, = _read(tmp_path / "店铺诊断.csv")
-    assert [row[k] for k in ("计划下架数", "周目标补货量", sr.UNSEEN, sr.WAIT)] == ["200", "700", "195", "1713"]
-    raw["upc_free"] = 100
+    assert [row[k] for k in ("计划下架数", "周目标补货量", sr.UNSEEN, sr.WAIT)] == ["700", "1200", "695", "1213"]
+    assert "▍补货的三个数放在一起看:本周要补 1,200 款(空位 500 + 本周下架腾出来的 700);" in text
+    assert "▍UPC 池剩 9,000 个,补满空位和下架腾出来的大约要 1,200 个\n" in text
+
+
+def test_a_week_with_no_poor_traffic_goods_does_not_say_that_all_of_them_go(world, tmp_path):
+    """每一款都有人看、一款都没判成流量不好的那一周:照样写判出来 0 款、本周下 0 款,可是不写「判出来的全下」那一句 ——
+    那一句叫人去看腾出来的位置补不补得上,这一周没有一个位置是流量不好的腾的(要补的 505 款 = 空位 500 + 前四类的 5 款)。"""
+    raw = world[0]
+    raw["views"] = {k: (3, 1) for k in raw["views"]}
     text = _run(tmp_path)
-    assert text.startswith("✅ 本周下架 5 款") and "大约要 505 个 ⚠ 不够" in text and "A001 545 → 0(UPC 不够)" in text
-    # 那 4,500 款改成 59 天前上的:近 8 周(56 天)里这家店一款都没上过
-    raw.update(upc_free=9000, items=[(*i[:5], i[5] - dt.timedelta(days=14), *i[6:]) if n % 2 else i for n, i in enumerate(raw["items"])])
+    assert text.splitlines()[0] == "✅ 本周下架 5 款(1 家店,截止 2026-12-20):周初已排队 2、持续断货 1、高退货 1、过季 1"
+    assert ("▍流量不好 0 款(可卖满 60 天、近 180 天没有店卖出过、近 60 天浏览不超过 0 次;浏览量看到 12-20):本周下 0 款\n"
+            "  另有 1 款也一直没卖过,但两张报表里至少一张没有它的浏览量,没判\n") in text and "判出来的全下" not in text
+    assert "▍补货的三个数放在一起看:本周要补 505 款(空位 500 + 本周下架腾出来的 5);" in text
+    row, = _read(tmp_path / "店铺诊断.csv")
+    assert [row[k] for k in ("计划下架数", "周目标补货量", sr.UNSEEN, sr.WAIT)] == ["5", "505", "0", "0"]
+
+
+def _few_listings_allowed(raw, monkeypatch):
+    """限额表那一行硬带上「上架限制」一天只许上 1 款(`load_targets` 已经不取这一列;谁把它接回来,也不该少下一款)。"""
+    _limits(monkeypatch, daily_list=1)
+
+
+def _no_codes_left(raw, monkeypatch):
+    """UPC 池一个不剩。"""
+    raw["upc_free"] = 0
+
+
+def _nothing_listed_lately(raw, monkeypatch):
+    """45 天前上的那 4,500 款改成 59 天前上的:近 8 周(56 天)里这家店一款都没上架过。"""
+    raw["items"] = [(*i[:5], i[5] - dt.timedelta(days=14), *i[6:]) if n % 2 else i for n, i in enumerate(raw["items"])]
+
+
+def _nothing_in_hand(raw, monkeypatch):
+    """手里一款高产货都没有。"""
+    raw["ready"] = []
+
+
+@pytest.mark.parametrize("short, said", [
+    pytest.param(_few_listings_allowed, "▍补货的三个数放在一起看:本周要补 2,413 款(空位 500 + 本周下架腾出来的 1,913);"
+                 "参与的店近 8 周实际上架最多的一周 4,500 款、最近一周 0 款;", id="listing_allowance"),
+    pytest.param(_no_codes_left, "▍UPC 池剩 0 个,补满空位和下架腾出来的大约要 2,413 个 ⚠ 不够\n", id="upc_pool"),
+    pytest.param(_nothing_listed_lately, "▍补货的三个数放在一起看:本周要补 2,413 款(空位 500 + 本周下架腾出来的 1,913);"
+                 "参与的店近 8 周实际上架最多的一周 0 款、最近一周 0 款;", id="listing_pace"),
+    pytest.param(_nothing_in_hand, "  本周要补 2,413 款,1 家店自己的高产货不够,一共还缺 2,413 款(没有归属店的 0 款能补上一部分)\n", id="goods_in_hand"),
+])
+def test_what_can_be_refilled_does_not_change_what_is_removed(world, tmp_path, monkeypatch, short, said):
+    """所有者 2026-12-30:判出来的全下,不管补不补得上。上架限制、UPC 池、实际上架的快慢、手里的货,哪一样不够都不少下一款
+    (原来的几种量法各拿其中几样来压);不够的只在摘要里看得见:补货的三个数那一行、手里的高产货还缺几款,和 UPC 池那一行的 ⚠。"""
+    short(world[0], monkeypatch)
     text = _run(tmp_path)
-    assert text.startswith("✅ 本周下架 5 款") and "近 8 周实际上架最多的一周 0 款" in text
-    assert ("  只按上架额度本周会下 545 款;按各店实际上架的快慢是 0 款\n"
-            "  被压下来的店(只按上架额度下几款 → 本周下几款):A001 545 → 0(近 8 周一款都没上架过)\n") in text
-    assert {r["依据"].split(",")[-1] for r in _read(tmp_path / "在架逐款.csv") if r["处置"] == sr.WAIT} == {"本周补不上:这家店近 8 周一款都没上架过"}
-    # 另有 100 款是近 8 周里分三周上的:40 天前 50 款、10 天前 30 款、3 天前 20 款。上限是最多的那一周(50 款),不是 8 周合计(100 款);
-    # 摘要里「最近一周」是 3 天前那 20 款,不是 10 天前那 30 款
-    new = [(f"B9{i:08d}", 40 if i < 50 else 10 if i < 80 else 3) for i in range(100)]
-    raw["items"] += [_item(sku, listed=age) for sku, age in new]
-    raw["snaps"] += [(sku, 8.0, "in_stock", 9, _at(1), "#30,000 in Home & Kitchen") for sku, _age in new]
-    text = _run(tmp_path)
-    assert text.splitlines()[0].endswith("过季 1、流量不好 50") and "近 8 周实际上架最多的一周 50 款、最近一周 20 款" in text
-    assert ("  只按上架额度本周会下 645 款;按各店实际上架的快慢是 50 款\n"             # 多了 100 款在架,空位少 100 个,上架额度多剩 100 款
-            "  被压下来的店(只按上架额度下几款 → 本周下几款):A001 645 → 50(近 8 周里一周最多上架过 50 款)\n") in text
+    assert text.splitlines()[0].endswith("周初已排队 2、持续断货 1、高退货 1、过季 1、流量不好 1,908") and said in text
+    act = _read(tmp_path / "在架逐款.csv")
+    assert Counter(r["处置"] for r in act)[sr.WAIT] == 0
+    down = [r["SKU"] for r in _read(tmp_path / "retire_plan.csv") if r["原因"] == "流量不好"]
+    assert len(down) == 1908 and down == sorted(r["SKU"] for r in act if r["处置"] == sr.UNSEEN)      # 同一批款、同一个先后
+    row, = _read(tmp_path / "店铺诊断.csv")
+    assert [row[k] for k in ("计划下架数", "周目标补货量")] == ["1913", "2413"]       # 腾出来的位置都算进本周要补的
 
 
 def test_a_store_with_one_of_the_two_reports_is_not_judged_but_its_numbers_are_shown(world, tmp_path):
@@ -1219,7 +1263,7 @@ def test_without_fresh_amazon_ranks_only_that_class_is_skipped(world, tmp_path, 
     """没跑 season_sync(或者落下了两周以上):过季整类不判,第一行就说出来,其余四类照下。"""
     world[0]["tide"] = _tide(["B000000010"], week=week) if week else season.Tide()
     text = _run(tmp_path)
-    assert text.startswith("⚠ 本周下架 550 款") and "流量不好 546;亚马逊排名没过" in text.splitlines()[0] and "过季 1" not in text
+    assert text.startswith("⚠ 本周下架 1,912 款") and "流量不好 1,908;亚马逊排名没过" in text.splitlines()[0] and "过季 1" not in text
     assert f"▍过季:本周不判(亚马逊排名{said},先跑 season_sync)" in text
     assert "全部店本周不判过季,先跑 season_sync" in text
     assert {r["SKU"]: r for r in _read(tmp_path / "在架逐款.csv")}["B000000010"]["过季"] == ""
@@ -1265,7 +1309,7 @@ def test_the_listing_file_says_what_each_goods_own_rank_did(world, tmp_path):
     tide.first, tide.start = first, WEEK - dt.timedelta(weeks=15)
     text = _run(tmp_path)
     assert [line for line in text.splitlines() if line != clause] == base.splitlines() and read() == before
-    assert text.splitlines()[0] == "✅ 本周下架 550 款(1 家店,截止 2026-12-20):周初已排队 2、持续断货 1、高退货 1、过季 1、流量不好 545"
+    assert text.splitlines()[0] == "✅ 本周下架 1,913 款(1 家店,截止 2026-12-20):周初已排队 2、持续断货 1、高退货 1、过季 1、流量不好 1,908"
     # 不带退潮词的 8,997 款里自己三条都满足的 1 款,就是五周前掉下去的那一款(三天前还卖出过的那一款不算);那一句跟在过季那一段的最后
     assert ("款里,1 款(0.0%)自己的排名也大跌、掉出了前一成、掉下来以后没卖出过;带退潮词的常年货被错判的机会拿这个比例估\n" + clause + "\n▍流量不好") in text
     rows = _read(tmp_path / "在架逐款.csv")
@@ -1401,7 +1445,7 @@ def test_every_weak_point_has_a_first_step():
 def test_a_store_without_a_target_is_still_reviewed(world, tmp_path, monkeypatch):
     _limits(monkeypatch, gmv=None, orders=None)
     text = _run(tmp_path)
-    assert "没有一家店填了目标销售额" in text and "没填目标" in text and "流量不好 545" in text
+    assert "没有一家店填了目标销售额" in text and "没填目标" in text and "流量不好 1,908" in text
     row = _read(tmp_path / "店铺诊断.csv")[0]
     assert row["达成率"] == row["目标(美元/天)"] == row["公司产出÷所需"] == row["目标(单/天)"] == row["单量达成率"] == ""
     assert float(row["上满率"]) > 0.8
@@ -1449,7 +1493,7 @@ def test_a_restock_direction_that_fails_the_replay_is_not_used(world, tmp_path, 
     """高产格子的新款没有明显卖得更好:本周谁也不算高产格子,下架照旧。"""
     monkeypatch.setattr(wf.sr, "backtest", lambda *a: (lv.Check([lv.Month(good=_rate(800.0, 40), rest=_rate(780.0, 39))]), [AS_OF]))
     text = _run(tmp_path)
-    assert "补货方向回测没过" in text.splitlines()[0] and "流量不好 545" in text.splitlines()[0] and "没过回测,本周不用" in text
+    assert "补货方向回测没过" in text.splitlines()[0] and "流量不好 1,908" in text.splitlines()[0] and "没过回测,本周不用" in text
     assert {r["补货方向"] for r in _read(tmp_path / "货位产出表.csv")} == {lv.OFF}
     assert "手里的高产货 54 款" in text                                                              # 只剩卖过的
 
@@ -1740,7 +1784,7 @@ def test_titles_ranks_and_page_views_come_from_the_database(shop):
     assert half["views"][shop.st, "B0SRSEEN01"] == (1, None)                                     # 可是有的那一格照样带出来
     rows = sr.build(half, AS_OF)
     lv.judge(rows, lv.fit(rows))
-    sr.arrange([r for r in rows if r["online"]], {}, {}, {}, half["views"], {shop.st: {"retire": 300, "list": 999}},
+    sr.arrange([r for r in rows if r["online"]], {}, {}, {}, half["views"], {shop.st: {"retire": 300}},
                {shop.st: {"most": 5, "limit": 5, "waiting": 0}}, AS_OF)
     assert {r["sku"]: r["act"] for r in rows if r["sku"] == "B0SRNOVIEW"} == {"B0SRNOVIEW": lv.KEEP}      # 缺一份:没人看的也不判
     item_traffic.save(shop.cur.connection, shop.st, before, dict(seen, B0SRSEEN01=0), [last, before])
@@ -1760,7 +1804,7 @@ def test_titles_ranks_and_page_views_come_from_the_database(shop):
     lv.judge(rows.values(), lv.fit(list(rows.values())))
     sold, seen = rows["B0SRSOLD01"], rows["B0SRSEEN01"]                                             # 同一格、同样可卖 90 天:本店卖过一单的估得高
     assert (sold["own"], sold["quiet"], seen["own"], seen["quiet"]) == (1, 90, 0, 90) and sold["est"] > seen["est"] > 0
-    fill = sr.arrange(list(rows.values()), {}, {}, {}, raw["views"], {shop.st: {"retire": 300, "list": 999}},
+    fill = sr.arrange(list(rows.values()), {}, {}, {}, raw["views"], {shop.st: {"retire": 300}},
                       {shop.st: {"most": 5, "limit": 5, "waiting": 0}}, AS_OF, tide=tide)
     assert {k: r["act"] for k, r in rows.items() if r["online"]} == {
         "B0SRXMASS1": sr.SEASON, "B0SRNOVIEW": sr.UNSEEN, "B0SRSEEN01": lv.KEEP, "B0SRSOLD01": lv.SOLD} and fill == {shop.st: 7}

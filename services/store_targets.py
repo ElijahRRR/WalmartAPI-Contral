@@ -64,7 +64,7 @@ def _channel(v) -> tuple[str | None, str]:
 
 def load_targets() -> dict[str, dict]:
     """输入:无 → 输出:{店铺: {gmv/orders/max_online/channel/channel_raw/categories/
-    lead_limit/setup_limit/daily_list/daily_retire}}。
+    lead_limit/setup_limit/daily_retire}}。
 
     `categories` 是**准入大类集合**(类目1/2/3 三列非空值去重);
     **空集合 = 该店不限制类目**(所有者定稿 2026-08-15),调用方用
@@ -83,7 +83,7 @@ def load_targets() -> dict[str, dict]:
     recs = feishu.list_records(t, field_names=[
         f.store, f.target_gmv_daily, f.target_orders_daily,
         f.max_online, f.channel_limit, f.lead_limit,
-        f.item_setup_limit, f.max_daily_list, f.max_daily_retire,
+        f.item_setup_limit, f.max_daily_retire,
         f.category1, f.category2, f.category3])
     out: dict[str, dict] = {}
     for rec in recs:
@@ -105,7 +105,6 @@ def load_targets() -> dict[str, dict]:
             "channel_raw": channel_raw,
             "lead_limit": _num(fields.get(f.lead_limit)),
             "setup_limit": _num(fields.get(f.item_setup_limit)),
-            "daily_list": _num(fields.get(f.max_daily_list)),
             "daily_retire": _num(fields.get(f.max_daily_retire)),
             "categories": cats,
         }

@@ -83,15 +83,8 @@ RETURN_MIN_QTY, RETURN_MAX_RATE = 10, 0.30
 QUEUED, OOS, RETURNS, SEASON, UNSEEN, WAIT = "已排队", "断货", "高退货", season.NAME, "流量不好", "排到下周"
 #: 这些处置进本周下架计划
 REMOVE = (QUEUED, OOS, RETURNS, SEASON, UNSEEN)
-#: 实际上架得有多快,看近这么多个整周(从截止日往回,七天一段;`pace`)
+#: 实际上架得有多快,看近这么多个整周(从截止日往回,七天一段;`pace`)。只给摘要「补货的三个数」看,不决定下多少
 PACE_WEEKS = 8
-#: 流量不好的「补得上才下」:补得上几款,除了上架额度还拿什么量(都是上限,取最紧的;`arrange`)。
-#:   PACE 这家店近 `PACE_WEEKS` 个整周里实际上架最多的一周;UPC 全公司的 UPC 池补完空位、派了工还没上架的和其余下架以后还剩的;
-#:   HAND 手里归属店收得了的高产货补完空位以后还剩的。
-#: **暂定**(决定卡 2026-12-29 交给所有者,还没答复):现在用推荐的 (PACE, UPC)。答复下来只改 `REFILL_BY` 这一行:
-#: 「只看上架额度」= (),「只看手里的货」= (HAND,)。没有每店比例上限(所有者早先定过),三种量法都不加
-PACE, UPC, HAND = "实际上架", "UPC", "手里的货"
-REFILL_BY = (PACE, UPC)
 
 # 不在架的行状态列已被清空(walmart_catalog.mark_missing),离开货架的日子只能从事件取:
 # 最后一次从在售掉下来的时刻;掉下来之后又恢复过、再直接消失的,取消失的时刻(消失后又以不可售回来的,
@@ -925,8 +918,8 @@ def last_month(raw: dict, cfg: dict, as_of: date) -> dict[str, float]:
 def pace(rows: list[dict]) -> dict[str, Counter]:
     """输入:`build()` 的行(离开货架的也在)→ 输出:{店: {往回第几个整周(0 = 截止日前 7 天): 那一周新上架几款}},只数近 `PACE_WEEKS` 周。
 
-    按系统第一次看到这一款的日子数(`age`)。实际上架得有多快只有这一处:摘要「补货的三个数」和流量不好的本周下多少都用它。
-    近 `PACE_WEEKS` 周一款都没上过的店不在里面。
+    按系统第一次看到这一款的日子数(`age`)。实际上架得有多快只有这一处,摘要「补货的三个数」用它;下架下多少不看它
+    (流量不好的判出来的全下,见 `arrange`)。近 `PACE_WEEKS` 周一款都没上过的店不在里面。
     """
     out: dict[str, Counter] = {}
     for r in rows:
@@ -944,32 +937,26 @@ def poor_first(r: dict) -> tuple:
 
 
 def arrange(rows: list[dict], queued: dict, oos: dict, returns: dict, views: dict, limits: dict, opens: dict,
-            today: date, skip=(), poor: int = POOR_VIEWS, tide: season.Tide | None = None, upc: int | None = None,
-            by: tuple | None = None, caps: dict | None = None) -> dict[str, int]:
+            today: date, skip=(), poor: int = POOR_VIEWS, tide: season.Tide | None = None) -> dict[str, int]:
     """输入:`listing_value.judge` 判过的在架行 + 已排队 {(店, SKU): (依据, 动作)} + 断货 / 高退货 {ASIN: 依据}
-    + 浏览量 {(店, SKU): (近 30 天, 再往前 30 天)} + {店: {retire, list}}(每日下架额度、每日上架额度)+ `openings()` 产物
-    (工作流另外写进 `best` 这家店近 `PACE_WEEKS` 周里实际上架最多的一周、`have` 手里归属店收得了的高产货;没写的那一条不看)
+    + 浏览量 {(店, SKU): (近 30 天, 再往前 30 天)} + {店: {retire}}(每日下架额度)+ `openings()` 产物
     + 今天 + 本周不判流量的店 + 近 60 天浏览不超过几次算流量不好 + 排名与退潮词(`load()` 产物里的 `tide`;不给 = 不判过季)
-    + UPC 池还剩几个(不给 = 不看)+ 「补得上」拿什么量(不给 = `REFILL_BY`)
-    (+ 收集器 `caps`:{店: {hit 流量不好几款, quota 只按上架额度本周下几款, own 再按这家店自己的上限下几款, down 最后下几款,
-    why 这家店自己卡在哪}},另有 `caps[""]` = {upc: UPC 池补完空位、派了工还没上架的和其余下架以后还剩几个;不看 = None};摘要照它说哪一条压了多少)
-    → 输出:{店: 本周要补几款};每行写回 `act`、`why`、`do`(停用 / 删除)、`season`、`spared`、`views` 和
-    `hit`(过季、流量不好命中了哪一类,排到下周的也写)。`spared` = 带退潮词、可是没算过季的原因(不带的是 None)。
+    → 输出:{店: 本周要补几款}(本周该下的都下完以后空着几个位置;还超着上限的是 0);每行写回 `act`、`why`、`do`(停用 / 删除)、
+    `season`、`spared`、`views` 和 `hit`(过季、流量不好命中了哪一类,排到下周的也写)。`spared` = 带退潮词、可是没算过季的原因
+    (不带的是 None)。
 
     过季 = `season.Tide.judge`:自己的排名大跌、同词的货过半也在同一阵大跌、掉出了本大类前一成、掉下来以后没有店卖出过(近 14 天卖出的本周先留,大跌满 14 天以后还卖出过的当普通货)。
     流量不好 = 可卖满 60 天、近 180 天没有店卖出过(`listing_value.KEEP`),近 60 天浏览又不超过 `poor` 次。
     两份浏览量缺一份、或者报表里是空白的不判。
 
-    一周的下架额度先给前三类,再给过季(排名掉得多的先下),剩下的给流量不好的(`poor_first`:没人看的先下,一样的下可卖得久的)。
-    **流量不好的补得上才下**:多下的只是白空着;还超着上限的店,先拿它降到上限以内(这一段不用补,哪一条都不压它)。
-    补得上几款,每家店先看上架额度:补完空位以后,本周的额度还能再上几款。`REFILL_BY` 里另有的几条都是上限,取最紧的
-    (**暂定**,见常量):`PACE` 不超过这家店实际上架最多的一周;`HAND` 不超过手里收得了的高产货补完空位以后剩的;
-    `UPC` 全公司合起来不超过 UPC 池补完空位、派了工还没上架的和其余下架以后剩的(派了工的不在空位里,可是上架时才领号:
-    `upc_pool.claim` 在 list_new 里,不给它们留着,腾出来的位置就补不上),不够分的时候各店的款放在一起按 `poor_first` 排,排在前面的先下。
-    过季的没有这一条:位置空着和摆着过季货一样卖不了。没轮到的标「排到下周」(依据里写卡在哪),下周重新算。
+    一周的下架额度(每日下架额度 × 7)先给前三类,再给过季(排名掉得多的先下),剩下的给流量不好的(`poor_first`:没人看的先下,
+    一样的下可卖得久的)。**流量不好的判出来的全下,不管补不补得上**(所有者 2026-12-30 定;此前是补得上才下):和过季一样只受
+    这一周的下架额度管,上架额度、UPC 池、实际上架的快慢、手里的货都不看。腾出来的位置本周补不补得上只在摘要里说
+    (`workflows/store_review` 补货的三个数和 UPC 那一行),不回头压下架。没有每店比例上限(所有者早先定过)。
+    没轮到的标「排到下周」(依据里写「本周额度不够」),下周重新算。
     """
     used, deleted, lines = Counter(), Counter(), {SEASON: defaultdict(list), UNSEEN: defaultdict(list)}
-    tide, by = tide or season.Tide(), REFILL_BY if by is None else by
+    tide = tide or season.Tide()
     for r in rows:
         store, key = r["store"], (r["store"], r["sku"])
         r["do"], r["hit"], r["views"] = "删除", "", views.get(key, (None, None))
@@ -992,41 +979,16 @@ def arrange(rows: list[dict], queued: dict, oos: dict, returns: dict, views: dic
             used[store] += 1
             deleted[store] += r["do"] == "删除"
 
-    def put(what: str, xs: list[dict], n: int, late) -> None:
-        """排好先后的一类:前 `n` 款本周下,其余排到下周,依据里写 `late(第几款)` 给的原因。"""
-        for i, r in enumerate(xs):
-            r["act"], r["why"] = (what, r["why"]) if i < n else (WAIT, f"{what}({r['why']}),{late(i)}")
-
-    left, plan = {}, {}
-    for s, o in opens.items():
-        xs = sorted(lines[SEASON][s], key=lambda r: (-r["season"].drop, r["est"] or 0.0, r["sku"]))
-        n = max(min(len(xs), 7 * limits[s]["retire"] - used[s]), 0)
-        put(SEASON, xs, n, lambda i: "本周额度不够")
-        used[s], deleted[s] = used[s] + n, deleted[s] + n
-        left[s] = min(o["most"] + used[s], o["limit"] + deleted[s])          # 下完以后空几个位置;负数 = 还超着这么多
-    spare = max(upc - sum(max(left[s], 0) + o["waiting"] for s, o in opens.items()), 0) if UPC in by and upc is not None else None
-    for s, o in opens.items():
-        xs, gap, over = sorted(lines[UNSEEN][s], key=poor_first), max(left[s], 0), max(-left[s], 0)
-        tops = [(max(7 * limits[s]["list"] - o["waiting"] - gap, 0), "")]      # 补完空位,本周的额度还能再上几款
-        if PACE in by and o.get("best") is not None:
-            tops.append((o["best"], f"这家店近 {PACE_WEEKS} 周里一周最多上架过 {o['best']:,} 款" if o["best"] else f"这家店近 {PACE_WEEKS} 周一款都没上架过"))
-        if HAND in by and o.get("have") is not None:
-            tops.append((max(o["have"] - gap, 0), "手里归属店收得了的高产货不够"))
-        most, (room, why) = max(min(len(xs), 7 * limits[s]["retire"] - used[s]), 0), min(tops, key=lambda t: t[0])
-        plan[s] = [xs, min(most, over + tops[0][0]), min(most, over + room), over, why if over + room <= most else ""]
-    cut = Counter()
-    if spare is not None:                                                     # 要补的那一段才占 UPC;降到上限以内的那几款不占
-        need = sorted((*poor_first(r)[:2], s, r["sku"]) for s, (xs, _a, b, over, _why) in plan.items() for r in xs[min(over, b):b])
-        cut.update(s for _seen, _days, s, _sku in need[spare:])
+    first = ((SEASON, lambda r: (-r["season"].drop, r["est"] or 0.0, r["sku"])), (UNSEEN, poor_first))
     fill = {}
-    for s, (xs, a, b, _over, why) in plan.items():
-        n = b - cut[s]
-        put(UNSEEN, xs, n, lambda i, b=b, why=why: "本周补不上:全公司的 UPC 不够" if i < b else f"本周补不上:{why}" if why else "本周额度不够")
-        fill[s] = max(left[s] + n, 0)
-        if caps is not None:
-            caps[s] = {"hit": len(xs), "quota": a, "own": b, "down": n, "why": why if b < a else ""}
-    if caps is not None:
-        caps[""] = {"upc": spare}
+    for s, o in opens.items():
+        for what, order in first:                                             # 过季的先用这一周剩下的下架额度,再轮到流量不好的
+            xs = sorted(lines[what][s], key=order)
+            n = max(min(len(xs), 7 * limits[s]["retire"] - used[s]), 0)
+            for i, r in enumerate(xs):                                        # 排在前面的 n 款本周下,其余排到下周
+                r["act"], r["why"] = (what, r["why"]) if i < n else (WAIT, f"{what}({r['why']}),本周额度不够")
+            used[s], deleted[s] = used[s] + n, deleted[s] + n
+        fill[s] = max(min(o["most"] + used[s], o["limit"] + deleted[s]), 0)      # 都下完以后空几个位置;还超着上限的不用补
     return fill
 
 

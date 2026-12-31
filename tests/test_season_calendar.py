@@ -375,7 +375,7 @@ def test_goods_removed_as_out_of_season_keep_their_own_hold_first():
 
 def test_the_learned_holds_still_run_when_the_calendar_does_not_hold():
     t = Tide(marks=MARKS, week=WEEK, terms={"basket": (40, 30, WEEK, WEEK)}, tops={CAT: 50_000})
-    assert t.late("B0", "Snarf Day Basket", None, TODAY) == Off("basket", 40, 30, how=season.HELD_CLASS)
+    assert t.late("B0", "Glorp Basket", None, TODAY) == t.late("B0", "Basket", None, TODAY) == Off("basket", 40, 30, how=season.HELD_CLASS)
     assert t.late("B0", "Zimble Basket", None, TODAY).rule == season.BY_CAL                      # 两样都拦的写日历
 
 
@@ -497,7 +497,7 @@ def test_a_candidate_held_before_the_season_is_over_is_not_called_out_of_season(
 # ── 下架:按往年已经过季的 ──────────────────────────────────────────────────
 
 LAMP = "Blorp Fnarg Lantern"
-BASIS = "带季节词「blorp fnarg」,按往年这一季到 2026-05-30 已经结束;季后没有店卖出过,排名 #300,000 不在本大类前一成"
+BASIS = "带季节词「blorp fnarg」,按往年这一季到 2026-05-30 已经结束;再过 2 周以后没有店卖出过,排名 #300,000 不在本大类前一成"
 AUTUMN = D("2026-10-06")                                  # 离 `blorp fnarg` 下一季又能上(2027-02-21)还有一个季度以上
 
 
@@ -544,6 +544,77 @@ def test_what_keeps_a_seasonal_good_on_the_shelf():
     assert _verdict(_shelf(own={})).rank == 310_000 and gone(said(rank=None, cat=None))              # 只有一样的看那一样
     old = (9, None, None, CAT, AUTUMN - weeks(4), AUTUMN - weeks(4))
     assert gone(_verdict(_shelf(own={"B0": old})))                                                   # 三周以前的好排名不算数
+
+
+def test_a_good_of_a_season_still_to_come_is_not_taken_down_with_its_neighbours():
+    """同一个词、同一个亚马逊类目里别的季节的货跌了,会把下一季的货一起带进来(2026-12-31 实跑里就有一款):带的季节词没有一个过季、
+    至少一个还在季里的,排名大跌那一条也先留着。季末的、已经过季的、说不准的、不带季节词的照旧看排名。只是在标题后半截提到的过季词、
+    被还在季里的词包着的过季词,都不把它拉下来。"""
+    day = AUTUMN
+    week = season.week_of(day) - weeks(1)
+    fallen = lambda title, marks=MARKS: _shelf(marks=marks, goods=100_000, down=4_000, terms={"mug": (400, 300, week, week)},      # noqa: E731
+                                               own={"B0": (300_000, 60_000, None, CAT, week, week)}).judge("B0", title, None, day, None, 310_000, CAT)
+    gone = lambda x: isinstance(x, Off) and x.rule == ""      # noqa: E731
+    phase = {m.term: m.phase(day).phase for m in MARKS}
+    assert (phase["zimble"], phase["blorp fnarg"], phase["glorp"]) == (season.IN_SEASON, season.OUT, season.UNSURE)
+    assert fallen("Zimble Mug") == fallen("Coffee Mug Set Lamp Lid Hat Cup Jar Pot Zimble") == season.NOT_YET      # 词在哪个位置都算
+    assert fallen("Zimble Glorp Mug") == season.NOT_YET
+    assert gone(fallen("Zimble Blorp Fnarg Mug")) and gone(fallen("Blorp Fnarg Mug")) and gone(fallen("Glorp Mug")) and gone(fallen("Coffee Mug"))
+    closing = _m("zimble", f"{day - weeks(52)} {day}", 9)
+    assert closing.phase(day).phase == season.CLOSING and gone(fallen("Zimble Mug", (closing,)))      # 正在过去的那一季:排名的话算数
+    assert gone(fallen("Zimble Mug", ()))                                                             # 没有日历:这一条和原来一样
+    late = _m("snarf", f"{day - weeks(52)} {day}", 9)
+    assert late.phase(day).phase == season.CLOSING and fallen("Snarf Zimble Mug", (ZIMBLE, late)) == season.NOT_YET      # 一个在季末、一个还在季里
+    assert fallen("Zimble Mug", (replace(ZIMBLE, soft=True),)) == fallen("Zimble Mug", (replace(ZIMBLE, alone=False),)) == season.NOT_YET
+    assert fallen("Zimble Mug Set Lamp Lid Hat Cup Jar Pot Blorp Fnarg") == season.NOT_YET              # 过季的词只在后半截提到
+    assert gone(fallen("Blorp Fnarg Mug Set Lamp Lid Hat Cup Jar Pot Zimble"))                         # 反过来:过季的词在开头,后面顺带提到下一季
+    pair = (ZIMBLE, replace(BLORP, alone=False))
+    assert gone(fallen("Blorp Fnarg Zimble Mug", pair))                                               # 要再配一个词的,有别的季节词配着也算认得出
+    long = _m("blorp fnarg mug", f"{day - weeks(48)} {day + weeks(4)}", 9)
+    assert long.phase(day).phase == season.IN_SEASON and fallen("Blorp Fnarg Mug", (BLORP, long)) == season.NOT_YET      # 长的那个还在季里,看长的
+    assert gone(fallen("Blorp Hat Blorp Fnarg Mug Lid Cup Jar Pot", (BLORP, long, _m("blorp hat", "2025-05-31 2026-05-30", 6))))      # 另有一个不相干的已经过季
+    # 一个包着一个的,哪一个长都一样:有一个还在季里就当还没过。两个词不在标题里同一处也算;和别的过季词包着的不算
+    short, out = _m("blorp", f"{day - weeks(48)} {day + weeks(4)}", 9), _m("blorp", "2025-05-31 2026-05-30", 6)
+    assert short.phase(day).phase == season.IN_SEASON and fallen("Blorp Fnarg Mug", (BLORP, short)) == season.NOT_YET
+    apart = _m("blorp fnarg", f"{day - weeks(48)} {day + weeks(4)}", 9)
+    assert fallen("Blorp Hat Mug Blorp Fnarg", (out, apart)) == season.NOT_YET and gone(fallen("Blorp Fnarg Mug Zimble", (BLORP, out, ZIMBLE)))
+    assert fallen("Glorp Zimble Mug") == season.NOT_YET                                                # 开头的词说不准,不拉下来
+    sold = _shelf(goods=100_000, down=4_000, terms={"mug": (400, 300, week, week)}, own={"B0": (300_000, 60_000, None, CAT, week, week)})
+    said = lambda title, rank: sold.judge("B0", title, None, day, day - days(1), rank, CAT)      # noqa: E731
+    assert (said("Zimble Mug", 310_000), said("Coffee Mug", 170_000), said("Coffee Mug", 40_000)) == (season.STILL_SOLD, season.BACK_UP, season.STILL_TOP)
+    assert season.NOT_YET == "同词的货跌了、可是按季节日历它那一季还没过"
+
+
+def test_a_season_counts_as_still_to_come_until_the_very_day_it_closes():
+    shut = ZIMBLE.phase(AUTUMN).shut
+    t = Tide(marks=MARKS)
+    assert t._coming("Zimble Mug", shut - days(1)) and not t._coming("Zimble Mug", shut) and not t._coming("Coffee Mug", AUTUMN)
+
+
+def test_a_candidate_of_a_season_still_to_come_is_not_held_with_its_neighbours():
+    """同一个词、同一个类目里别的季节的货刚跌,不把下一季的候选连着拦一个季度(`Tide._coming(sure=True)`)。它自己大跌了、采不到排名了的
+    照拦;不带季节词的、季末的、过了季的照旧。认得比在架的严:后半截顺带提一句下一季的、开头是正在季末的货,照样先不上。"""
+    day = AUTUMN
+    week = season.week_of(day) - weeks(1)
+    t = lambda marks=MARKS, **kw: Tide(week=week, terms={"mug": (400, 300, week, week)}, goods=100_000, down=4_000, tops={CAT: 50_000}, marks=marks, **kw)      # noqa: E731
+    ask = lambda title, tide=t(), rank=310_000, seen=day: tide.late("B0", title, None, day, rank, CAT if rank else None, seen)      # noqa: E731
+    assert ask("Coffee Mug").how == ask("Glorp Mug").how == season.HELD_CLASS and ask("Coffee Mug", seen=day - weeks(6)).how == season.HELD_STALE
+    for title in ("Zimble Mug", "Zimble Mug Set Lamp Lid Hat Cup Jar Pot Blorp Fnarg"):
+        assert ask(title) is None and ask(title, seen=day - weeks(6)) is None and ask(title, rank=None, seen=None) is None
+    past = t(past={"B0": {CAT: (60_000, None)}})
+    assert ask("Zimble Mug", past).how == ask("Zimble Mug", past, seen=day - weeks(6)).how == season.HELD_OWN and ask("Zimble Mug", past, rank=170_000) is None
+    assert ask("Zimble Mug", past, rank=None, seen=None).how == season.HELD_LOST
+    assert ask("Zimble Mug", t(())).how == season.HELD_CLASS and ask("Blorp Fnarg Zimble Mug").how == season.HELD_CLASS      # 没有日历;带着过季的词
+    assert ask("Zimble Mug", t(past={"B0": {CAT: (10_000, None)}}), rank=40_000) is None                  # 比自己最好时差了四倍,可是在前一成里
+    late = _m("snarf", f"{day - weeks(52)} {day}", 9)
+    assert late.phase(day).phase == season.CLOSING
+    for title, marks in (("Snarf Mug Set Lamp Lid Hat Cup Jar Pot Zimble", (ZIMBLE, late)), ("Snarf Zimble Mug", (ZIMBLE, late)), ("Coffee Mug Set Lamp Lid Hat Cup Jar Pot Zimble", MARKS)):
+        tide = t(marks)
+        assert tide._coming(title, day) and ask(title, tide).how == season.HELD_CLASS and ask(title, tide, seen=day - weeks(6)).how == season.HELD_STALE
+    long = _m("snarf mug", f"{day - weeks(48)} {day + weeks(4)}", 9)
+    assert ask("Snarf Mug", t((late, long))) is None                                                      # 季末的词包在还在季里的词里面:写的是同一样东西
+    kept = t(gone={"B0": (day + weeks(4), 60_000, CAT)})
+    assert ask("Zimble Mug", kept).how == season.HELD_GONE                                                # 当过季下掉过的照旧拦到它下一季
 
 
 def test_a_title_must_name_the_season_early_and_clearly():
@@ -654,7 +725,7 @@ def test_the_latest_ending_term_decides():
     tail, marks = LAMP + PAD + " Quux", (BLORP, late)
     off = _verdict(_shelf(marks=marks), tail)
     assert (off.term, off.other, off.end) == ("blorp fnarg", "quux", D("2026-08-22"))
-    assert str(off).startswith("带季节词「blorp fnarg」和「quux」,按往年到 2026-08-22 都已经结束;季后没有店卖出过,")
+    assert str(off).startswith("带季节词「blorp fnarg」和「quux」,按往年到 2026-08-22 都已经结束;再过 2 周以后没有店卖出过,")
     head = _verdict(_shelf(marks=marks), "Quux Blorp Fnarg Mug")
     assert (head.term, head.other) == ("quux", "") and str(head).startswith("带季节词「quux」,按往年这一季到 2026-08-22 已经结束;")
     before = D("2026-09-04")                                                                        # 晚的那一季还差一天才算过完
@@ -763,7 +834,7 @@ def test_the_check_row_says_when_the_calendar_cannot_be_used_or_is_old():
     line, effect = "读得出来,每个词都有 2 年以上的结束日,最新的不早于 65 周以前", "说不准的词不拦也不下;日子旧的词是照更早的年份推的,越推越不准:重新导出搜索词排名,把去年那一季的结束日补进日历"
     assert sr._calendar_check(Tide(flaw="里面一个词也没有"), TODAY) == (
         "季节日历", "用不了:里面一个词也没有", line, "不通过",
-        "季末的、按往年已经过季的候选都没按日历拦;在架的按季节日历那一条这一趟也没判;排名大跌那一条不受影响。把日历放好再跑")
+        "季末的、按往年已经过季的候选都没按日历拦;在架的按季节日历那一条这一趟也没判;排名大跌那一条照判,可是季节还没过的货没有日历护着,确认下架以前先看标题。把日历放好再跑")
     assert sr._calendar_check(Tide(marks=(BLORP, ZIMBLE, SNARF)), TODAY) == ("季节日历", "3 个词:还在季里 1 个、季末 1 个、已经过季 1 个", line, "通过", effect)
     assert sr._calendar_check(Tide(marks=MARKS), TODAY) == ("季节日历", "6 个词:还在季里 1 个、季末 2 个、已经过季 1 个、说不准 2 个", line, "提示", effect)
     old = ZIMBLE.last + weeks(65)
@@ -881,7 +952,7 @@ def test_the_recover_list_leaves_out_goods_that_cannot_be_listed_now():
 
 def test_the_gate_sentence_names_an_unusable_calendar():
     """日历用不了的时候分配的摘要要点名、说先做什么;原来那两句照旧在前面。"""
-    cal = "季节日历用不了(里面一个词也没有),带季节词的候选这一趟没按日历拦。先把季节日历放好再跑"
+    cal = "季节日历用不了(里面一个词也没有),带季节词的候选这一趟没按日历拦,下一季的也可能跟着别的季节的货被拦下。先把季节日历放好再跑"
     fresh = {"week": WEEK, "tops": {CAT: 500}, "terms": {"vorpal": (40, 30, WEEK, WEEK)}}
     assert Tide(**fresh, marks=MARKS).gate(TODAY) is None and Tide(**fresh, flaw="里面一个词也没有").gate(TODAY) == cal
     for t in (Tide(flaw="里面一个词也没有"), Tide(**{**fresh, "tops": {}}, flaw="里面一个词也没有")):

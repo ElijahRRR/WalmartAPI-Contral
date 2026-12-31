@@ -24,12 +24,14 @@
 「什么算过季」只有这一处。在架的看 `Tide.judge`(`services/store_review.arrange`),两条规则依次看,命中一条就下。
 **第一条,排名大跌**(`BY_FALL`),四样都满足才下:
   ① 自己大跌:上一个整周的排名,是它近半年里连续四周都达到过的最好水平的 `FALL` 倍以上(同一个大类里比),
-     而且还没从那以后的最低水平回升 `FALL` 倍;
+     而且还没从那以后的最低水平回升 `FALL` 倍;最新一次采到的排名也还是这样(上一个整周的数最多晚一周多,这几天已经回来的先留着);
   ② 同词的货过半也在同一阵大跌:它的词里有近半年的「退潮词」,而且那个词退潮和它自己大跌是同一阵(`Tide.term`)。
      词 = 标题里的词、相邻两个词、亚马逊类目 ID,**程序每周自己统计**(`learn`),没有人写的词表;同一个父 ASIN 的变体
      只算一款;统计只和近一个季度比,算的是这一个季度刚掉下来的货,早就掉下去、一直躺在底下的不算;
-  ③ 已经掉出本大类的前一成:掉了以后还排在前面的,还在大量卖;
+  ③ 已经掉出本大类的前一成(上一个整周的、最新一次采到的都算):掉了以后还排在前面的,还在大量卖;
   ④ 没有店在近 `STILL_SELLS` 天卖出过,也没有店在它大跌满 `STILL_SELLS` 天以后卖出过(掉下来以后还卖得动的是普通货)。
+它带的季节词至少有一个按日历还在季里、认得出这款货的又没有一个过季的(`Tide._coming`、`NOT_YET`),四样都满足也先留着:它那一季还没过,
+有的还没到。
 **第二条,按季节日历**(`BY_CAL`,`Tide.ended`;所有者 2026-12-31:「季节货过了时间就应该下掉,这个要考虑误伤」):不管它是旺季里就在、
 还是季后才来的,标题里带的日历上的词全都过完了 `GRACE` 周就下。防误伤靠三样,缺一样都留着:
   ① **标题认得准**(`Tide._sure`):季节词从标题头 `SURE` 个词里起、又认得出这款货(和下面那道闸一样的认法),日历里没写着不拿它下架,
@@ -39,7 +41,8 @@
 离下一季又能上不到一个季度的也留着:下了马上又要上。
 标题认得不够准的(季节词靠后、太泛、只是提到),日历不下它,只看第一条:它自己的排名大跌了才下。
 还没上的看 `Tide.late`(候选池的硬闸、`store_review.ahead`、找回清单):它的词开始退潮还不到一个季度的,整类先不上;
-过了一个季度,只拦它自己也大跌了的。两种都不拦退潮以后采到、还排在本大类前一成的。**排名是退潮以前采的不算数**:
+过了一个季度,只拦它自己也大跌了的。两种都不拦退潮以后采到、还排在本大类前一成的。标题一看就是下一季的货(`Tide._coming(sure=True)`),
+别的季节的货跌了不连它一起拦,只看它自己掉没掉、还采不采得到排名,退潮以前采的也算数。别的货,**排名是退潮以前采的不算数**:
 旺季里的数说明不了现在,先不上、等重新采到,一直没重采的到上次采集满一年前 `LEAD` 周放行。**当过季下掉的另算**(`_gone`):
 按一年一季,拦到它下一季开卖前 `LEAD` 周,不然半年以后它旺季的水平不在「近半年」里了,离下一季还有好几个月就会被重新分出去;
 自己没大跌过的(按日历下的)说不出下一季在什么时候,拦一个季度。
@@ -52,7 +55,8 @@
 淡季没有半年那么长);③ 整类拦的那一个季度从这个词**开始**退潮那一周算起,不从最后一次算:旺季长的货退潮会拖好几个
 月,从最后一次算会一直拦到下一季起量(一个词安静了半年以后重新退潮,才算新的一阵,`load`)。数字都是通用的,没有哪一个
 跟某个节日、某个日期有关;季节日历只供给「往年哪天结束、旺季几周」,推到今年的算法对每个词都一样(`Mark.phase`)。
-来历与验证见 `docs/store_review.md`「过季」。日历文件没有、读不出来的时候,上架闸不按它拦,第二条也不判,`Tide.lack` 说得出为什么。
+来历与验证见 `docs/store_review.md`「过季」。日历文件没有、读不出来的时候,上架闸不按它拦,第二条也不判,
+「它那一季还没过」(`Tide._coming`)也认不出来,`Tide.lack` 说得出为什么。
 
 表里只存事实(每款每周的排名),判断全在读的时候算:改了上面的数字,只要重算退潮词(`season_sync -p relearn=1`),
 不用重读采集。排名周表由 `workflows/season_sync` 每周收一次;没收到上一周或上上周的,`Tide.judge` 谁也不判。
@@ -110,9 +114,9 @@ HELD_CLASS, HELD_OWN, HELD_LOST, HELD_STALE, HELD_GONE = (
     "这一类刚过季", "这一款自己也掉了", "以前有排名、现在采不到排名了", "它的排名是这个词退潮以前采的,说明不了现在",
     f"当{NAME}下掉的,还没到它下一季开卖前 {LEAD} 周")
 #: 带退潮词、可是没算过季的原因(`Tide.judge`)
-NO_RANK, TOO_NEW, NOT_FALLEN, NOT_TOGETHER, NO_LINE, STILL_TOP, STILL_SOLD = (
+NO_RANK, TOO_NEW, NOT_FALLEN, NOT_TOGETHER, NO_LINE, STILL_TOP, STILL_SOLD, BACK_UP, NOT_YET = (
     "上周和上上周都没有排名", "排名史不满三周", "自己没大跌", "自己大跌和同词的货不是同一阵", "所在大类货太少、没有排名线", "还在本大类前一成",
-    f"近 {STILL_SELLS} 天、或大跌满 {STILL_SELLS} 天以后有店卖出过")
+    f"近 {STILL_SELLS} 天、或大跌满 {STILL_SELLS} 天以后有店卖出过", "上周还算大跌、最新一次采到的排名已经回来了", "同词的货跌了、可是按季节日历它那一季还没过")
 #: 不看词、只看它自己,三条都满足的(`Tide.alone` 交出 None 的)给人看的时候写什么(`Tide.facts`)
 FALLEN = "自己大跌了、掉出了本大类前一成、掉下来以后没卖出过"
 
@@ -555,7 +559,7 @@ class Off:
         if self.back:
             return f"{self.kind}(估计 {self.back:%Y-%m-%d} 以后放行)"
         if self.rule == BY_CAL:
-            return f"{self.kind};季后没有店卖出过," + (f"排名 #{self.rank:,} 不在本大类前一成" if self.rank else "也采不到它的排名")
+            return f"{self.kind};再过 {GRACE} 周以后没有店卖出过," + (f"排名 #{self.rank:,} 不在本大类前一成" if self.rank else "也采不到它的排名")
         return (f"排名从 #{self.peak:,} 掉到 #{self.rank:,};" if self.peak else "") + self.kind
 
 
@@ -602,16 +606,16 @@ class Tide:
         """输入:今天 → 输出:还没上的款这道闸现在拦得对不对:不对的话一句话(缺在哪、后果、先做什么);没毛病 = None。
 
         排名不够新:只拦得住记得的词,那以后才过季的货拦不住。够新、可是一条前一成的排名线都算不出来(那一周采集停过):
-        带退潮词的候选排名再好也先不上。季节日历用不了:按日历的闸谁也没拦。都得让人看见(分配的摘要里「⚠ 过季闸」那一行)。
+        带退潮词的候选排名再好也先不上(标题一看就是下一季的除外)。季节日历用不了:按日历的闸谁也没拦,下一季的货也可能被整类拦下。都得让人看见(分配的摘要里「⚠ 过季闸」那一行)。
         """
         said = None
         if why := self.gap(today):
             said = f"{why},新过季的货拦不住。先跑 season_sync"
         elif self.terms and not self.tops:
             said = (f"排名收到 {self.week:%m-%d} 那一周,可是没有哪个大类常采的货够 {MIN_GOODS} 款,前一成的排名线算不出来:"
-                    "带退潮词的候选排名再好也先不上。先查采集和 season_sync 的摘要")
+                    "带退潮词的候选(标题一看就是下一季的除外)排名再好也先不上。先查采集和 season_sync 的摘要")
         if why := self.lack():
-            cal = f"季节日历用不了({why}),带季节词的候选这一趟没按日历拦。先把季节日历放好再跑"
+            cal = f"季节日历用不了({why}),带季节词的候选这一趟没按日历拦,下一季的也可能跟着别的季节的货被拦下。先把季节日历放好再跑"
             return f"{said};{cal}" if said else cal
         return said
 
@@ -707,38 +711,62 @@ class Tide:
 
     def judge(self, asin: str | None, title: str | None, node_chain: str | None, today: date,
               last: date | None = None, rank: int | None = None, cat: str | None = None) -> Off | str | None:
-        """输入:在架的一款(ASIN、标题、类目 ID 链)+ 今天 + 最近一次有店卖出是哪天 + 最新一次采集的排名、大类(按日历那一条用)
+        """输入:在架的一款(ASIN、标题、类目 ID 链)+ 今天 + 最近一次有店卖出是哪天 + 最新一次采集的排名、大类
         → 输出:过季的依据(`Off`);带退潮词或季节词、可是没算过季的,是没算的原因(一句话);两种词都不带、或排名不够新 = None。
 
-        先看排名大跌那一条(`_fell`),没命中再看季节日历(`ended`)。都没命中的,带退潮词的写前一条的原因,只带季节词的写后一条的。
+        两条都看最新一次采集的排名(不给 = 只看上一个整周的)。先看排名大跌那一条(`_fell`),没命中再看季节日历(`ended`)。都没命中的,带退潮词的写前一条的原因,只带季节词的写后一条的。
         """
         if not self.fresh(today):
             return None
         hit = self.term(title, node_chain)
         if not hit and not self.spot(title)[0]:
             return None
-        old = self._fell(asin, title, node_chain, today, last) if hit else None
+        old = self._fell(asin, title, node_chain, today, last, rank, cat) if hit else None
         if isinstance(old, Off):
             return old
         more = self.ended(asin, title, today, last, rank, cat)
         return more if isinstance(more, Off) else old or more
 
-    def _fell(self, asin: str | None, title: str | None, node_chain: str | None, today: date, last: date | None) -> Off | str:
-        """输入:在架、带退潮词的一款 + 今天 + 最近一次有店卖出是哪天 → 输出:排名大跌那一条的依据(`Off`);没算的是原因(一句话)。
+    def _fell(self, asin: str | None, title: str | None, node_chain: str | None, today: date, last: date | None,
+              now: int | None = None, cat: str | None = None) -> Off | str:
+        """输入:在架、带退潮词的一款 + 今天 + 最近一次有店卖出是哪天 + 最新一次采集的排名、大类
+        → 输出:排名大跌那一条的依据(`Off`);没算的是原因(一句话)。
 
         还在卖的留着:近 `STILL_SELLS` 天有店卖出过的本周先留;**大跌满 `STILL_SELLS` 天以后还有店卖出过的当普通货**,
         这一轮大跌里都不下(头两周卖出的是旺季的尾单,不算数)。
+
+        自己几条都满足、同词的货也在跌,可是按日历它那一季还没过的留着(`_coming`、`NOT_YET`):同一个亚马逊类目里别的季节的货跌了,
+        会把下一季的货一起带进来(2026-12-31 实跑里就有一款这样)。
         """
-        why = self.alone(asin, today, last)
+        why = self.alone(asin, today, last, now, cat)
         if why in (NO_RANK, TOO_NEW, NOT_FALLEN):
             return why
         rank, peak, _low, _cat, _week, since = self.own[asin]
         if not (hit := self.term(title, node_chain, since)):
             return NOT_TOGETHER
-        return why or self._hit(hit, rank, peak)
+        return why or (NOT_YET if self._coming(title, today) else self._hit(hit, rank, peak))
 
-    def alone(self, asin: str | None, today: date, last: date | None = None) -> str | None:
-        """输入:在架的一款 + 今天 + 最近一次有店卖出是哪天 → 输出:不看词、只看它自己,它为什么不算(一句话);自己那三条都满足 = None。
+    def _coming(self, title: str | None, today: date, sure: bool = False) -> bool:
+        """输入:标题 + 今天 → 输出:按日历它那一季是不是还没过:带的季节词至少有一个还在季里(在标题哪个位置都算),而且认得出这款货的
+        (`_anchors`)没有一个过季。在架的排名大跌那一条(`_fell`)问它:拿不准就留着,认得宽。
+
+        `sure` = 候选那道闸(`late`)的问法,拿不准就先不上,认得严:还在季里的得是认得出这款货的词,认得出的里面也不能有正在季末的。标题开头
+        是冬天、后面顺带提一句春天的,在架的先留着,候选照拦。
+        只是提到的过季词不算数(标题后半截的「也适合过节」);和还在季里的词一个包着一个的也不算:写的是同一样东西,有一个还在季里就当还没过。
+        只剩季末和说不准的词的 = 不是:季末的那一季正在过去,说不准的日历帮不上忙,都看排名。日历用不了 = 都不是。
+        """
+        got, n = self.spot(title)
+        phase, named = {m: m.phase(today).phase for m in got}, self._anchors(got, n)
+        inside = [m for m in (named if sure else got) if phase[m] == IN_SEASON]
+        ending = (OUT, CLOSING) if sure else (OUT,)
+        return bool(inside) and not any(phase[m] in ending and not any(_akin(m, x) for x in inside) for m in named)
+
+    def alone(self, asin: str | None, today: date, last: date | None = None, now: int | None = None, cat: str | None = None) -> str | None:
+        """输入:在架的一款 + 今天 + 最近一次有店卖出是哪天 + 最新一次采集的排名、大类(不给 = 只看上一个整周的)
+        → 输出:不看词、只看它自己,它为什么不算(一句话);自己那三条都满足 = None。
+
+        上一个整周的排名最多晚一周多:最新一次采到的已经不算大跌(同一个大类里比),或者又回到前一成的,先留着,等下周那一整周的数。
+        「从谷底回升」比的是上一个整周以前的谷底:刚深跌两三周、这几天才回升三倍的,谷底还没攒够,这一周看不出来。
 
         排名大跌那一条(`_fell`)的①③④就是它。不带退潮词、也不带季节词的在架款拿它数一遍当对照(`store_review` 的摘要):常年货里碰巧三条都满足的占多少,
         带退潮词的常年货被错当成过季的机会就拿这个比例估。
@@ -746,13 +774,17 @@ class Tide:
         row = self._recent(asin)
         if row is None:
             return NO_RANK
-        rank, peak, low, cat, _week, since = row
+        rank, peak, low, home, _week, since = row
         if peak is None:
             return TOO_NEW
         if not fell(rank, peak, low):
             return NOT_FALLEN
-        if why := self._under(rank, cat):
+        if why := self._under(rank, home):
             return why
+        if self.strong(now, cat):
+            return STILL_TOP
+        if now is not None and cat == home and not fell(now, peak, low):
+            return BACK_UP
         if last and ((today - last).days <= STILL_SELLS or (last - since).days >= STILL_SELLS):
             return STILL_SOLD
         return None
@@ -806,21 +838,22 @@ class Tide:
         return Off(mark.term, 0, 0, rank=ranks[0][0] if ranks else None, rule=BY_CAL, end=spans[by].late,
                    other=by.term if spans[mark].late < spans[by].late else "")
 
-    def facts(self, asin: str | None, today: date, last: date | None = None) -> tuple[date | None, str, date | None]:
-        """输入:在架的一款 + 今天 + 最近一次有店卖出是哪天
+    def facts(self, asin: str | None, today: date, last: date | None = None, now: int | None = None,
+              cat: str | None = None) -> tuple[date | None, str, date | None]:
+        """输入:在架的一款 + 今天 + 最近一次有店卖出是哪天 + 最新一次采集的排名、大类(不给 = 只看上一个整周的)
         → 输出:它自己的排名史里的三件事 (第一次有排名的那一周, 自己的排名跌没跌, 从哪一周起大跌);没有的是 None、空串、None。
 
         **只给人看,不拿来判**(`store_review` 写进在架逐款;带不带退潮词的款都写,不带词的款别处看不到这些)。
         第一次有排名的那一周 = 排名周表里它最早的一行,整张表里找,不只是回看的那半年(`first`;和别的一样只看 `load` 站着的那一周
         以前的行,`_earliest`);那以前一行都没有 = None。表是从 `start` 那一周才开始有的:等于 `start` 的,只说明它至少从那时起就有排名。
         跌没跌 = `alone` 的那一句,自己那三条都满足的写 `FALLEN`。**排名不够新(`fresh`)的时候后两项都不写**:旧数不当成现在的结论。
-        从哪一周起 = 它连着算大跌的头一周(`own` 的第六项),只有现在还算大跌的才写(跌没跌那一句是 `NO_LINE`、`STILL_TOP`、
-        `STILL_SOLD`、`FALLEN` 的);别的款那一项只是排名所在的那一周(`load` 只给大跌的款问从哪一周起),写出来会被读成刚掉下来。
+        从哪一周起 = 它连着算大跌的头一周(`own` 的第六项),只有上一个整周还算大跌的才写(跌没跌那一句是 `NO_LINE`、`STILL_TOP`、
+        `BACK_UP`、`STILL_SOLD`、`FALLEN` 的);别的款那一项只是排名所在的那一周(`load` 只给大跌的款问从哪一周起),写出来会被读成刚掉下来。
         """
         first = self.first.get(asin)
         if not self.fresh(today):
             return first, "", None
-        why = self.alone(asin, today, last)
+        why = self.alone(asin, today, last, now, cat)
         return first, why or FALLEN, None if why in (NO_RANK, TOO_NEW, NOT_FALLEN) else self.own[asin][5]
 
     def off(self, *facts, **more) -> Off | None:
@@ -868,6 +901,8 @@ class Tide:
         其余的看它带不带记着的退潮词。**排名是这个词这一阵开始退潮以前采的,不算数**:那是旺季里的数,说明不了现在(候选只采
         一次,旺季里排在前一成的圣诞货,过了节拿着那个排名照样像好货)。这种先不上,等重新采到;一直没重采的,按一年一季,
         到上次采集满一年前 `LEAD` 周放行,那以后当它没有排名。
+        **标题一看就是下一季的货**(`_coming(sure=True)`),这个词退潮说的是别的季节的货:整类拦的、排名是退潮以前采的两样都不用在它身上,只看
+        它自己掉没掉、还采不采得到排名;只采过一次的说不出掉没掉,照常上。不这样的话,春天的货整个一季都会被冬天的货连着拦住。
         排名是退潮以后采的:还在本大类前一成的照常上;它的词开始退潮还不到一个季度,这一类还在往下掉,自己还没掉的也不上;
         过了一个季度,只拦自己也大跌了的(最新排名和它自己近半年的水平比,`recall` 取),以前采到过排名、现在连排名都没有了
         的也拦。带同一个词的常年货、没有排名史的新款照常上。
@@ -885,13 +920,14 @@ class Tide:
         hit = self.term(title, node_chain)
         if not hit:
             return None
-        if seen is not None and week_of(seen) < hit[4]:
+        coming = self._coming(title, today, sure=True)
+        if seen is not None and week_of(seen) < hit[4] and not coming:
             if today < (back := seen + timedelta(weeks=YEAR - LEAD)):
                 return self._hit(hit, how=HELD_STALE, back=back)
             rank = cat = None
         if self.strong(rank, cat):
             return None
-        if (week_of(today) - hit[4]).days <= (QUARTER + 1) * 7:
+        if not coming and (week_of(today) - hit[4]).days <= (QUARTER + 1) * 7:
             return self._hit(hit, how=HELD_CLASS)
         past = self.past.get(asin) or {}
         if rank is None:

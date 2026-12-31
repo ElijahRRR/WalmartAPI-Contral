@@ -793,6 +793,17 @@ def test_scope_says_why_a_store_is_left_out(monkeypatch):
     assert skip["F"] == "支付状态 INACTIVE"                                  # 支付状态掉了的店不再补货(标准选品技能 A1)
 
 
+def test_a_store_that_was_unticked_is_still_named(world, tmp_path, monkeypatch):
+    """取消了「启用」的店 `scope` 根本看不见:近 30 天还有单的要点名,不然它的货和单数从报告里整个消失(2026-12-31 实跑)。"""
+    raw = world[0]
+    raw["orders"] = [*raw["orders"], *(("GONE", f"G{i}", "B1GONE0000", _at(d), 9.0, po) for i, (d, po) in enumerate(((3, "P1"), (3, "P1"), (30, "P2"), (31, "P3")))),
+                     ("LONGGONE", "G9", "B1GONE0000", _at(31), 9.0, "P4"), ("OUTSIDE", "G8", "B1GONE0000", _at(2), 9.0, "P5")]
+    monkeypatch.setattr(wf.sv, "is_excluded", lambda s: s == "OUTSIDE")
+    text = _run(tmp_path)
+    assert "▍没算的店:GONE(不在启用的店里,近 30 天还有 2 单)\n" in text      # 一张单两行只算一单;规划外的、30 天以前才有单的不写
+    assert "没算的:GONE(不在启用的店里,近 30 天还有 2 单)" in _read(tmp_path / "数据确认.csv")[0]["结果"]
+
+
 def test_the_limits_loader_does_not_fetch_the_listing_limit(monkeypatch):
     """限额表的「上架限制」原来只有流量不好的「补得上才下」用;所有者 2026-12-30 定了判出来的全下,没有人读它了。所以
     `load_targets` 不向飞书要这一列、不回 `daily_list` 这个键(每天上几款由 list_new 自己读);本流程用的「商品上限」「下架限制」照取。"""
@@ -1345,6 +1356,20 @@ def test_the_listing_file_says_what_each_goods_own_rank_did(world, tmp_path):
     tide.tops = {}                                                               # 排名线算不出来的那一周:那一句照写
     assert wf._season_lines([], tide, AS_OF) == ["▍过季:本周判不了(排名收到 12-07 那一周,可是各大类前一成的排名线算不出来,见数据确认)",
                                                 *CAL_WAIT.splitlines(), clause]
+
+
+@pytest.mark.parametrize("rank, why, stray", [("#3,000 in Home & Kitchen", season.FALLEN, 1), ("#2,999 in Home & Kitchen", season.BACK_UP, 0),
+                                              ("#499 in Home & Kitchen", season.STILL_TOP, 0), ("#2,999 in Office Products", season.FALLEN, 1)])
+def test_the_control_and_the_column_look_at_the_latest_rank_too(world, tmp_path, rank, why, stray):
+    """对照数的和在架逐款「自己的排名跌没跌」说的是同一句,都看最新一次采到的排名和它的大类:已经回来的两边都不算。最好水平是 #1,000。"""
+    raw = world[0]
+    _ranked(world)
+    raw["snaps"] = [(*s[:5], rank) if s[0] == "B000000013" else s for s in raw["snaps"]]
+    text = _run(tmp_path)
+    got = {r["SKU"]: r for r in _read(tmp_path / "在架逐款.csv")}
+    assert got[CODED]["自己的排名跌没跌"] == why and got[CODED]["从哪一周起大跌"] == str(WEEK - dt.timedelta(weeks=5))
+    assert f"款里,{stray} 款(0.0%)自己的排名也大跌" in text
+    assert stray == sum(r["自己的排名跌没跌"] == season.FALLEN and not r["过季"] for r in got.values())
 
 
 @pytest.mark.parametrize("week, said", [(None, "一周都没收过"), (WEEK - dt.timedelta(days=14), "只收到 11-23 那一周")])

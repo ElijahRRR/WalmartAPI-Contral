@@ -201,7 +201,7 @@ def test_goods_whose_season_just_ended_are_gated(monkeypatch, tmp_path):
     blind = product_pool.load(conn, {"as_of": "2026-12-24 00:00:00+00", "days": 365})
     assert set(blind["season"]) == {"B0AAAA0001", "B0CCCC0003", "B0DDDD0004"}     # 排在 #400 的也拦了:得让人看见
     assert blind["season_err"] == ("排名收到 12-14 那一周,可是没有哪个大类常采的货够 30 款,前一成的排名线算不出来:"
-                                   "带退潮词的候选排名再好也先不上。先查采集和 season_sync 的摘要")
+                                   "带退潮词的候选(标题一看就是下一季的除外)排名再好也先不上。先查采集和 season_sync 的摘要")
     cur.tops = [("Home & Kitchen", 500)]
     later = {"as_of": "2027-04-05 00:00:00+00", "days": 365}                      # 16 周以后:光凭词不拦
     stale = product_pool.load(conn, later)

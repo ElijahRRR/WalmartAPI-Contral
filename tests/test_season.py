@@ -208,6 +208,26 @@ def test_the_control_count_asks_the_same_things_without_the_word():
         assert _tide(own={"B0MUG": (*own, "Home & Kitchen", WEEK, WEEK)}).alone("B0MUG", TODAY) == why
 
 
+def test_a_good_whose_latest_rank_came_back_waits_for_next_week():
+    """上一个整周的排名最多晚一周多。最新一次采到的已经不算大跌、或者又回到前一成的,本周先留着(2026-12-31 实跑里约二十款里有一款这样,
+    里面有全年都卖的清洁用品)。对照那个比例、给人看的那一列问的也是同一套。"""
+    t, home = _tide(), "Home & Kitchen"
+    tree = lambda now, cat=home, **kw: _tide(**kw).judge("B0TREE", "Christmas Tree", None, TODAY, None, now, cat)      # noqa: E731
+    assert t.judge("B0TREE", "Christmas Tree", None, TODAY) == tree(300_000) == tree(180_000) == tree(None, None)      # 还是三倍以上;这次没采到排名
+    assert tree(179_999) == season.BACK_UP and tree(50_000) == season.STILL_TOP                                        # 最好水平是 #60,000
+    assert isinstance(tree(100_000, "Office Products"), Off)                                                           # 换了大类:两个数没法比
+    assert tree(9, "Office Products", tops={home: 50_000, "Office Products": 10}) == season.STILL_TOP                   # 可是在新的大类里排在前一成
+    low = {"B0TREE": (300_000, 60_000, 800_000, home, WEEK, WEEK)}
+    assert isinstance(tree(280_000, own=low), Off) and tree(260_000, own=low) == season.BACK_UP                        # 已经从谷底(#800,000)回升三倍
+    assert t.alone("B0MUG", TODAY, None, 179_999, home) == season.BACK_UP and t.alone("B0MUG", TODAY, None, 300_000, home) is None
+    two = {home: 50_000, "Office Products": 10}
+    assert isinstance(tree(10_000, "Office Products", tops=two), Off)                                                  # 前一成按这一次采到的大类算,不按原来的
+    good = {"B0TREE": (300_000, 10_000, None, home, WEEK, WEEK)}
+    assert tree(40_000, own=good) == season.STILL_TOP                                                                  # 比自己最好时还差四倍,可是在前一成里
+    assert t.facts("B0TREE", TODAY, None, 300_000, home) == (None, season.FALLEN, WEEK)
+    assert t.facts("B0TREE", TODAY, None, 179_999, home) == (None, "上周还算大跌、最新一次采到的排名已经回来了", WEEK)
+
+
 def test_each_listed_good_tells_what_its_own_rank_did():
     """在架逐款里只给人看的三件事(`Tide.facts`):第一次有排名的那一周、自己的排名跌没跌、从哪一周起大跌。不带退潮词的款也答
     (别处看不到它自己掉没掉)。跌没跌就是 `alone` 的那一句,三条都满足的另有一句;从哪一周起只有现在还算大跌的才写,别的款那一项

@@ -848,7 +848,7 @@ def _calendar_check(tide: season.Tide, as_of: date) -> tuple:
     if why := tide.lack():
         return ("季节日历", f"用不了:{why}", line, "不通过",
                 "季末的、按往年已经过季的候选都没按日历拦;在架的按季节日历那一条这一趟也没判;"
-                "排名大跌那一条不受影响。把日历放好再跑")
+                "排名大跌那一条照判,可是季节还没过的货没有日历护着,确认下架以前先看标题。把日历放好再跑")
     phases, old = tide.seasons(as_of), tide.dated(as_of)
     said = f"{len(tide.marks)} 个词:" + "、".join(f"{x} {len(phases[x])} 个" for x in (season.IN_SEASON, season.CLOSING, season.OUT, season.UNSURE)
                                               if x in phases)
@@ -975,7 +975,8 @@ def arrange(rows: list[dict], queued: dict, oos: dict, returns: dict, views: dic
     过季的原因(都不带的是 None)。`cal` = 带季节词(日历上的词)的款,季节日历那一条单独问一遍的结果(`season.Tide.ended`;
     不带的是 None),不管那一行写的是什么原因:只给摘要数数。
 
-    过季 = `season.Tide.judge` 两条规则命中一条:① 排名大跌:自己的排名大跌、同词的货过半也在同一阵大跌、掉出了本大类前一成、掉下来以后没有店卖出过(近 14 天卖出的本周先留,大跌满 14 天以后还卖出过的当普通货);
+    过季 = `season.Tide.judge` 两条规则命中一条:① 排名大跌:自己的排名大跌、同词的货过半也在同一阵大跌、掉出了本大类前一成、掉下来以后没有店卖出过(近 14 天卖出的本周先留,大跌满 14 天以后还卖出过的当普通货),
+    最新一次采到的排名也没有回来,按日历它那一季也不是还没过;
     ② 按季节日历:标题认得准是季节货,带的季节词按往年都已经过季,离下一季又能上还有一个季度以上,近 14 天和那一季过完以后都没有店卖出过,不在本大类前一成。
     流量不好 = 可卖满 60 天、近 180 天没有店卖出过(`listing_value.KEEP`),近 60 天浏览又不超过 `poor` 次。
     两份浏览量缺一份、或者报表里是空白的不判。

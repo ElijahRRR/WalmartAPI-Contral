@@ -60,7 +60,7 @@ logger = logging.getLogger("workflows.store_review")
 
 #: 每种短板先做什么
 FIRST = {
-    "突然没单": "最近几天一单都没有,照别的店的走势不该这样(见「走势」)。先看 KPI 看板里这几天的销售状态和有库存款数,再查承诺送达天数、后台有没有限制",
+    "突然没单": "最后一单以后一直没有新单,照别的店的走势不该这样(隔了多久见数据确认,只有几个小时的先等下一份日报)。先看 KPI 看板里这几天的销售状态和有库存款数,再查承诺送达天数、后台有没有限制",
     "停售过": "近 30 天整店停售过。先查清原因(商品违规、绩效、账号验证),避免再停",
     "没上满": "近 30 天平均在架不到有效目标的 85%。现在还空着的,本周补货按空位分给它;刚补满的,再看一个月",
     "名额被不可售的款占着": "商品上限把不可售的款也算在内。先删掉修不好的不可售款,才有地方补货",
@@ -112,6 +112,16 @@ def scope(cfg: dict, enabled, status: dict) -> tuple[dict, dict, dict]:
     return take, skip, stopped
 
 
+def _unticked(orders: list[tuple], enabled, as_of: date) -> dict[str, str]:
+    """输入:订单行(全部店铺的)+ 在营店 + 截止日 → 输出:{不在启用的店里、可是近 30 天还有单的店: 写进「没算的店」的原因}。
+
+    `scope` 只看在营店:一家店取消了「启用」就从报告里整个消失,它的货、它的单数都没人提(2026-12-31 实跑里碰到过)。
+    规划外的店停掉是有意的,不写。店名改过的也会在这里出现:这里只知道它不在启用的店里。
+    """
+    sold = Counter(s for s, _po in {(o[0], o[5]) for o in orders if (as_of - sr._day(o[3])).days <= 30})      # 一张单多行只算一次
+    return {s: f"不在启用的店里,近 30 天还有 {n:,} 单" for s, n in sorted(sold.items()) if s not in set(enabled) and not sv.is_excluded(s)}
+
+
 def _params(params: dict) -> tuple[dict, date, int, dict | None]:
     """输入:params → 输出:(窗口, 截止日, 浏览不超过几次算流量不好, 已派工清单;没给 = None)。"""
     unknown = set(params) - {"execute", "dry_run", "as_of", "out", "views", "held_csv"}
@@ -143,6 +153,7 @@ def run(params: dict) -> str:
         selling = {s for s in enabled if not kpi.off_sale(*status.get(s, ("", "")))}
         raw = sr.load(conn, sorted(stores), selling, win, now, stopped)
         listed = walmart_catalog.shelf(conn, [s for s in enabled if not sv.is_excluded(s)])      # 暂停的店也算(同 alloc_plan)
+    skipped.update(_unticked(raw["orders"], enabled, as_of))
 
     # ── 数据确认、产出表、补货方向 ────────────────────────────────────
     rows = sr.build(raw, as_of, now)
@@ -186,7 +197,7 @@ def run(params: dict) -> str:
     for r in live:
         r["mature"], r["returned"] = mature.get(r["asin"], (0, 0))
         r["qty"] = raw["qty"].get((r["store"], r["sku"]))                     # 此刻的沃尔玛库存;只给人看,不拿来判
-        r["ranked"] = raw["tide"].facts(r["asin"], as_of, r["last"])          # 它自己的排名史(`RANKED` 那三列);和判过季是同一份排名,也只给人看
+        r["ranked"] = raw["tide"].facts(r["asin"], as_of, r["last"], r["bsr"], r["cat"])      # 它自己的排名史(`RANKED` 那三列);和判过季是同一份排名,也只给人看
         if not sold_known:                                                    # 掉下来以后卖没卖过看不出来:后两列空着,同排名不够新的那一周
             r["ranked"] = (r["ranked"][0], "", None)
 
@@ -408,7 +419,7 @@ def _season_lines(live: list[dict], tide, as_of: date, sold_known: bool = True) 
         lines.append(f"  带退潮词或季节词、没算过季的在架款 {sum(spared.values()):,} 款:" + "、".join(f"{k} {n:,}" for k, n in spared.most_common()))
     plain = [r for r in live if not r.get("season") and not r.get("spared")]
     if plain:
-        stray = sum(tide.alone(r["asin"], as_of, r["last"]) is None for r in plain)
+        stray = sum(tide.alone(r["asin"], as_of, r["last"], r["bsr"], r["cat"]) is None for r in plain)
         lines.append(f"  对照:不带退潮词也不带季节词的在架款 {len(plain):,} 款里,{stray:,} 款({stray / len(plain):.1%})自己的排名也大跌、掉出了前一成、"
                      "掉下来以后没卖出过;带退潮词的常年货被错判的机会拿这个比例估")
     near = sorted(tide.near.items(), key=lambda x: (-x[1][1] / x[1][0], x[0]))[:SEASON_TERMS]

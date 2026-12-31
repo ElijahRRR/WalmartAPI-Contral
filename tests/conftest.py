@@ -97,8 +97,8 @@ def _the_season_calendar_is_never_the_real_one(monkeypatch, tmp_path):
     def _file():
         if not f.exists():
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text("搜索词,别的写法,单独出现不算、要再配一个词,往年旺季结束的那个周六,旺季一般几周\n"
-                         "zzyx qwib,,,2024-08-24 / 2025-08-23 / 2026-08-22,6\n", encoding="utf-8")
+            f.write_text("搜索词,别的写法,单独出现不算、要再配一个词,只拦候选、不拿它下架,往年旺季结束的那个周六,旺季一般几周\n"
+                         "zzyx qwib,,,,2024-08-24 / 2025-08-23 / 2026-08-22,6\n", encoding="utf-8")
         return f
 
     monkeypatch.setattr(paths, "season_calendar_file", _file)

@@ -754,7 +754,7 @@ def test_what_the_word_count_leaves_out_on_a_real_database(conn):
 def test_goods_taken_down_as_out_of_season_are_held_by_the_length_of_their_own_season(conn):
     """当过季下掉的款(事件账本里下架原因是「过季」),按一年一季拦到下一季开卖前 8 周:开始大跌那一周 + (52 − 守了几周 − 8) 周,
     最短一个季度、最长三个季度。旺季四到八周的货下掉 30 周以后还拦着,那时词早就不记得了。
-    排名史里读不出大跌的(季后才来的货)说不出下一季在什么时候:从下掉那一周起拦一个季度。"""
+    排名史里读不出大跌的(按日历下的货)说不出下一季在什么时候:从下掉那一周起拦一个季度。"""
     shots, down = _Shots(conn), W + dt.timedelta(days=1)                         # 都在 W 那一周的周二下的架
     goods = {"B0SEASG001": range(4, 10),       # 守了 6 周(W−9 ~ W−4),W−3 起大跌
              "B0SEASG002": range(4, 25),       # 守了 21 周:一季好几个月的货
@@ -830,40 +830,6 @@ def test_the_first_ranked_week_is_looked_up_over_the_whole_table(conn, monkeypat
     assert season._earliest(conn, asked, ago(-1)) == (want, ago(90))
     conn.execute("DELETE FROM catalog.rank_weekly")
     assert season._earliest(conn, asked, ago(-1)) == ({}, None)                 # 表是空的
-
-
-def test_the_week_a_good_was_first_collected_daily_is_not_its_first_ranked_week(conn, monkeypatch):
-    """`since` = 头一个采满 `STEADY` 天的周:当候选只采过一两天的那几周不算,那时候还没上架。和第一次有排名的那一周同一次读回来,
-    也只看站着的那一周以前的;一周都没采满的不出现。上架日期是调用方给的,原样带着。"""
-    ago = lambda n: W - dt.timedelta(weeks=n)      # noqa: E731
-    rows = {"B0SEASC001": {40: 1, 30: 2, 6: 3, 5: 7}, "B0SEASC002": {3: 7, 2: 1}, "B0SEASC003": {9: 2, 0: 2}, "B0SEASC004": {8: 1, -1: 7}}
-    conn.cursor().executemany("INSERT INTO catalog.rank_weekly(asin,week,rank,cat,days,family) VALUES (%s,%s,500,%s,%s,%s)",
-                              [(a, ago(n), HOME, days, a) for a, weeks in rows.items() for n, days in weeks.items()])
-    first, since = {"B0SEASC001": ago(40), "B0SEASC002": ago(3), "B0SEASC003": ago(9), "B0SEASC004": ago(8)}, {"B0SEASC001": ago(6), "B0SEASC002": ago(3)}
-    listed = {"B0SEASC001": ago(7), "B0SEASC002": None, "B0SEASNONE": ago(1), None: ago(1)}
-    for chunk in (season._CHUNK, 2):
-        monkeypatch.setattr(season, "_CHUNK", chunk)
-        tide = season.load(conn, DAY, {**dict.fromkeys(rows), **listed})
-        assert (tide.first, tide.since) == (first, since)
-        assert tide.listed == {"B0SEASC001": ago(7), "B0SEASNONE": ago(1)}
-    assert season.load(conn, DAY + dt.timedelta(days=7), rows.keys()).since == {**since, "B0SEASC004": ago(-1)}      # 过了一周才看得见的
-    plain = season.load(conn, DAY, list(rows))                               # 只给 ASIN 也行:没有上架日期
-    assert plain.since == since and plain.listed == {} and season.load(conn, DAY).since == {}
-
-
-def test_the_last_sale_counts_every_store_but_not_cancelled_orders(conn):
-    """候选近半年卖没卖过(季末照不照常上看它):哪家店卖的都算,取消的不算;日子按北京时间切,钉住的那天以后的单看不见。"""
-    at = lambda days, hour=12: dt.datetime.combine(DAY - dt.timedelta(days=days), dt.time(hour), CN)      # noqa: E731
-    ok = "Delivered"
-    orders = [("A", 200, 12, ok), ("A", 100, 12, ok), ("B", 180, 0, ok), ("C", 181, 23, ok), ("D", 5, 12, "Cancelled"), ("E", 0, 23, ok), ("E", 9, 12, ok),
-              ("F", -1, 0, ok)]
-    for i, (a, days, hour, status) in enumerate(orders):
-        conn.execute("INSERT INTO orders.order_lines(order_line_id,store,po_id,line_number,sku,asin,qty,sale_status,order_date,product_amount)"
-                     " VALUES (%s,%s,%s,'1','K',%s,1,%s,%s,20)", (f"SEASL{i}", f"S{i}", f"P{i}", f"B0SEASL00{a}", status, at(days, hour)))
-    day = lambda n: DAY - dt.timedelta(days=n)      # noqa: E731
-    asked = {f"B0SEASL00{a}" for a in "ABCDEFG"}
-    assert season._last_sold(conn, asked, DAY) == {"B0SEASL00A": day(100), "B0SEASL00B": day(180), "B0SEASL00E": DAY}
-    assert season._last_sold(conn, set(), DAY) == {}
 
 
 def test_listed_goods_carry_their_own_rank_history_on_a_real_database(conn):

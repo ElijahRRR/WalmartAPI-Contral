@@ -13,9 +13,9 @@
 **流量不好的判出来的全下,不管补不补得上**(所有者 2026-12-30 定):和过季一样只受一周的下架额度管(限额表「下架限制」× 7),
 额度不够的排到下周;没人看的先下,一样的下可卖得久的。腾出来的位置本周补不补得上,看摘要里「补货的三个数」和最后「UPC 池」那两行。
 **也先跑 season_sync**(把采集到的亚马逊排名按周收好,几分钟):没收到上一周或上上周的,「过季」这一类整类不判。
-**过季有三条规则**(`services/season`):排名大跌;退潮以后才来、按季节日历(那一季结束以后才来的季节货,所有者 2026-12-30 定)。
-季节日历是数据目录里的一份 CSV(`registry/paths.season_calendar_file`),没有它的时候候选不按日历拦,在架的后两条规则都不判,只判排名
-大跌的;数据确认和摘要「过季」那一段会写明。摘要那一段还写着日历上的词现在各在哪一段、「季后才来」逐款是什么结果。
+**过季有两条规则**(`services/season`):排名大跌;按季节日历(按往年那一季已经过完、标题又认得准的季节货,所有者 2026-12-31 定)。
+季节日历是数据目录里的一份 CSV(`registry/paths.season_calendar_file`),没有它的时候候选不按日历拦,在架的也只判排名
+大跌的;数据确认和摘要「过季」那一段会写明。摘要那一段还写着日历上的词现在各在哪一段、带季节词的在架款按日历逐款是什么结果。
 
 产出(缺省 <DATA_ROOT>/reports/store_review/,每次覆盖):
   数据确认.csv      每项检查的结果,和不通过会影响什么
@@ -175,10 +175,11 @@ def run(params: dict) -> str:
               **{a: f"{'、'.join(sorted(on))} 还挂着这一款" for a, on in listed.items()}}
     with db.pg_conn() as conn:
         conn.read_only = True
-        gated, dropped = [], {}                                               # 本来算高产货、被过季闸拦下的(过季的、快到季末的都在);没进手里的各是哪一步没过
+        gated, dropped = [], {}                                               # 本来算高产货、被过季闸拦下的(过季的、季末的都在);没进手里的各是哪一步没过
         ready = sr.stock(conn, stores, set(barred), raw["mine"], sr.refill(cells), as_of, raw["tide"], gated, dropped)
     have = Counter(x["store"] for x in ready if x["fit"] == sr.FITS)
-    fill = sr.arrange(live, queued, oos, bad, raw["views"], stores, opens, as_of, skip, poor, raw["tide"])
+    sold_known = sr.orders_ok(raw)                                            # 订单没同步 = 看不出最近卖没卖过:过季本周也不判
+    fill = sr.arrange(live, queued, oos, bad, raw["views"], stores, opens, as_of, skip, poor, raw["tide"] if sold_known else None)
     for s, o in opens.items():                                                # 手里的货只拿来说补不补得上(摘要、店铺诊断),下多少不看它
         o.update(have=have[s], fill=fill[s], short=max(fill[s] - have[s], 0))
     mature = {asin: (sold, back) for asin, sold, back in raw["returns"]}
@@ -186,6 +187,8 @@ def run(params: dict) -> str:
         r["mature"], r["returned"] = mature.get(r["asin"], (0, 0))
         r["qty"] = raw["qty"].get((r["store"], r["sku"]))                     # 此刻的沃尔玛库存;只给人看,不拿来判
         r["ranked"] = raw["tide"].facts(r["asin"], as_of, r["last"])          # 它自己的排名史(`RANKED` 那三列);和判过季是同一份排名,也只给人看
+        if not sold_known:                                                    # 掉下来以后卖没卖过看不出来:后两列空着,同排名不够新的那一周
+            r["ranked"] = (r["ranked"][0], "", None)
 
     # ── 每家店差在哪 ────────────────────────────────────────────────────
     metrics, avg = sr.measure(raw, rows, table, stores, as_of)
@@ -193,7 +196,7 @@ def run(params: dict) -> str:
     for s, m in metrics.items():
         m["before"] = before.get(s)
     diag = {s: lv.diagnose(m, avg) for s, m in metrics.items()}
-    lost_late = []                                                            # 卖过、不在架,可是过了季(快到季末)没列进找回清单的
+    lost_late = []                                                            # 卖过、不在架,可是过了季(或在季末)没列进找回清单的
     lost = sr.lost_items(raw, as_of, lost_late, ready, {**dropped, **barred})
     acts, by_store = Counter(r["act"] for r in live), defaultdict(Counter)
     for r in live:
@@ -214,7 +217,7 @@ def run(params: dict) -> str:
     if held is None:
         L.append("  · 没给 held_csv:派了工、还没上架的款没从空位里扣,也可能还算在手里的高产货里")
     L += ["", _company(metrics, avg)]
-    L += _season_lines(live, raw["tide"], as_of)
+    L += _season_lines(live, raw["tide"], as_of, sold_known)
     L += _traffic_lines(rows, raw, skip, poor, now)
     L.append(f"▍在架的其余款:卖过 {acts[lv.SOLD]:,},还在观察(可卖不满 {lv.MIN_SELL_DAYS} 天){acts[lv.WATCH]:,},保留 {acts[lv.KEEP]:,}")
     L += _refill_lines(test, way, table, live, opens)
@@ -247,13 +250,13 @@ def run(params: dict) -> str:
 
 
 def _lost_lines(lost: list[dict], late: int, soon: int = 0) -> list[str]:
-    """输入:找回清单 + 过了季没列进来的款数 + 快到季末没列进来的款数 → 输出:找回清单那一段:谁下的各多少、分配现在能重新上的有几款;
+    """输入:找回清单 + 过了季没列进来的款数 + 在季末没列进来的款数 → 输出:找回清单那一段:谁下的各多少、分配现在能重新上的有几款;
     停了的店里卖过的款另起一行数(它们不管还在不在架都列;其中还挂在那家店里、没被下架的有几款也数出来)。"""
     if not (lost or late or soon):
         return []
     ours, away = ([x for x in lost if (x["who"] == sr.STORE_OFF) == off] for off in (False, True))
     lines = ["", f"▍近 {sr.LOST_DAYS} 天卖过、现在不在架 {len(ours):,} 款(共卖过 ${sum(x['money'] for x in ours):,.0f};"
-             f"另有 {late:,} 款过了季{f'、{soon:,} 款{season.SOON}现在先不上' if soon else ''},没算进来):" + "、".join(f"{k} {n:,}" for k, n in Counter(x["who"] for x in ours).most_common())
+             f"另有 {late:,} 款过了季{f'、{soon:,} 款在{season.SOON}、现在先不上' if soon else ''},没算进来):" + "、".join(f"{k} {n:,}" for k, n in Counter(x["who"] for x in ours).most_common())
              + f";其中分配现在能重新上的 {sum(bool(x['again']) for x in ours):,} 款(和发牌同一道闸;其余的各卡在哪,见找回清单)"]
     if ended := sum(x["who"] == sr.ENDED for x in ours):
         lines.append(f"  「{sr.ENDED}」的 {ended:,} 款目录里还在、只是不可售,本系统的删除和停用记录里都没有:多半是卖出以后一两天被改了结束日期,"
@@ -336,17 +339,21 @@ def _later(live: list[dict], what: str) -> str:
 
 def _calendar_lines(tide, as_of: date, judged: bool = True) -> list[str]:
     """输入:排名与退潮词(带着季节日历)+ 截止日 + 在架的本周判不判过季 → 输出:季节日历里的词现在各在哪一段、哪天变,每一段先变的
-    在前,最多列 `SEASON_TERMS` 个;日历用不了的话是为什么、少做了什么。排名判不了的那一周只有候选那一半是真的,在架的写明不判。"""
+    在前,最多列 `SEASON_TERMS` 个;日历用不了的话是为什么、少做了什么。排名判不了的那一周只有候选那一半是真的,在架的写明不判。
+    已经过季的分两行写:在架的真会下的,和在架的不下的(只拦候选的词、又快能上的词);混在一起写,排在前面的几个恰好都是不下的。"""
     if why := tide.lack():
-        return [f"  季节日历用不了:{why}。带季节词的候选这一趟没按日历拦,在架的季后才来的两条规则也没判"]
+        return [f"  季节日历用不了:{why}。带季节词的候选这一趟没按日历拦,在架的也没按日历下"]
     phases, lines = tide.seasons(as_of), [f"  季节日历 {len(tide.marks)} 个词(日子都是按往年推的):"]
-    for phase, what, when in (
-            (season.CLOSING, f"带它们的候选现在不上(近 {season.UNSOLD} 天有店卖过的照常上)", "起算过季"),
-            (season.OUT, "候选不上(季后采到的排名在前一成的照常上);在架的"
-             + (f"里季后才开始天天采到排名、近 {season.UNSOLD} 天没卖过、又不在前一成的下掉" if judged else "本周不判"), "起放行"),
-            (season.IN_SEASON, "", "起不上"),
-            (season.UNSURE, "带它们的款不拦也不下", "")):
-        if xs := phases.get(phase):
+    over, wait = phases.get(season.OUT, []), "候选不上(季后采到的排名在前一成的照常上)"
+    stay = [(m, back) for m, back in over if judged and (m.soft or season.near(back, as_of))]
+    for phase, xs, what, when in (
+            (season.CLOSING, phases.get(season.CLOSING), "带它们的候选现在不上", "起算过季"),
+            (season.OUT, [x for x in over if x not in stay],
+             f"{wait};在架的" + ("里标题认得准、季后没卖出过、又不在前一成的下掉" if judged else "本周不判"), "起放行"),
+            (season.OUT, stay, f"{wait};在架的不拿它们下(不到一个季度又能上,或者日历里写着只拦候选)", "起放行"),
+            (season.IN_SEASON, phases.get(season.IN_SEASON), "", "起不上"),
+            (season.UNSURE, phases.get(season.UNSURE), "带它们的款不拦也不下", "")):
+        if xs:
             odd = f"(结束日不够 {season.YEARS} 年、各年差得太远,或者旺季周数填得不对)" if phase == season.UNSURE else ""
             lines.append(f"    {phase} {len(xs)} 个{odd}{f',{what}' if what else ''}:"
                          + "、".join(f"「{m.term}」" + (f"({day:%m-%d} {when})" if day else "") for m, day in xs[:SEASON_TERMS])
@@ -354,48 +361,34 @@ def _calendar_lines(tide, as_of: date, judged: bool = True) -> list[str]:
     return lines
 
 
-def _cover_line(tide, as_of: date) -> list[str]:
-    """输入:排名与退潮词(带着季节日历)+ 截止日 → 输出:已经过完的各季,结束的时候在架的货里天天采到排名的占多少
-    (`season.Tide.cover`):不够的那一季说不清谁是季后才来的,按日历一款都不下(「退潮以后才来」那一条按它自己的日子另算,不看这一行)。
-    占比往下取整:差一点到线的不会写成到了线。没有过完的季 = 空的。"""
-    ends = sorted({s.late for m in tide.marks for s in (m.phase(as_of),) if s.phase == season.OUT}, reverse=True)
-    if not ends:
-        return []
-    enough = lambda end: (tide.cover(end) or 0.0) >= season.ENOUGH      # noqa: E731
-    said = "、".join(f"{end:%m-%d} 结束的" + (f"那时候在架的不到 {season.MIN_GOODS} 款" if tide.cover(end) is None else f" {int(tide.cover(end) * 100 + 1e-9)}%")
-                    + ("" if enough(end) else "(不够)") for end in ends[:SEASON_TERMS])
-    rest = ends[SEASON_TERMS:]
-    return [f"    每一季结束的时候已经在架的货里,到那时候已经天天采到排名的占多少(不到 {season.ENOUGH:.0%} 的那一季说不清谁是季后才来的,{season.BY_CAL}那一条不下):{said}"
-            + (f";更早的 {len(rest)} 季里够的有 {sum(map(enough, rest))} 季" if rest else "")]
-
-
-def _came_late_line(live: list[dict]) -> list[str]:
-    """输入:处置完的在架行 → 输出:带季节词的在架款,「季后才来」那两条逐款的结果各多少(`arrange` 写的 `cal`),不管那一行写的是
-    什么原因:带退潮词的款写的是排名大跌那一条的原因,光看下面「没算过季」那一行会少数。一款带季节词的都没有 = 空的。
-    该下的 + 各原因 = 带季节词的款数;头五个原因是 0 也写。"""
+def _ended_line(live: list[dict]) -> list[str]:
+    """输入:处置完的在架行 → 输出:带季节词的在架款,季节日历那一条逐款的结果各多少(`arrange` 写的 `cal`),不管那一行写的是什么
+    原因:带退潮词的款写的是排名大跌那一条的原因,光看下面「没算过季」那一行会少数。一款带季节词的都没有 = 空的。
+    该下的 + 各原因 = 带季节词的款数;头六个原因是 0 也写。"""
     rows = [r for r in live if r.get("cal")]
     if not rows:
         return []
     off = [r for r in rows if isinstance(r["cal"], season.Off)]
-    by, why = Counter(r["cal"].rule for r in off), Counter(r["cal"] for r in rows if not isinstance(r["cal"], season.Off))
+    why = Counter(r["cal"] for r in rows if not isinstance(r["cal"], season.Off))
     mine = lambda r: r["hit"] == sr.SEASON and bool(r["season"].rule)      # noqa: E731
-    named = (season.RANKED_BEFORE, season.NO_COVER, season.NOT_HEAD, season.STILL_SEASON, season.SOLD_LATELY)
+    named = (season.STILL_SEASON, season.NOT_HEAD, season.NOT_SURE, season.SOLD_AFTER, season.STILL_TOP, season.NEXT_SOON)
     return [f"  带季节词的在架款 {len(rows):,} 款(其中 {sum(r['hit'] == sr.SEASON and not mine(r) for r in rows):,} 款按排名大跌判了过季),"
-            f"「季后才来」这一条逐款的结果,不管那一行写的是什么原因:该下的 {len(off):,} 款({season.BY_LATE} {by[season.BY_LATE]:,}、"
-            f"{season.BY_CAL} {by[season.BY_CAL]:,};其中 {sum(not mine(r) for r in off):,} 款别的原因已经在下);"
+            f"按季节日历逐款的结果,不管那一行写的是什么原因:该下的 {len(off):,} 款(其中 {sum(not mine(r) for r in off):,} 款已经按别的原因判了);按日历不下的:"
             + "、".join(f"{k} {why[k]:,}" for k in (*named, *(k for k, _n in why.most_common() if k not in named)))]
 
 
-def _season_lines(live: list[dict], tide, as_of: date) -> list[str]:
-    """输入:处置完的在架行 + 排名与退潮词 + 截止日 → 输出:过季的一共多少、带的是哪些词、本周下多少,有后两条规则判出来的就写三条各多少;
-    季节日历里的词现在各在哪一段(`_calendar_lines`,排名判不了的时候也写:上架闸不用排名)、过完的各季收得够不够(`_cover_line`)、
-    「季后才来」逐款的结果(`_came_late_line`);带退潮词或季节词、可是没算过季的各是什么原因;对照(两种词都不带的款里,自己那三条
+def _season_lines(live: list[dict], tide, as_of: date, sold_known: bool = True) -> list[str]:
+    """输入:处置完的在架行 + 排名与退潮词 + 截止日 + 看不看得出最近卖没卖过(`store_review.orders_ok`;看不出 = 本周不判)→ 输出:过季的一共多少、带的是哪些词、本周下多少,有按日历判出来的就写两条各多少;
+    季节日历里的词现在各在哪一段(`_calendar_lines`,排名判不了的时候也写:上架闸不用排名)、
+    带季节词的在架款按日历逐款的结果(`_ended_line`);带退潮词或季节词、可是没算过季的各是什么原因;对照(两种词都不带的款里,自己那三条
     碰巧都满足的占多少);哪些词快到线了(实际占比和保守估计都写:没过线的是保守估计,实际占比可能已经过半)。
     最后一句是排名周表从哪一周开始有(表里有数就写,本周判不判过季都写):在架逐款「第一次有排名的那一周」等于它的款,
     只是至少从那时起就有排名。"""
     start = [f"  排名周表最早的一周是 {tide.start}:在架逐款「{RANKED[0]}」写着这一周的款,是至少从那时起就有排名,不一定是那时才第一次有"] if tide.start else []
     if tide.gap(as_of):
         return [f"▍过季:本周不判({tide.gap(as_of)},先跑 season_sync)"] + _calendar_lines(tide, as_of, False) + start
+    if not sold_known:
+        return ["▍过季:本周不判(订单没同步,看不出最近和季后卖没卖过,先跑 order_sync)"] + _calendar_lines(tide, as_of, False) + start
     if not tide.tops:
         return [f"▍过季:本周判不了(排名收到 {tide.week:%m-%d} 那一周,可是各大类前一成的排名线算不出来,见数据确认)"] + _calendar_lines(tide, as_of, False) + start
     names = Counter(r["season"].name for r in live if r["hit"] == sr.SEASON)
@@ -407,9 +400,9 @@ def _season_lines(live: list[dict], tide, as_of: date) -> list[str]:
              else f"▍过季:没有({base})"]
     rules = Counter(r["season"].rule or season.BY_FALL for r in live if r["hit"] == sr.SEASON)
     if rules.keys() - {season.BY_FALL}:
-        lines.append("  怎么判出来的:" + "、".join(f"{k} {rules[k]:,} 款" for k in (season.BY_FALL, season.BY_LATE, season.BY_CAL) if rules[k])
-                     + "(后两条都对得上的记在前一条)")
-    lines += _calendar_lines(tide, as_of) + _cover_line(tide, as_of) + _came_late_line(live)
+        lines.append("  怎么判出来的:" + "、".join(f"{k} {rules[k]:,} 款" for k in (season.BY_FALL, season.BY_CAL) if rules[k])
+                     + "(两条都对得上的记在前一条)")
+    lines += _calendar_lines(tide, as_of) + _ended_line(live)
     spared = Counter(r["spared"] for r in live if r.get("spared"))
     if spared:
         lines.append(f"  带退潮词或季节词、没算过季的在架款 {sum(spared.values()):,} 款:" + "、".join(f"{k} {n:,}" for k, n in spared.most_common()))
@@ -491,8 +484,8 @@ def _refill_lines(test: lv.Check, way: dict, table, live: list[dict], opens: dic
 
 
 def _stock_lines(ready: list[dict], opens: dict, gated: int = 0, soon: int = 0) -> list[str]:
-    """输入:手里的高产货 + 各店空位与补货 + 被过季闸拦下的款数 + 快到季末先不上的款数 → 输出:要补多少、手里的高产货够不够、有多少分不出去。"""
-    late = [f"{gated:,} 款被过季闸拦下"] * bool(gated) + [f"{soon:,} 款{season.SOON}现在先不上"] * bool(soon)
+    """输入:手里的高产货 + 各店空位与补货 + 被过季闸拦下的款数 + 在季末先不上的款数 → 输出:要补多少、手里的高产货够不够、有多少分不出去。"""
+    late = [f"{gated:,} 款被过季闸拦下"] * bool(gated) + [f"{soon:,} 款在{season.SOON}、现在先不上"] * bool(soon)
     fit = Counter(x["fit"] for x in ready)
     lines = [f"▍手里的高产货 {len(ready):,} 款(过审、两周内采到过、还没上架;其中卖过的 {sum(x['sold'] > 0 for x in ready):,}):"
              + ("、".join(f"{why} {n:,}" for why, n in fit.most_common()) or "一款都没有")

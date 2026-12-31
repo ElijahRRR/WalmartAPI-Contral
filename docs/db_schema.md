@@ -228,8 +228,8 @@ CREATE TABLE catalog.season_terms (
     n integer NOT NULL, fell integer NOT NULL    -- 带这个词的款数(变体合并以后)、其中刚大跌的
 );
 -- 读写都在 services/season;读者是 store_review(过季)和候选池的硬闸(services/product_pool)。
--- rank_weekly 的两个索引别拿掉:主键 (asin, week) 管「这一款各周的排名」「这一款最早哪一周有排名」和「这一款哪一周起
--- 天天采到排名」(后两问在 season._earliest,每款从头读到头一个采满 3 天的那一周);(week) 管「那一周全部款」和「整张表最早的一周」。
+-- rank_weekly 的两个索引别拿掉:主键 (asin, week) 管「这一款各周的排名」和「这一款最早哪一周有排名」(后一问在
+-- season._earliest);(week) 管「那一周全部款」和「整张表最早的一周」。
 -- season_terms 的行不删:退过潮的词要记半年;改了判法的数字,用 `season_sync -p relearn=1` 整张重算
 -- (只调「过半」那条线 `MOST` 的话连重算都不用)。
 -- **加表后须 `python cli.py db_init`**。

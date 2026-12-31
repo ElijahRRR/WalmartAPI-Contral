@@ -65,7 +65,7 @@ def season_calendar_file() -> Path:
 
     每个搜索词往年旺季是哪几周结束的,过季的上架闸和按日历下架都按它推(`services/season.read_calendar`)。
     是数据不是代码:不进 git(仓库是公开的),和类目标准的参考表一样放在 <DATA_ROOT>/reference/ 下;
-    文件不在、读不出来都不报错,只是候选不按日历拦、在架的季后才来的两条不判,数据确认和摘要里会写明。
+    文件不在、读不出来都不报错,只是候选不按日历拦、在架的也不按日历下,数据确认和摘要里会写明。
     """
     return data_root() / "reference" / "season_calendar" / "season_calendar.csv"
 

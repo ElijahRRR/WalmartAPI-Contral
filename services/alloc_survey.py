@@ -303,7 +303,7 @@ def sales_window(as_of: str = "", days: int = 365) -> dict:
     """
     from datetime import datetime, timezone
     day = (as_of or "").strip() or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    datetime.strptime(day, "%Y-%m-%d")      # 格式不对就当场报错,别悄悄退回 now()
+    day = f"{datetime.strptime(day, '%Y-%m-%d'):%Y-%m-%d}"      # 格式不对就当场报错,别悄悄退回 now();没补零的补上
     return {"as_of": f"{day} 00:00:00+00", "days": days, "day": day}
 
 

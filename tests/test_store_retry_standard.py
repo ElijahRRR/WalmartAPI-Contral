@@ -314,6 +314,26 @@ def test_stale_stores_morning_dry_run_is_not_a_false_alarm(monkeypatch):
     assert store_absence.stale_stores(conn) == []
 
 
+def test_lagging_stores_ignores_a_single_store_rerun(monkeypatch):
+    """手动跑的只读分析:整轮水位 = 两家以上共用的那个。给缺席的那家补跑完,不许反过来说其他店过期;
+    可全船队太久没同步时,每一家都算过期。"""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    import services.stores as stores_svc
+    monkeypatch.setattr(stores_svc, "enabled_names", lambda: ["A", "B", "C"])
+
+    def lag(**hours):
+        whole = now - timedelta(hours=10)                    # 同一轮写的是同一个时刻
+        return store_absence.lagging_stores(_Conn([
+            (s, whole if h == 10 else now - timedelta(hours=h)) for s, h in hours.items()]), 36)
+    assert lag(A=10, B=10, C=34) == ["C"]                    # C 没跟上这一轮
+    assert lag(A=10, B=10, C=0) == []                        # 补跑完
+    old = now - timedelta(hours=40)
+    assert store_absence.lagging_stores(_Conn([("A", old), ("B", old), ("C", now)]), 36) == ["A", "B"]
+    assert store_absence.lagging_stores(_Conn([("A", old), ("B", old), ("C", old)]), 36) == ["A", "B", "C"]
+    assert lag(A=5) == [] and lag(A=40) == ["A"] and lag() == []       # 只有一家店、一家都没有
+
+
 def test_stale_or_note_normal_path_and_only_narrowing(monkeypatch):
     """避让侧取数口:正常路 = 真判据(stale_stores)+ 空提示语;
     带 only 时只报本范围内的缺席(范围外的店与本轮无关)。"""

@@ -124,6 +124,9 @@ SKU_REPLACED = "sku_replaced"
 # 字面量,白名单只有本文件。
 RETIRE_FEED_SUCCESS = f"{_FEED_KIND['RETIRE_ITEM']}_feed_success"
 DELETE_FEED_SUCCESS = f"{_FEED_KIND['DELETE_ITEM']}_feed_success"
+# 回执失败 = 那一次没删成 / 没停成(`services/store_review` 查「谁下架的」时要排除)
+RETIRE_FEED_FAILED = f"{_FEED_KIND['RETIRE_ITEM']}_feed_failed"
+DELETE_FEED_FAILED = f"{_FEED_KIND['DELETE_ITEM']}_feed_failed"
 
 # 合法事件码全集:上面的显式码 + 五类 feed 的 {kind}_feed_{success|failed} 回执。
 # record_many 只认这个集合——宁可提交时炸,不要账本里静默多出一支没人查的分叉。

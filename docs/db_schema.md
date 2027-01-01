@@ -198,6 +198,44 @@ CREATE TABLE catalog.item_report_rows (
 ```
 
 ```sql
+-- 每个在架款的浏览量(2026-12-24 所有者要求:流量不好的也下架)
+-- 沃尔玛 LISTING_QUALITY 报表,一份 = 那家店全部在架款到 day 那天为止 30 天的浏览量。traffic_sync 每周拿两份
+-- (往前 30 天的先要、再要最近一天的),接起来是近 60 天;新的两天拿齐以后,旧的才删掉。
+-- 只到一份的店:store_review 不判它的流量,有的那一份照样写进在架逐款(item_traffic.read 第三项说两份各是哪天的)。
+CREATE TABLE catalog.item_traffic (
+    store text NOT NULL, sku text NOT NULL, day date NOT NULL,   -- PK (store, day, sku)
+    views integer                            -- 空 = 报表里那一格是空白,**不当 0**
+);
+-- 读写都在 services/item_traffic;读者只有 store_review(「流量不好」那一类)。
+-- **加表后须 `python cli.py db_init`**。
+```
+
+```sql
+-- 每款每周的亚马逊排名(2026-12-29 所有者:过季不许靠写死的节日表,改成只看数据)
+-- season_sync 每周把 catalog.snapshots 里有货时采到的大类排名收成一款一行;只收过完了的整周(周一起,北京时间),
+-- 同一周重跑整份替换。只存事实:什么算大跌、什么算过季都在读的时候算,改判法不用重收。
+CREATE TABLE catalog.rank_weekly (
+    asin text NOT NULL, week date NOT NULL,  -- PK (asin, week);另有 (week) 索引
+    rank integer NOT NULL,                   -- 那一周的中位数(一天一个数)
+    cat text NOT NULL,                       -- 亚马逊大类;一周里换过的取天数多的那个
+    days smallint NOT NULL,                  -- 有排名的天数;在架款天天采,候选只采一次
+    family text NOT NULL                     -- 父 ASIN(没有的是自己):统计时同一个家族只算一款。只在库里用,永不外发
+);
+-- 每周统计的词:带这个词的货里多少款这一个季度刚大跌。过半的才算「退潮词」;到了线的一半的都记下来,
+-- 过没过线读的时候再判。词是程序自己统计的,没有人写的词表
+CREATE TABLE catalog.season_terms (
+    week date NOT NULL, term text NOT NULL,  -- PK (week, term);term = '' 那一行是那一周全部货的两个数
+    n integer NOT NULL, fell integer NOT NULL    -- 带这个词的款数(变体合并以后)、其中刚大跌的
+);
+-- 读写都在 services/season;读者是 store_review(过季)和候选池的硬闸(services/product_pool)。
+-- rank_weekly 的两个索引别拿掉:主键 (asin, week) 管「这一款各周的排名」和「这一款最早哪一周有排名」(后一问在
+-- season._earliest);(week) 管「那一周全部款」和「整张表最早的一周」。
+-- season_terms 的行不删:退过潮的词要记半年;改了判法的数字,用 `season_sync -p relearn=1` 整张重算
+-- (只调「过半」那条线 `MOST` 的话连重算都不用)。
+-- **加表后须 `python cli.py db_init`**。
+```
+
+```sql
 -- 产品来源登记簿(2026-08-07 所有者定稿):每个上架产品登记"出身"
 -- sku=asin 只对 amz 搬运品成立;跟卖/自建/1688 各有身份。谁上架谁登记,
 -- 自动化按出身路由(源数据缺失驱动的破坏动作必须限定 source_type;
@@ -1148,15 +1186,19 @@ ingestionError 一行,字段级报错聚合的燃料)、只读聚合视图 `ops.
 实证),而报表要等 15–45 分钟 —— requestId 不落库的话一次崩溃/超时就丢掉一份 30 天内
 本可复用的报表,下一轮又吃一次创建额度。
 
+`traffic_sync`(2026-12-24)取浏览量也走这张表,和 `item_id_sync` 同一个 `services/item_reports.fetch`。
+它一家店要两份,哪一天的写在 `note`(`snapshotDate=…`),接着等的时候只认同一天的;下一份隔一小时才建
+(按本店最近一次创建的时刻排,不分报表类型)。
+
 ```sql
 CREATE TABLE ops.report_requests (
     id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store            text NOT NULL,
-    report_type      text NOT NULL,      -- ITEM(别的报表类型将来也走这张表)
-    report_version   text NOT NULL,      -- v6
+    report_type      text NOT NULL,      -- ITEM / LISTING_QUALITY
+    report_version   text NOT NULL,      -- v6 / v1
     request_id       text,               -- 沃尔玛 requestId(POST 成功后回填)
     status           text NOT NULL,      -- pending / submitted / ready / applied / error
-    workflow         text NOT NULL,      -- item_id_sync
+    workflow         text NOT NULL,      -- item_id_sync / traffic_sync
     submitted_at timestamptz, ready_at timestamptz, downloaded_at timestamptz, applied_at timestamptz,
     rows_total integer, rows_matched integer, rows_filled integer,
     rows_overwritten integer,            -- 已有值 ≠ 报表 → 报表为准(所有者定稿 2026-09-07)

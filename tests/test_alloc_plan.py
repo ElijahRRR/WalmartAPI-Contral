@@ -241,6 +241,18 @@ def test_run_dry_run_writes_nothing_and_reports_the_funnel(monkeypatch, tmp_path
     assert (tmp_path / "alloc_分配方案.csv").exists()
 
 
+def test_a_season_gate_running_on_old_ranks_is_named(monkeypatch, tmp_path):
+    """过季闸没开、或者用的是旧排名,摘要里要有一行点名:静默的闸没人记得它关着。"""
+    monkeypatch.setattr(wf.report_csv.paths, "reports_dir", lambda: tmp_path)
+    pool = [_c(f"B0AAAA{i:04d}", f"brand{i}", 90.0 - i) for i in range(20)]
+    _wire(monkeypatch, pool, claimed=[])
+    assert "过季闸" not in wf.run({"batch": 10, "execute": False})
+    data = {"pool": [None] * 20, "sales": {}, "refund": {}, "risk": {}, "risk_err": None,
+            "season_err": "亚马逊排名只收到 12-07 那一周,新过季的货拦不住。先跑 season_sync"}
+    monkeypatch.setattr(wf.product_pool, "load", lambda conn, win: data)
+    assert "\n  ⚠ 过季闸:亚马逊排名只收到 12-07 那一周,新过季的货拦不住。先跑 season_sync\n" in wf.run({"batch": 10, "execute": False})
+
+
 def test_run_execute_lands_claims(monkeypatch, tmp_path):
     monkeypatch.setattr(wf.report_csv.paths, "reports_dir", lambda: tmp_path)
     pool = [_c(f"B0AAAA{i:04d}", f"brand{i}", 90.0 - i) for i in range(20)]
@@ -932,6 +944,19 @@ def test_from_csv_dry_run_lands_nothing_and_shows_what_would_land(monkeypatch, t
     assert "将落品牌 1 + 产品 1 条" in out and "品牌排他:acme→A" in out
 
 
+def test_from_csv_names_a_season_gate_running_on_old_ranks(monkeypatch, tmp_path):
+    """按清单落占用也过候选池的硬闸:亚马逊排名收得不够新的那一周,空跑和真跑的摘要都点名,
+    不然「全部通过现行硬闸」说得太满。排名够新的时候不提。"""
+    p, _seen = _wire_csv(monkeypatch, tmp_path)
+    assert "过季闸" not in wf.run({"from_csv": str(p), "execute": False})
+    load = wf.product_pool.load
+    monkeypatch.setattr(wf.product_pool, "load", lambda conn, win, asins=None: {
+        **load(conn, win, asins), "season_err": "亚马逊排名只收到 12-07 那一周,新过季的货拦不住。先跑 season_sync"})
+    warn = "⚠ 过季闸:亚马逊排名只收到 12-07 那一周,新过季的货拦不住。先跑 season_sync"
+    assert warn in wf.run({"from_csv": str(p), "execute": False})
+    assert wf.run({"from_csv": str(p), "execute": True}).endswith(warn)
+
+
 def test_from_csv_execute_lands_claims_and_records_events(monkeypatch, tmp_path):
     p, seen = _wire_csv(monkeypatch, tmp_path)
     out = wf.run({"from_csv": f"  {p}  ", "execute": True})
@@ -963,6 +988,17 @@ def test_from_csv_reports_every_problem_in_one_pass_with_reasons(monkeypatch, tm
     assert "B0PEND0001:未通过产品池/库存硬闸(未审核)" in msg
     assert "店铺不在分配范围:Z" in msg
     assert seen["claim"] == []
+
+
+def test_from_csv_names_every_row_that_missed_its_season_and_still_shows_the_rest():
+    """换季那天一份清单能有几百款一起被拦:原因相同的并成一行、一款不少,别的问题也看得见。"""
+    args, late = _fixed_args(), [f"B0GONE{i:04d}" for i in range(300)]
+    args.update(want={**args["want"], **dict.fromkeys(late, "A")}, online_now={"A": 10}, why=dict.fromkeys(late, "过季(带「pumpkin」的 40 款里 75% 的排名比近一个季度掉了 3 倍以上;这一类刚过季,先不上)"))
+    with pytest.raises(ValueError) as e:
+        wf._fixed_claims(**args)
+    lines = str(e.value).splitlines()
+    assert "2 处不通过" in lines[0] and "容量不足" in lines[2] and lines[1].endswith(":未通过产品池/库存硬闸(过季(带「pumpkin」的 40 款里 75% 的排名比近一个季度掉了 3 倍以上;这一类刚过季,先不上))")
+    assert all(a in lines[1] for a in late)
 
 
 def test_fixed_plan_csv_is_forgiving_about_layout_but_not_about_data(tmp_path):

@@ -91,81 +91,16 @@ def _one_store(store: dict, wait_min: int, poll_secs: int, probe: bool,
     """输入:店铺 + 等待参数 + 是否探针(+ 数据范围天数 + 是否作废在途行重建)
     → 输出:该店结果 dict(outcome ∈ applied/probe/quota/timeout/error)。
 
-    网络类异常**抛出**交店级补试;补试进来先查台账,已建的报表接着等,不二次创建。
+    台账、创建、等待、下载都在 `ir.fetch`(与 traffic_sync 共用);网络类异常**抛出**交店级补试。
     """
     name = store["name"]
     t0 = time.monotonic()
-    window = None
-    with db.pg_conn() as conn:
-        ir.expire_stale(conn, name)
-        row = ir.open_request(conn, name)
-        if row is not None and renew:
-            # 改了请求形状(如数据范围),在途的那份报表已没用:作废重建,不接着等
-            ir.mark_error(conn, row["id"], f"superseded: renew=1,原 requestId={row['request_id']}")
-            logger.info("店铺 %s 台账在途报表 %s(%s)按 renew=1 作废,重新创建",
-                        name, row["request_id"], row["status"])
-            row = None
-        if row is None:
-            window = ir.data_window(data_days)
-            row_id = ir.record_pending(conn, name, ir.REPORT_TYPE, ir.REPORT_VERSION,
-                                       WORKFLOW, note=f"dataStartTime={window[0]} "
-                                                      f"dataEndTime={window[1]}")
-            request_id, status, submitted_at = None, "pending", None
-        else:
-            row_id, request_id = row["id"], row["request_id"]
-            status, submitted_at = row["status"], row["submitted_at"]
-            logger.info("店铺 %s 台账有未落定报表 %s(%s),接着用,不重建",
-                        name, request_id, status)
-
-    if not request_id:
-        # 先落 pending 再调接口(CLAUDE.md 安全红线);POST 不自动重试
-        try:
-            data = reports.create_report_request(store, ir.REPORT_TYPE, ir.REPORT_VERSION,
-                                                 data_start=window[0], data_end=window[1])
-        except reports.ReportQuotaError as e:
-            # 沃尔玛 429,或本地桶已记过这小时那一枚:本轮结局,不抛、不补试
-            # (2026-09-07 生产实见:抛出去进串行补试,在创建桶里睡 3595 秒)
-            with db.pg_conn() as conn:
-                ir.mark_error(conn, row_id, f"quota: {e}")
-            return _result(name, "quota", note=str(e))
-        except reports.ReportRequestError as e:
-            with db.pg_conn() as conn:
-                ir.mark_error(conn, row_id, f"create: {e.status}: {e}")
-            if e.status is not None and 400 <= e.status < 500:
-                # 请求形状被拒(415/400…):确定性错误,重试只会再被拒一次
-                return _result(name, "error",
-                               note=f"创建被沃尔玛拒绝({e.status},请求形状问题,重试无用):{e}")
-            raise                       # 5xx / 网络未达:交串行补试
-        except Exception as e:
-            # 网络类异常上抛给串行补试;补试进来若 POST 其实已到沃尔玛(响应丢了),
-            # requestId 我们不知道 —— 本地桶已记一枚,补试会得到 quota 结局;
-            # 台账那行转 error,下一小时(或明天)重建一份
-            with db.pg_conn() as conn:
-                ir.mark_error(conn, row_id, f"create: {e.__class__.__name__}: {e}")
-            raise
-        request_id = str(data["requestId"])
-        with db.pg_conn() as conn:
-            ir.mark_submitted(conn, row_id, request_id)
-        status, submitted_at = "submitted", None
-        logger.info("店铺 %s ITEM 报表已提交 requestId=%s(数据范围 %s ~ %s)",
-                    name, request_id, window[0], window[1])
-
-    if status in ("pending", "submitted"):
-        state, polls = ir.wait_ready(store, request_id, wait_min=wait_min,
-                                     poll_secs=poll_secs)
-        if state == "ERROR":
-            with db.pg_conn() as conn:
-                ir.mark_error(conn, row_id, "walmart: requestStatus=ERROR")
-            return _result(name, "error", note="沃尔玛报表生成失败(ERROR),明天重建")
-        if state == "TIMEOUT":
-            return _result(name, "timeout",
-                           note=f"等 {wait_min} 分钟未就绪(轮询 {polls} 次),"
-                                f"requestId 留在台账,下轮接着等")
-        with db.pg_conn() as conn:
-            ir.mark_ready(conn, row_id)
-
-    url, _exp = reports.get_download_url(store, request_id)
-    blob = reports.download_report(url, store["proxy"])
+    window = ir.data_window(data_days)
+    got = ir.fetch(store, WORKFLOW, window=window, note=f"dataStartTime={window[0]} dataEndTime={window[1]}",
+                   wait_min=wait_min, poll_secs=poll_secs, renew=renew)
+    if got["outcome"] != "ready":
+        return _result(name, got["outcome"], note=got["note"])
+    row_id, request_id, blob = got["row_id"], got["request_id"], got["blob"]
     blob_info = None
     if probe:
         # 探针原件留存 + 体检:「报表只有 1 行」要拿原件才分得清是沃尔玛只给了 1 行
@@ -203,12 +138,12 @@ def _one_store(store: dict, wait_min: int, poll_secs: int, probe: bool,
             walmart_catalog.set_item_ids(conn, name, updates)
             # 报表行整店落库:catalog_sync 的报表兜底(在线品不许因分页漏掉)读它
             walmart_catalog.replace_report_rows(conn, name, request_id,
-                                                ir.report_rows(rows, mapping), submitted_at)
+                                                ir.report_rows(rows, mapping), got["submitted_at"])
             ir.mark_applied(conn, row_id, counters, note=drift)
             outcome = "applied"
     res = _result(name, outcome, counters=counters, note=drift,
                   elapsed_min=(time.monotonic() - t0) / 60, request_id=request_id,
-                  window=window)
+                  window=window if got["created"] else None)
     if probe:
         res["blob"] = blob_info
         res["header"] = header

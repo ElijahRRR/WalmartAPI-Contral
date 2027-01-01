@@ -33,7 +33,9 @@ class _Cur:
         self._r = []
 
     def execute(self, sql, args=None):
-        if "FROM catalog.products p" in sql:
+        if "browse_node_chain" in sql:          # 可能是季节款的那几款
+            self._r = []
+        elif "FROM catalog.products p" in sql:
             self._r = POOL
         elif "min(order_date)" in sql:          # 全历史(不进打分,只给报告)
             self._r = [("B0AAAA0001", 900, 8100.0, "2024-03-01", "2026-08-10")]
@@ -57,6 +59,9 @@ class _Cur:
     def fetchall(self):
         return self._r
 
+    def __iter__(self):
+        return iter(self._r)
+
     def __enter__(self):
         return self
 
@@ -69,7 +74,7 @@ class _Conn:
         self._cur = cur
         self.rolled_back = False
 
-    def cursor(self):
+    def cursor(self, name=None):
         return self._cur
 
     def rollback(self):
@@ -125,6 +130,12 @@ def test_low_coverage_signal_is_called_out(monkeypatch, tmp_path):
     for ln in out.splitlines():
         if "%" in ln and ("评分" in ln or "配送" in ln or "销量" in ln):
             assert "150" not in ln
+
+
+def test_a_season_gate_that_never_got_ranks_is_named(monkeypatch, tmp_path):
+    """一周排名都没收过的时候过季闸不拦:体检报告里要点名,不能悄悄开着。"""
+    _wire(monkeypatch, tmp_path)
+    assert "\n  ⚠ 过季闸:亚马逊排名一周都没收过,新过季的货拦不住。先跑 season_sync" in wf.run({})
 
 
 def test_risk_view_failure_degrades_instead_of_crashing(monkeypatch, tmp_path):

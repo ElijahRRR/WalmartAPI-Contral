@@ -6,10 +6,11 @@
 """
 
 import contextlib
+import datetime as dt
 
 import pytest
 
-from services import product_pool
+from services import product_pool, season
 from workflows import alloc_plan as wf
 
 #: 一行池行 = product_pool._SQL_POOL 的 13 列(顺序必须逐字对齐)。
@@ -144,17 +145,83 @@ class _SqlCur:
     def fetchall(self): return []
 
 
+class _TideCur(_SqlCur):
+    """候选池四款(一款库存不足);上一周带 pumpkin 的货过半大跌,三款的标题里有这个词,其中一款还排在本大类前一成。"""
+    week = dt.date(2026, 12, 14)
+    terms = [("", week, 4000, 160), ("pumpkin", week, 40, 30)]
+    series, gone, tops = [], [], [("Home & Kitchen", 500)]
+
+    def fetchall(self):
+        sql, args = self.calls[-1]
+        if sql.startswith(product_pool._SQL_POOL):
+            return [_raw(a, "acme") for a in ("B0AAAA0001", "B0BBBB0002", "B0CCCC0003")] + [_raw("B0DDDD0004", "acme", stock=2)]
+        if sql.startswith(product_pool._SQL_TITLES):
+            return [("B0AAAA0001", "Pumpkin Mug", None), ("B0BBBB0002", "Coffee Mug", None), ("B0CCCC0003", "Pumpkin Bowl", None),
+                    ("B0DDDD0004", "Pumpkin Plate", None)]
+        ranks = {"B0AAAA0001": "#9,000 in Home & Kitchen", "B0CCCC0003": "#400 in Home & Kitchen", "B0DDDD0004": "#9,000 in Home & Kitchen"}
+        return {season._SQL_TERMS: self.terms, season._SQL_TOPS: self.tops, season._SQL_SERIES: self.series,
+                season._SQL_GONE: self.gone,
+                season._SQL_LATEST: [(a, ranks[a], self.week + dt.timedelta(days=9)) for a in (args or {}).get("asins", ()) if a in ranks]}.get(sql, [])
+
+    def __iter__(self): return iter(self.fetchall())
+
+
+def _pool_conn(cur):
+    return type("C", (), {"cursor": lambda self, name=None: cur, "rollback": lambda self: None})()
+
+
 def test_pool_load_filters_in_sql_only_when_asins_are_named():
-    cur = _SqlCur()
-    conn = type("C", (), {"cursor": lambda self: cur, "rollback": lambda self: None})()
-    win = {"as_of": "2026-09-17", "days": 365}
+    cur = _TideCur()
+    conn, win = _pool_conn(cur), {"as_of": "2026-12-24", "days": 365}
     product_pool.load(conn, win)
-    sql, args = cur.calls[0]
-    assert sql == product_pool._SQL_POOL and args is None     # 缺省路径逐字不变
-    product_pool.load(conn, win, asins=["B0AAAA0001", "B0BBBB0002"])
-    sql, args = cur.calls[4]
-    assert sql.endswith(product_pool._POOL_ASIN_FILTER)
-    assert "ANY(%(asins)s)" in sql and args == {"asins": ["B0AAAA0001", "B0BBBB0002"]}
+    assert cur.calls[0] == (product_pool._SQL_POOL, None)     # 缺省路径逐字不变
+    assert (product_pool._SQL_TITLES, None) in cur.calls
+    asins = ["B0AAAA0001", "B0BBBB0002"]
+    cur.calls.clear()
+    product_pool.load(conn, win, asins=asins)
+    named = [(sql, args) for sql, args in cur.calls if sql.startswith((product_pool._SQL_POOL, product_pool._SQL_TITLES))]
+    assert len(named) == 2                                    # 池口、标题两条都只看点名的
+    for sql, args in named:
+        assert sql.endswith(product_pool._POOL_ASIN_FILTER) and "ANY(%(asins)s)" in sql and args["asins"] == asins
+
+
+def test_goods_whose_season_just_ended_are_gated(monkeypatch, tmp_path):
+    """同词的货刚退潮的款不打分、不分配,原因写清是哪个词、多少款里多少掉了;不带那个词的、还排在本大类前一成的照常。
+    开始退潮一个季度以后,只拦自己的排名也大跌了的。排名收旧了的时候照旧用记得的词拦,另回传一句缺在哪;
+    一周都没收过的时候这道闸不拦,也回传一句:分配的摘要要点名(闸关着不能没人知道)。季节日历也没有的时候连标题都不读。"""
+    cur, why = _TideCur(), {}
+    conn = _pool_conn(cur)
+    data = product_pool.load(conn, {"as_of": "2026-12-24 00:00:00+00", "days": 365})
+    scored, gated = product_pool.score_all(data, gated_by_asin=why)
+    assert [c["asin"] for c in scored] == ["B0BBBB0002", "B0CCCC0003"] and gated == {"过季": 1, "库存不足": 1}
+    assert why["B0AAAA0001"] == "过季(带「pumpkin」的 40 款里 75% 的排名比近一个季度掉了 3 倍以上;这一类刚过季,先不上)"
+    assert why["B0DDDD0004"].startswith("库存不足")
+    assert set(data["season"]) == {"B0AAAA0001", "B0DDDD0004"} and data["season_err"] is None
+    cur.tops = []                                                                 # 那一周采集停过,一条前一成的排名线都算不出来
+    blind = product_pool.load(conn, {"as_of": "2026-12-24 00:00:00+00", "days": 365})
+    assert set(blind["season"]) == {"B0AAAA0001", "B0CCCC0003", "B0DDDD0004"}     # 排在 #400 的也拦了:得让人看见
+    assert blind["season_err"] == ("排名收到 12-14 那一周,可是没有哪个大类常采的货够 30 款,前一成的排名线算不出来:"
+                                   "带退潮词的候选(标题一看就是下一季的除外)排名再好也先不上。先查采集和 season_sync 的摘要")
+    cur.tops = [("Home & Kitchen", 500)]
+    later = {"as_of": "2027-04-05 00:00:00+00", "days": 365}                      # 16 周以后:光凭词不拦
+    stale = product_pool.load(conn, later)
+    assert stale["season"] == {} and stale["season_err"] == "亚马逊排名只收到 12-14 那一周,新过季的货拦不住。先跑 season_sync"
+    cur.series = [("B0AAAA0001", cur.week - dt.timedelta(weeks=n), 1000, "Home & Kitchen") for n in (5, 4, 3, 2)]
+    assert product_pool.load(conn, later)["season"] == {
+        "B0AAAA0001": "过季(带「pumpkin」的 40 款里 75% 的排名比近一个季度掉了 3 倍以上;这一款自己也掉了,先不上)"}
+    cur.terms = [("", cur.week, 4000, 160)]                                          # 词不记得了,可是 B0BBBB0002 是当过季下掉的
+    cur.gone = [("B0BBBB0002", cur.week + dt.timedelta(days=2))]
+    cur.series = [("B0BBBB0002", cur.week - dt.timedelta(weeks=n), 9000 if n < 3 else 1000, "Home & Kitchen") for n in (6, 5, 4, 3, 2, 1)]
+    assert product_pool.load(conn, {"as_of": "2026-12-24", "days": 365})["season"] == {
+        "B0BBBB0002": "过季(当过季下掉的,还没到它下一季开卖前 8 周,先不上)"}
+    cur.terms, cur.gone, cur.series = [], [], []
+    never = product_pool.load(conn, {"as_of": "2026-12-24", "days": 365})
+    assert never["season"] == {} and never["season_err"] == "亚马逊排名一周都没收过,新过季的货拦不住。先跑 season_sync"
+    monkeypatch.setattr(season.paths, "season_calendar_file", lambda: tmp_path / "none.csv")
+    cur.calls.clear()
+    bare = product_pool.load(conn, {"as_of": "2026-12-24", "days": 365})
+    assert bare["season"] == {} and bare["season_err"].startswith(never["season_err"] + ";季节日历用不了(")
+    assert not any(sql.startswith(product_pool._SQL_TITLES) for sql, _args in cur.calls)
 
 
 def test_score_all_reports_each_gated_asin_when_asked():
@@ -300,6 +367,15 @@ def test_sheet_mode_dry_run_writes_the_csv_but_neither_claims_nor_the_sheet(
     body = open(tmp_path / "alloc_点名分配.csv", encoding="utf-8-sig").read().splitlines()
     assert body[0].split(",")[:3] == ["表行号", "店铺", "ASIN"] and len(body) == 2
     assert body[1].startswith("2,B,B0FREE0001,acme,")
+
+
+def test_sheet_mode_names_a_season_gate_running_on_old_ranks(monkeypatch, tmp_path):
+    _wire(monkeypatch, tmp_path, rows=[_row(2, "B0FREE0001")], raw=[_raw("B0FREE0001", "acme")])
+    assert "过季闸" not in wf.run({"from_sheet": "1", "execute": False})
+    load = wf.product_pool.load
+    monkeypatch.setattr(wf.product_pool, "load", lambda conn, win, asins=None: {
+        **load(conn, win, asins), "season_err": "亚马逊排名一周都没收过,新过季的货拦不住。先跑 season_sync"})
+    assert "\n  ⚠ 过季闸:亚马逊排名一周都没收过,新过季的货拦不住。先跑 season_sync\n" in wf.run({"from_sheet": "1", "execute": False})
 
 
 def test_sheet_mode_has_no_cutoff_by_default_and_only_adds_one_on_request(

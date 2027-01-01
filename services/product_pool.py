@@ -7,11 +7,16 @@
 
 **只取数与打分,不做业务判断**:占用怎么排除、批量怎么切、分给谁,
 全在调用方(见三条铁律第二条的同理:这里越界就会出现两套分配口径)。
+
+**过季的在硬闸这一步就拦下**(2026-12-24;12-29 起看亚马逊排名,12-30 起也看季节日历):过了季、到了季末,现在先不上的款
+(`season.held_back`)不打分、不分配。每周下架计划按同一套数据把过季的下掉(`store_review`),这里不拦的话,
+刚腾出来的位置又分给它们。**拦的是选货这一步**:已经派了工、还没上架的不追回。
 """
 
 import logging
+from datetime import date
 
-from services import amz_source, product_score as ps
+from services import amz_source, product_score as ps, season
 
 logger = logging.getLogger("services.product_pool")
 
@@ -52,6 +57,12 @@ WHERE p.marketplace = 'US'
 # 拉回来再过滤则每次点名都付一遍全库分配的取数成本。追加在 WHERE 末尾,
 # 缺省路径(asins=None)的 SQL 逐字不变 —— 体检与全库分配看到的池子还是同一个。
 _POOL_ASIN_FILTER = "  AND p.asin = ANY(%(asins)s)\n"
+
+# 过审款的标题与类目链:过季的「词」从它来。另开一条,不往 _SQL_POOL 里加列
+_SQL_TITLES = """
+SELECT p.asin, p.title, p.browse_node_chain FROM catalog.products p
+WHERE p.marketplace = 'US' AND p.audit_status = 'approved' AND btrim(coalesce(p.title, '')) <> ''
+"""
 
 # 窗口内销量与销售额:**按 asin 聚合**(A1.5 补的列,99.2% 行有值)。
 # asin IS NULL 的行进不了这个维度 —— 它们只在店×SKU 维度起作用。
@@ -112,7 +123,11 @@ WHERE delete_times > 0 OR unexplained_missing OR audit_reject_times > 0
 
 
 def load(conn, win: dict, asins: list | None = None) -> dict:
-    """输入:连接 + 销量窗口(+ 点名 ASIN 白名单)→ 输出:{pool, sales, gross, refund, risk, risk_err}。
+    """输入:连接 + 销量窗口(+ 点名 ASIN 白名单)→ 输出:{pool, season, season_err, sales, gross, refund, risk, risk_err}。
+
+    `season` = {ASIN: 为什么现在先不上},按窗口右端那天判(`_late`);`season_err` = 这道闸拦得不对的话是哪里不对
+    (`season.Tide.gate`,整句;None = 没毛病)。排名不够新的时候闸照旧用记得的退潮词拦,只是那以后才过季的货拦不住;
+    一条前一成的排名线都算不出来的时候,排名再好的候选也拦着;季节日历用不了的时候,带季节词的候选没按日历拦:都**必须让人看见**。
 
     `product_risk` 读不到只降级(黑历史罚分全为 0)并把错误回传 —— 视图缺了
     不该拖垮整条分配链,但**必须让人看见**,否则"这批怎么没人扣分"查不出来。
@@ -128,6 +143,7 @@ def load(conn, win: dict, asins: list | None = None) -> dict:
         else:
             cur.execute(_SQL_POOL + _POOL_ASIN_FILTER, {"asins": list(asins)})
         pool = cur.fetchall()
+        late, season_err = _late(conn, date.fromisoformat(win["as_of"][:10]), asins)
         cur.execute(_SQL_SALES, win)
         rows = cur.fetchall()
         sales = {a: int(u) for a, u, _g in rows}
@@ -144,8 +160,25 @@ def load(conn, win: dict, asins: list | None = None) -> dict:
             risk, risk_err = {}, str(e).strip().splitlines()[0]
         else:
             risk_err = None
-    return {"pool": pool, "sales": sales, "gross": gross, "refund": refund,
+    return {"pool": pool, "season": late, "season_err": season_err, "sales": sales, "gross": gross, "refund": refund,
             "risk": risk, "risk_err": risk_err}
+
+
+def _late(conn, today: date, asins: list | None) -> tuple[dict[str, str], str | None]:
+    """输入:连接 + 今天 + 点名 ASIN 白名单 → 输出:({ASIN: 硬闸原因}, 这道闸拦得不对的话是哪里不对):过了季、到了季末,现在先不上的过审款。
+
+    标题逐款过一遍退潮词和季节日历(`season.Tide.term`、`season.Tide.closed`,都先粗筛),只把带退潮词的、当过季下掉过的、日历要拦的
+    那些交给 `season.held_back`。原因括号前面是归类名:过季,或者季末(这一季还没过完的不叫过季,`season.Off.label`)。
+    """
+    tide = season.load(conn, today)
+    if not (tide.terms or tide.gone or tide.marks):
+        return {}, tide.gate(today)
+    with conn.cursor(name="pool_titles") as cur:
+        cur.execute(_SQL_TITLES + ("" if asins is None else _POOL_ASIN_FILTER), None if asins is None else {"asins": list(asins)})
+        maybe = {a: (title, chain) for a, title, chain in cur
+                 if a in tide.gone or tide.term(title, chain) or tide.closed(title, today)}
+    late = season.held_back(conn, tide, today, maybe)
+    return {a: f"{off.label}({off.kind},先不上)" for a, off in late.items()}, tide.gate(today)
 
 
 def lifetime_sales(conn) -> dict:
@@ -189,7 +222,7 @@ def score_all(data: dict, gated_by_asin: dict | None = None) -> tuple[list, dict
         row = {"price": float(price) if price is not None else None,
                "shipping": float(shipping) if shipping is not None else None,
                "stock": stock, "stock_state": stock_state}
-        why = ps.gate(row, amz_source.MIN_INVENTORY, amz_source.IN_STOCK_QTY)
+        why = ps.gate(row, amz_source.MIN_INVENTORY, amz_source.IN_STOCK_QTY) or data.get("season", {}).get(asin)
         if why:
             k = why.split("(")[0]
             gated[k] = gated.get(k, 0) + 1

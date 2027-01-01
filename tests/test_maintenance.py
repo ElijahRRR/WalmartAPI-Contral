@@ -3155,8 +3155,8 @@ def test_terminated_stores_reads_the_latest_kpi_row_only():
             self.sql = sql
 
         def fetchall(self):
-            return [("A", "TERMINATED"), ("B", "terminated "), ("C", "SUSPENDED"),
-                    ("D", ""), ("E", None), ("F", "ACTIVE")]
+            return [("A", "TERMINATED", "ACTIVE"), ("B", "terminated ", None), ("C", "SUSPENDED", ""),
+                    ("D", "", "ACTIVE"), ("E", None, "INACTIVE"), ("F", "ACTIVE", "ACTIVE")]
 
     c = _C()
     assert kpi.terminated_stores(c) == {"A", "B"}

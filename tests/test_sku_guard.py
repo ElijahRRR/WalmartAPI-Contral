@@ -100,7 +100,6 @@ _REGISTRY_SQL_OK: dict[str, tuple[str, str]] = {
         "permanent", "PR-0a-2:mode=online 的第二条腿(走 listing_sources_key_idx)"),
     "workflows/product_refresh.py": (
         "permanent", "PR-0a-2:推采集目标取身份键"),
-    "workflows/alloc_plan.py": ("permanent", "PR-0a-2:「已在架」集合"),
     "workflows/alloc_products.py": ("permanent", "PR-0a-2:「已在架」集合"),
     "workflows/alloc_push.py": ("permanent", "PR-0a-2:「已在架」集合"),
     "workflows/problem_scan.py": (

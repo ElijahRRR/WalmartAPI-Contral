@@ -9,7 +9,7 @@
 python cli.py <workflow> [-p key=value ...] [--dry-run]
 ```
 
-- **88 条工作流**,覆盖订单、产品数据、审核、上架、维护清理、风控黑名单、
+- **91 条工作流**,覆盖订单、产品数据、审核、上架、维护清理、风控黑名单、
   类目映射、店铺分配、KPI 日报八个业务域;
 - **13 条自动任务**在生产运行(电脑 launchd 4 条高频 + 智能体定时任务 9 条每日/每周);
 - **PostgreSQL 17** 单库五 schema(56 表 / 14 视图)为唯一权威状态;
@@ -464,7 +464,10 @@ UPC 标已用;`failed`(4xx 拒)→ 理由回填、UPC 回收;`unknown` → K=Unk
 | `alloc_audit` | | 动工前的存量审计 + 数据探针(只读) |
 | `alloc_products` | | 产品分体检 |
 | `alloc_stores` | | 店铺经营水平体检 |
-| `alloc_plan` | 危 | 产品分配方案。`-p from_sheet=1` 点名分配(产品分配表);`-p from_csv=<店铺,ASIN 清单>` 定向清单只落占用、不写上架表(先 `--dry-run`;不过闸一次报全、整批拒绝);`-p pool_csv=<ASIN 清单> -p quota_csv=<店铺,配额>` 限定池 + 覆盖配额,**只出预览**(标准选品流程用) |
+| `store_review` | | 每周一次:确认数据 → 诊断每家店差在哪 → 挑出该下的货(断货、高退货、过季、流量不好)→ 数手里的高产货 → 出下架计划(`retire_plan.csv`)和补货方向。只读,口径与阈值见 `docs/store_review.md` |
+| `traffic_sync` | | 每周一次、在 `store_review` 之前跑:向沃尔玛要每个在架款近 60 天的浏览量(LISTING_QUALITY 报表,每店两份),写 `catalog.item_traffic`。约 1 小时 45 分钟,大半在等每店每小时一份的创建额度;第一次先 `-p store=X` 拿一家店试 |
+| `season_sync` | | 每周一次、在 `store_review` 之前跑:把采集到的亚马逊排名收成每款每周一行(`catalog.rank_weekly`),再统计哪些词的货在集体下滑(`catalog.season_terms`),`store_review` 和候选池判「过季」用。只读采集、不调沃尔玛,平常几分钟;第一次要把以前的周都收一遍,可以 `-p weeks=8` 分几次(分几次收的,每次的摘要只列那一次收的周,收完跑一次 `-p relearn=1` 把全部周列在一起)。改了 `services/season` 里的数字以后也是 `-p relearn=1` 重算 |
+| `alloc_plan` | 危 | 产品分配方案。`-p from_sheet=1` 点名分配(产品分配表);`-p from_csv=<店铺,ASIN 清单>` 定向清单只落占用、不写上架表(先 `--dry-run`;不过闸一次报全、整批拒绝);`-p pool_csv=<ASIN 清单> -p quota_csv=<店铺,配额>` 限定池 + 覆盖配额,**只出预览**(标准选品流程用),再加 `-p yield_csv=<货位产出表.csv>` 高产货先占位置 |
 | `alloc_push` | 危 | 已落占用 → 追加进飞书上架表 A/B 两列(分配链与上架链的接口) |
 | `alloc_backfill` | 危 一 | 存量在线商品 → 占用台账 |
 | `claim_audit` | | 占用台账对账:已落的占用现在还站得住吗 |

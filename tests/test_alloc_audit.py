@@ -839,6 +839,7 @@ def test_sales_window_is_pinned_to_a_day_not_to_now():
     w = sv.sales_window("2026-08-15", 365)
     assert w == {"as_of": "2026-08-15 00:00:00+00", "days": 365,
                  "day": "2026-08-15"}
+    assert sv.sales_window("2026-8-5", 365)["day"] == "2026-08-05"      # 没补零的,下游按前 10 个字符取日期会错
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     assert sv.sales_window("", 30)["day"] == today
     assert sv.sales_window(None or "", 30)["days"] == 30

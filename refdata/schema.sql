@@ -176,6 +176,46 @@ CREATE TABLE IF NOT EXISTS catalog.item_report_rows (
     PRIMARY KEY (store, sku)
 );
 
+-- ── 每个在架款的浏览量(2026-12-24 所有者要求:流量不好的也下架)────────────────
+-- 来自沃尔玛 LISTING_QUALITY 报表:一份 = 那家店全部在架款到 day 那天为止 30 天的浏览量。
+-- traffic_sync 每周拿两份(最近一天、往前 30 天),接起来是近 60 天;新的两天拿齐以后,旧的才删掉。
+-- views 空 = 报表里那一格是空白,不知道,**不当 0**。读者只有 store_review(「流量不好」那一类)。
+CREATE TABLE IF NOT EXISTS catalog.item_traffic (
+    store  text NOT NULL,
+    sku    text NOT NULL,
+    day    date NOT NULL,
+    views  integer,
+    PRIMARY KEY (store, day, sku)
+);
+
+-- ── 每款每周的亚马逊排名(2026-12-29 所有者:过季不许靠写死的节日表)──────────────
+-- season_sync 每周把 catalog.snapshots 里有货时采到的大类排名收成一款一行;只收过完了的整周(周一起,北京时间),
+-- 同一周重跑整份替换。**只存事实**:什么算大跌、什么算过季都在读的时候算(services/season),改判法不用重收。
+-- family = 父 ASIN(没有的是自己),统计退潮词时同一个家族只算一款;只在库里用,永不外发。
+-- 读写都在 services/season;读者是 store_review(过季)和候选池的硬闸。
+CREATE TABLE IF NOT EXISTS catalog.rank_weekly (
+    asin    text NOT NULL,
+    week    date NOT NULL,
+    rank    integer NOT NULL,       -- 那一周的中位数(一天一个数)
+    cat     text NOT NULL,          -- 亚马逊大类;一周里换过的取天数多的那个
+    days    smallint NOT NULL,      -- 有排名的天数;在架款天天采,候选只采一次
+    family  text NOT NULL,
+    PRIMARY KEY (asin, week)
+);
+CREATE INDEX IF NOT EXISTS rank_weekly_week_idx ON catalog.rank_weekly (week);
+
+-- 每周统计的词:带这个词的货 n 款(变体合并以后),其中 fell 款这一个季度刚大跌。过半的才算「退潮词」,到了线的一半的
+-- 都记下来(报告里说得出哪些词还没过半),过没过线读的时候再判(services/season._tide)。词是标题里的词、相邻两个词、
+-- `node:<亚马逊类目 ID>`,程序自己统计,没有人写的词表。term = '' 那一行是那一周全部货的两个数(哪怕一个词都没有,
+-- 也看得出这一周算过了)。行不删:退过潮的词要记半年。
+CREATE TABLE IF NOT EXISTS catalog.season_terms (
+    week  date NOT NULL,
+    term  text NOT NULL,
+    n     integer NOT NULL,
+    fell  integer NOT NULL,
+    PRIMARY KEY (week, term)
+);
+
 -- ── 产品事件账本(2026-08-06 所有者需求:产品全生命周期追踪)────────────────
 -- 一个 SKU(=ASIN,业务约定贯通)一生的病历:何时上架/何时下架及官方原因/
 -- 何时提交删除/删除是否真生效/报了什么错。只追加永不改。
@@ -1456,12 +1496,12 @@ CREATE TABLE IF NOT EXISTS ops.store_kpi_daily (
 ALTER TABLE ops.store_kpi_daily ADD COLUMN IF NOT EXISTS hold_amount numeric;
 ALTER TABLE ops.store_kpi_daily ADD COLUMN IF NOT EXISTS hold_dates  text;
 
--- ── On-request 报表请求台账(2026-09-07,item_id_sync)────────────────────────
+-- ── On-request 报表请求台账(2026-09-07,item_id_sync;2026-12-24 起 traffic_sync)────
 -- 「先落台账再调接口」:POST /v3/reports/reportRequests 每店每种报表**每小时一次**
 -- (墨西哥站/1P 页原话;美国站未列;08-05 测试期 429 实证),requestId 不落库的话
 -- 一次崩溃/超时就丢掉一份 30 天内本可复用的报表,下次又吃一次创建配额。
 -- 状态:pending(行已写、POST 未确认)→ submitted(拿到 requestId,等生成)→
--- ready(沃尔玛 READY)→ applied(item_id 已写库,终态)| error(终态,note 记原因)。
+-- ready(沃尔玛 READY)→ applied(已写库,终态)| error(终态,note 记原因)。
 -- 崩溃恢复:下一轮先取本店最近一条未终态行接着等/接着下载,不重建;
 -- pending 无 requestId 超 15 分钟判 orphan、submitted 超 30 天判 expired(都转 error)。
 -- ⚠ 不复用后台(Seller Center)或 Scheduler 生成的报表(所有者定稿 2026-09-07):
@@ -1469,11 +1509,11 @@ ALTER TABLE ops.store_kpi_daily ADD COLUMN IF NOT EXISTS hold_dates  text;
 CREATE TABLE IF NOT EXISTS ops.report_requests (
     id               bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     store            text NOT NULL,
-    report_type      text NOT NULL,          -- ITEM(将来别的报表类型也走这张表)
-    report_version   text NOT NULL,          -- v6
+    report_type      text NOT NULL,          -- ITEM / LISTING_QUALITY
+    report_version   text NOT NULL,          -- v6 / v1
     request_id       text,                   -- 沃尔玛 requestId(POST 成功后回填)
     status           text NOT NULL,          -- pending / submitted / ready / applied / error
-    workflow         text NOT NULL,          -- 谁发起的(item_id_sync)
+    workflow         text NOT NULL,          -- 谁发起的(item_id_sync / traffic_sync)
     submitted_at     timestamptz,
     ready_at         timestamptz,
     downloaded_at    timestamptz,

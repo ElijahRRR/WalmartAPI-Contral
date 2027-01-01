@@ -55,8 +55,13 @@ MAX_SOLD_GONE = 0.20
 #: 一家店在架款里有库存的占比不到全公司的这么多倍就点名(第一次真跑全公司八成五,有两家店只有三成半、六成,模型一句没提);
 #: 突然没单的店,日报里有库存的款数掉到原来的这么多倍以下,也写进那句话
 LOW_STOCK = 0.85
-#: 流量不好 = 近 60 天浏览不超过这么多次。近 60 天真正可卖不到 `SEEN_DAYS` 天的不判:店停着,没人看不赖货
+#: 流量不好 = 近 60 天浏览不超过这么多次。近 60 天真正可卖不到 `SEEN_DAYS` 天的不判:店停着,没人看不赖货;
+#: 沃尔玛库存是 0、又不是系统清的,或者扣掉库存是 0 的日子就不到这么多天的也不判(`_bare`)
 POOR_VIEWS, SEEN_DAYS = 0, 45
+#: 维护链把库存清零的原因码(`maintenance_intents.classify`、`store_limits.stock_for`)写给人看是什么;不在里面的多半是亚马逊缺货或不可售
+ZEROED = {"lead_days": "配送超过本店上限", "below_min": "亚马逊只剩几件", "no_count": "亚马逊库存数没采到",
+          "used_offer": "只剩二手或翻新的", "channel_mismatch": "配送渠道和本店不符"}
+ZEROED_BY = "亚马逊缺货、不可售等"
 #: 本店连续这么多天没有日报、这几天又一单都没有 → 按停售算(店停了,日报也取不到)
 SILENT_RUN = 3
 #: 在线的款里有库存的不到这个比例 → 库存清零,按停售算(限额表「库存特殊要求」填 0 就是这样;平常都在九成以上)
@@ -294,10 +299,52 @@ WHERE w.store = ANY(%(stores)s::text[]) AND w.missing_since IS NULL
 """
 
 # 在架的款此刻的沃尔玛库存(没读到是 NULL,不当 0)。只有此刻的数。在架逐款的「沃尔玛库存」一列、数据确认里每家店
-# 有库存的占多少(`_stocked`),都从这一份来
+# 有库存的占多少(`_stocked`)、库存是 0 的不判流量(`_bare`),都从这一份来
 _SQL_QTY = """
 SELECT store, sku, avail_qty FROM catalog.walmart_items
 WHERE store = ANY(%(stores)s::text[]) AND missing_since IS NULL AND published_status = 'PUBLISHED'
+"""
+
+# 近 60 天里沃尔玛库存是 0 的是哪几段日子,从维护链改库存的记录里数:改成 0 那一刻起,到下一次改那一刻止(还没改回来的到截止日);
+# 改之前已经是 0、可是没留下什么时候变成 0 的,从再上一次改库存那一刻起,再上一次也没有就从窗口开头起。
+# 为什么要数:店里一批货先放着不卖、后来再放开,放开那天库存已经不是 0 了,可是那 60 天里谁也买不了,只看此刻的库存会把它们当成
+# 没人看的下掉。判了「没生效」的记录只信它改之前是多少,不信它改成了多少:放开卖的那一条常常因为目录三天没扫到、扫得太早被判
+# 没生效,库存其实改了。配了维护仓库的店那个数只是那个仓的,没生效的整条不看。改过码的接着旧码的。不经维护链改的库存这里看不见。
+# 钉住截止日的跑也看截止日以后的记录:拿来比的库存是此刻的,后来才放开的也要认得出
+_SQL_EMPTY = """
+WITH l AS (
+    SELECT d.store, coalesce(a.sku, d.sku) AS sku, d.id, d.executed_at AS at, d.detail ->> 'old' = '0' AS was,
+           d.detail ->> 'new' = '0' AND d.status <> 'ineffective' AS empty
+    FROM ops.dispositions d LEFT JOIN catalog.sku_aliases a ON a.store = d.store AND a.alias_sku = d.sku
+    WHERE d.action = 'inventory' AND d.store = ANY(%(stores)s::text[])
+      AND d.executed_at >= %(as_of)s::timestamptz - interval '60 days'
+      AND (d.status <> 'ineffective' OR d.detail ->> 'ship_node' IS NULL)
+), s AS (
+    SELECT store, sku, at, was, empty, lag(at) OVER w AS since, lag(empty) OVER w AS known,
+           coalesce(lead(at) OVER w, %(as_of)s::timestamptz) AS till
+    FROM l WINDOW w AS (PARTITION BY store, sku ORDER BY at, id)
+)
+SELECT store, sku, at, till FROM s WHERE empty AND till > at
+UNION ALL
+SELECT store, sku, coalesce(since, %(as_of)s::timestamptz - interval '60 days'), at FROM s WHERE was AND known IS NOT TRUE
+"""
+
+# 在架、此刻库存是 0 的款里,库存是维护链清零的:最近一次改库存的记录就是改成 0,为的是这款货卖不了(原因码)。整店清零
+# (限额表「库存特殊要求」填 0)是所有者自己定的,不在里面;没有记录的也不在:那是别的地方设成 0 的。改成 0 判了没生效的照算:
+# 此刻就是 0,它其实生效了。最近一次是要改回有货的(没提交成的也算)不在里面:系统正要卖它。原因码取 `sources` 里维护链此刻的
+# 那一格:`category` 是头一次建议时的,后来换了原因也不改。改过码的接着旧码的(换码时库存照带,新码上没有记录)
+_SQL_ZEROED = """
+SELECT store, sku, code FROM (
+    SELECT DISTINCT ON (w.store, w.sku) w.store, w.sku, d.detail ->> 'new' = '0' AS empty,
+           coalesce(nullif(d.sources -> 'maint' ->> 'code', ''), nullif(d.category, ''), '?') AS code
+    FROM ops.dispositions d
+    LEFT JOIN catalog.sku_aliases a ON a.store = d.store AND a.alias_sku = d.sku
+    JOIN catalog.walmart_items w ON w.store = d.store AND w.sku = coalesce(a.sku, d.sku)
+    WHERE d.action = 'inventory' AND d.store = ANY(%(stores)s::text[]) AND d.status <> 'withdrawn'
+      AND (d.status <> 'ineffective' OR d.detail ->> 'new' = '0')
+      AND w.missing_since IS NULL AND w.avail_qty <= 0
+    ORDER BY w.store, w.sku, coalesce(d.executed_at, d.suggested_at) DESC, d.id DESC
+) x WHERE empty AND code <> 'stockzero'
 """
 
 # 近 90 天按「流量不好」下过的:不满 90 天不再选回来(标准选品技能 D3),也不算手里的货
@@ -325,7 +372,8 @@ def load(conn, stores: list[str], selling, win: dict, now: bool = False, stopped
     + 是不是正式跑 + {店铺或支付状态不正常、本周没参与的店: 原因}(它们近 `LOST_DAYS` 天卖过的款也进找回清单)
     → 输出:原始行(只取数,不判断)。`tide` 是那一天能用的排名与退潮词,连同季节日历(`season.load`)。
     浏览量三样:`seen_to` 两份都齐的店看到哪一天(判流量不好只认它)、`views` 每款两格、`seen_days` 每家店两份各是哪天的
-    (只到一份的店也在,没到的是 None)。`qty` = {(店, SKU): 在架款此刻的沃尔玛库存,没读到 = None}。"""
+    (只到一份的店也在,没到的是 None)。`qty` = {(店, SKU): 在架款此刻的沃尔玛库存,没读到 = None};`empty` = 近 60 天里库存是 0 的
+    日子 [(店, SKU, 从, 到)];`zeroed` = {(店, SKU): 原因码}:此刻库存是 0、是维护链因为卖不了清的。"""
     p = {**win, "stores": stores, "until": "infinity" if now else win["as_of"]}
     with conn.cursor() as cur:
         def rows(sql, args=p):
@@ -339,7 +387,8 @@ def load(conn, stores: list[str], selling, win: dict, now: bool = False, stopped
                "reported": {(s, d): (n, front or "") for s, d, _status, _why, n, front, *_ in days},      # 单数、前台销售状态
                "in_stock": {(s, d): k for s, d, _status, _why, _n, _front, k, *_ in days},           # 日报里有库存的款数
                "rates": {s: tuple(rates) for s, _d, _status, _why, _n, _front, _k, *rates in days},      # 日期靠后的盖掉靠前的
-               "qty": qty, "stocked": _stocked(qty), "stopped": dict(stopped or {}),
+               "qty": qty, "empty": rows(_SQL_EMPTY), "zeroed": {(s, k): code for s, k, code in rows(_SQL_ZEROED)},
+               "stocked": _stocked(qty), "stopped": dict(stopped or {}),
                "returns": rows(_SQL_RETURNS), "queued": rows(_SQL_QUEUED), "book": Counter(b[0] for b in book),
                "mine": {(s, sku_asin.pick_asin(key, sku)) for s, sku, key in book},
                "stale": set(store_absence.lagging_stores(conn, MAX_STALE_H)), "shelf": walmart_catalog.shelf(conn, selling),
@@ -483,7 +532,9 @@ def build(raw: dict, as_of: date, now: bool = False) -> list[dict]:
     不只近 `SOLD_DAYS` 天:季后卖没卖过要往回看到那一季过完)。窗口都是 [那天 − N 天, 那天)。回测时那天以后上架的、
     成交的、下架的都当不知道;正式跑(`now`)在不在架按此刻,今天卖出的也算「卖过」。查不到哪天离开货架的不在里面
     (`confirm()` 报数)。`own` 只数本店这个 SKU 在 `quiet` 那 `SOLD_DAYS` 天窗口里的单(`sold` 把别的店的也算上,
-    不能拿来配本店的可卖天数;单款的预计月销售额用的是 `own`)。
+    不能拿来配本店的可卖天数;单款的预计月销售额用的是 `own`)。`qty` 是此刻的沃尔玛库存(没读到 = None),`zeroed` 是维护链
+    因为卖不了清的零(原因码,不是 = 空串),`empty` 是 `d60` 那些天里库存是 0 的有几天(整店停售、中途下架的那几天已经不在 `d60`
+    里了,不重复数):可卖天数不扣它,只有判流量不好的时候看(`_bare`)。
     """
     snaps, stops = {s[0]: s for s in raw["snaps"]}, stop_days(raw, as_of)
     lines, sold, away, last = defaultdict(list), Counter(), defaultdict(list), {}
@@ -497,6 +548,9 @@ def build(raw: dict, as_of: date, now: bool = False) -> list[dict]:
     for store, sku, off_at, back_at in raw["gaps"]:
         if _day(off_at) < min(_day(back_at), as_of):
             away[store, sku].append((_day(off_at), _day(back_at)))
+    dry = defaultdict(list)
+    for store, sku, x, y in raw["empty"]:
+        dry[store, sku].append((_day(x), _day(y)))
 
     out = []
     for store, sku, key, title, price, listed_at, on_now, off_at in raw["items"]:
@@ -518,6 +572,8 @@ def build(raw: dict, as_of: date, now: bool = False) -> list[dict]:
                 lost.update(x + timedelta(days=i) for i in range((y - x).days) if a <= x + timedelta(days=i) < end)
             return max((end - a).days, 0) - len(lost)
 
+        empty = dry.get((store, sku), ())
+
         got, snap, sales = lines.get((store, sku), ()), snaps.get(asin), [last[k] for k in (asin, (store, sku)) if k in last]
         title, node = raw["goods"].get(asin) or (title, None)
         rank, cat = season.parse_rank(snap[5]) if snap else (None, None)
@@ -530,6 +586,8 @@ def build(raw: dict, as_of: date, now: bool = False) -> list[dict]:
             "o60": sum(n <= 60 for n, _ in got), "gmv60": sum(m for n, m in got if n <= 60),
             "o30": sum(n <= 30 for n, _ in got), "gmv30": sum(m for n, m in got if n <= 30), "own": len(got),
             "sold": sold[asin] + sold[store, sku], "last": max(sales, default=None),
+            "qty": raw["qty"].get((store, sku)), "zeroed": raw["zeroed"].get((store, sku), ""),
+            "empty": sellable(60) - sellable(60, gone=[*gone, *empty]),
         })
     return out
 
@@ -812,7 +870,7 @@ def _stocked_check(raw: dict, stores: set) -> tuple:
     """
     seen = {s: (have, have + none) for s, (have, none, _blank) in raw["stocked"].items() if s in stores and have + none}
     blank = sum(x[2] for s, x in raw["stocked"].items() if s in stores)
-    line, effect = f"每家店不低于全公司占比的 {LOW_STOCK} 倍", "这些店有不少在架的款库存是 0、买不了,单量上不来不全赖货:先查它的库存为什么是 0(限额表的库存要求、库存同步)"
+    line, effect = f"每家店不低于全公司占比的 {LOW_STOCK} 倍", "这些店有不少在架的款库存是 0、买不了,单量上不来不全赖货。自己有意设成 0 的不用管;不是的话先查它的库存为什么是 0(限额表的库存要求、库存同步)"
     if not seen:
         return ("有库存的在架款", "在架款的库存一款都没读到", line, "提示", "看不出哪家店的货其实买不了,先查库存同步")
     share = sum(have for have, _n in seen.values()) / sum(n for _have, n in seen.values())
@@ -965,13 +1023,28 @@ def poor_first(r: dict) -> tuple:
     return sum(r["views"]), -r["sell_days"], r["sku"]
 
 
+def _bare(r: dict) -> str:
+    """输入:一行(`build` 的)→ 输出:没人看是不是因为买不了、这一周不该判流量:是的话写哪一种,不是 = 空串。
+
+    库存是 0 的前台买不了,没人看不赖货。三种不判:① 库存是 0、不是维护链清的(店里自己设的、整店清零的);② 没读到库存的
+    (不知道买不买得了);③ 此刻有库存、可是近 60 天里扣掉库存是 0 的日子就不到 `SEEN_DAYS` 天的:刚放开卖的,那 60 天的浏览量
+    说明不了什么。**维护链因为卖不了清的零照判**(`zeroed`:配送超过本店上限、亚马逊只剩几件之类):亚马逊那头算有货,
+    断货那一类管不到,不判的话没有哪一类会下它,位置一直占着。
+    """
+    if r["qty"] is None:
+        return "没读到沃尔玛库存"
+    if r["qty"] <= 0:
+        return "" if r["zeroed"] else "沃尔玛库存是 0、不是系统清的"
+    return f"近 60 天里有 {r['empty']} 天沃尔玛库存是 0" if r["d60"] - r["empty"] < SEEN_DAYS else ""
+
+
 def arrange(rows: list[dict], queued: dict, oos: dict, returns: dict, views: dict, limits: dict, opens: dict,
             today: date, skip=(), poor: int = POOR_VIEWS, tide: season.Tide | None = None) -> dict[str, int]:
     """输入:`listing_value.judge` 判过的在架行 + 已排队 {(店, SKU): (依据, 动作)} + 断货 / 高退货 {ASIN: 依据}
     + 浏览量 {(店, SKU): (近 30 天, 再往前 30 天)} + {店: {retire}}(每日下架额度)+ `openings()` 产物
     + 今天 + 本周不判流量的店 + 近 60 天浏览不超过几次算流量不好 + 排名与退潮词(`load()` 产物里的 `tide`;不给 = 不判过季)
     → 输出:{店: 本周要补几款}(本周该下的都下完以后空着几个位置;还超着上限的是 0);每行写回 `act`、`why`、`do`(停用 / 删除)、
-    `season`、`spared`、`cal`、`views` 和 `hit`(过季、流量不好命中了哪一类,排到下周的也写)。`spared` = 带退潮词或季节词、可是没算
+    `season`、`spared`、`cal`、`views`、`hit`(过季、流量不好命中了哪一类,排到下周的也写)和 `bare`(没人看、可是买不了所以没判的写原因,其余是空串)。`spared` = 带退潮词或季节词、可是没算
     过季的原因(都不带的是 None)。`cal` = 带季节词(日历上的词)的款,季节日历那一条单独问一遍的结果(`season.Tide.ended`;
     不带的是 None),不管那一行写的是什么原因:只给摘要数数。
 
@@ -979,7 +1052,7 @@ def arrange(rows: list[dict], queued: dict, oos: dict, returns: dict, views: dic
     最新一次采到的排名也没有回来,按日历它那一季也不是还没过;
     ② 按季节日历:标题认得准是季节货,带的季节词按往年都已经过季,离下一季又能上还有一个季度以上,近 14 天和那一季过完以后都没有店卖出过,不在本大类前一成。
     流量不好 = 可卖满 60 天、近 180 天没有店卖出过(`listing_value.KEEP`),近 60 天浏览又不超过 `poor` 次。
-    两份浏览量缺一份、或者报表里是空白的不判。
+    两份浏览量缺一份、或者报表里是空白的不判;沃尔玛库存是 0 又不是系统清的、没读到库存的、近 60 天有库存的日子不到 `SEEN_DAYS` 天的也不判(`_bare`),留着,依据里写明。
 
     一周的下架额度(每日下架额度 × 7)先给前三类,再给过季(排名掉得多的先下;② 那一条的没有「掉」,排在后面,预计卖得少的先下),剩下的给流量不好的(`poor_first`:没人看的先下,
     一样的下可卖得久的)。**流量不好的判出来的全下,不管补不补得上**(所有者 2026-12-30 定;此前是补得上才下):和过季一样只受
@@ -991,7 +1064,7 @@ def arrange(rows: list[dict], queued: dict, oos: dict, returns: dict, views: dic
     tide = tide or season.Tide()
     for r in rows:
         store, key = r["store"], (r["store"], r["sku"])
-        r["do"], r["hit"], r["views"] = "删除", "", views.get(key, (None, None))
+        r["do"], r["hit"], r["bare"], r["views"] = "删除", "", "", views.get(key, (None, None))
         facts = r["asin"], r["title"], r["node"], today, r["last"], r["bsr"], r["cat"]
         got = tide.judge(*facts)
         r["season"], r["spared"] = (got, None) if isinstance(got, season.Off) else (None, got)
@@ -1004,7 +1077,11 @@ def arrange(rows: list[dict], queued: dict, oos: dict, returns: dict, views: dic
             r["hit"], r["why"] = SEASON, str(r["season"])
         elif (r["verdict"] == lv.KEEP and r["d60"] >= SEEN_DAYS and store not in skip and None not in r["views"]
               and sum(r["views"]) <= poor):
-            r["hit"], r["why"] = UNSEEN, f"近 60 天浏览 {sum(r['views'])} 次;{r['why']}"
+            if bare := _bare(r):
+                r["act"], r["bare"], r["why"] = r["verdict"], bare, f"没人看,可是{bare},不判流量;{r['why']}"
+            else:
+                shut = f"沃尔玛库存被系统清零({ZEROED.get(r['zeroed'], ZEROED_BY)});" if r["qty"] <= 0 else ""
+                r["hit"], r["why"] = UNSEEN, f"近 60 天浏览 {sum(r['views'])} 次;{shut}{r['why']}"
         else:
             r["act"] = r["verdict"]
         if r["hit"]:

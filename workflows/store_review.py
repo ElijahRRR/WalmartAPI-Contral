@@ -22,7 +22,7 @@
   店铺诊断.csv      每店达成率拆成五个数、主要短板(还没开卖的店不诊断)、走势、停售日期、浏览量、还差几款高产货、各类处置的款数
   货位产出表.csv    类目 × 采购价带:每个货位每月大约卖多少,补货先补哪里就看它
   在架逐款.csv      每个在架款一行:处置、依据、浏览量(两份报表各是哪天的、只到一份的也写)、沃尔玛库存(没读到的空着;
-                    只是给人看,库存是 0 的照判)、过季的依据、这一款自己的排名史三列(「第一次有排名的那一周」
+                    库存是 0 又不是系统清的不判流量)、过季的依据、这一款自己的排名史三列(「第一次有排名的那一周」
                     「自己的排名跌没跌」「从哪一周起大跌」:带不带退潮词的款都写,**只给人看,不进任何判断**;排名
                     不够新的那一周后两列空着;排名周表是从哪一周开始有的,摘要「过季」那一段写着)、退货、预计月销售额
                     (同类款的平均,照这一款在本店自己近 180 天卖过几单、可卖了几天修正;只给过季的排先后,不当下架的
@@ -196,7 +196,6 @@ def run(params: dict) -> str:
     mature = {asin: (sold, back) for asin, sold, back in raw["returns"]}
     for r in live:
         r["mature"], r["returned"] = mature.get(r["asin"], (0, 0))
-        r["qty"] = raw["qty"].get((r["store"], r["sku"]))                     # 此刻的沃尔玛库存;只给人看,不拿来判
         r["ranked"] = raw["tide"].facts(r["asin"], as_of, r["last"], r["bsr"], r["cat"])      # 它自己的排名史(`RANKED` 那三列);和判过季是同一份排名,也只给人看
         if not sold_known:                                                    # 掉下来以后卖没卖过看不出来:后两列空着,同排名不够新的那一周
             r["ranked"] = (r["ranked"][0], "", None)
@@ -224,7 +223,7 @@ def run(params: dict) -> str:
     L += ["", f"▍数据确认({sum(c[3] == '通过' for c in checks)}/{len(checks)} 项通过)"]
     L += [f"  · {c[3]}|{c[0]}:{c[1]}。{c[4]}" for c in checks if c[3] != "通过"]
     if not now:
-        L.append(f"  · 截止日钉在 {as_of},但删除表、目录总数、UPC、手里的高产货只有此刻的数,浏览量只留着最近一次取的;季节日历也是现在这一份")
+        L.append(f"  · 截止日钉在 {as_of},但删除表、目录总数、UPC、沃尔玛库存、手里的高产货只有此刻的数,浏览量只留着最近一次取的;季节日历也是现在这一份")
     if held is None:
         L.append("  · 没给 held_csv:派了工、还没上架的款没从空位里扣,也可能还算在手里的高产货里")
     L += ["", _company(metrics, avg)]
@@ -433,7 +432,7 @@ def _season_lines(live: list[dict], tide, as_of: date, sold_known: bool = True) 
 def _traffic_lines(rows: list[dict], raw: dict, skip: set, poor: int, now: bool) -> list[str]:
     """输入:处置完的行 + 取数产物 + 不判流量的店 + 门槛 + 是不是正式跑
     → 输出:流量不好的判出来多少、本周下多少、因为下架额度不够排到下周多少、「判出来的全下」是所有者哪天定的那一句、
-    其中库存是 0 的有多少、没判的有多少、哪些店两份报表只到了一份、浏览量说不说明问题(只要远的那份,一家店两份都齐的都没有也照说)。"""
+    其中库存被系统清零的有多少(按原因报)、因为买不了没判的有多少(按店报)、别的没判的有多少、哪些店两份报表只到了一份、浏览量说不说明问题(只要远的那份,一家店两份都齐的都没有也照说)。"""
     half = {s: two for s, two in raw["seen_days"].items() if None in two}
     tail = ([f"  两份浏览量只到了一份的店 {len(half)} 家(两份都齐才判;有的那份已经写进在架逐款):"
              + "、".join(f"{s} {_two(two)}" for s, two in sorted(half.items()))]
@@ -454,12 +453,19 @@ def _traffic_lines(rows: list[dict], raw: dict, skip: set, poor: int, now: bool)
     if hit:
         lines.append("  判出来的全下,不管补不补得上(所有者 2026-12-30 定):只受一周的下架额度管,额度不够的排到下周。"
                      "腾出来的位置本周补不补得上,看下面「补货的三个数」和「UPC 池」两行")
-    if zero := sum(r.get("qty") is not None and r["qty"] <= 0 for r in hit):
-        lines.append(f"  这 {len(hit):,} 款里 {zero:,} 款的沃尔玛库存是 0" + (f"(另有 {n:,} 款没读到库存)" if (n := sum(r.get("qty") is None for r in hit)) else "")
-                     + ":库存是 0 的款买不了,没人看不一定赖货。要不要因此不判等所有者定,现在照判;逐款见在架逐款的「沃尔玛库存」")
+    if shut := Counter(sr.ZEROED.get(r["zeroed"], sr.ZEROED_BY) for r in hit if r["qty"] <= 0):
+        lines.append(f"  其中 {sum(shut.values()):,} 款的沃尔玛库存是系统清的零:{'、'.join(f'{k} {n:,}' for k, n in shut.most_common())};放着也卖不了,照判")
+    bare = [r for r in live if r["bare"]]
+    if own := Counter(r["store"] for r in bare if r["qty"] is not None and r["qty"] <= 0):
+        lines.append(f"  另有 {sum(own.values()):,} 款也没人看,没判:沃尔玛库存是 0、又不是系统清的,买不了,没人看不赖货。"
+                     f"{'、'.join(f'{s} {n:,}' for s, n in own.most_common())}。有意不卖的不用管;不是的话要查库存为什么是 0,不处理它们会一直占着位置")
+    if late := sum(r["qty"] is not None and r["qty"] > 0 for r in bare):
+        lines.append(f"  另有 {late:,} 款也没人看,没判:此刻有库存,可是近 60 天里有库存的日子不到 {sr.SEEN_DAYS} 天,等卖满了再判")
+    if dark := sum(r["qty"] is None for r in bare):
+        lines.append(f"  另有 {dark:,} 款也没人看,没判:没读到沃尔玛库存,不知道买不买得了")
     if blank := sum(None in r["views"] and r["store"] not in skip for r in kept):
         lines.append(f"  另有 {blank:,} 款也一直没卖过,但两张报表里至少一张没有它的浏览量,没判")
-    if dull := Counter(r["store"] for r in kept if None not in r["views"] and sum(r["views"]) <= poor):
+    if dull := Counter(r["store"] for r in kept if not r["bare"] and None not in r["views"] and sum(r["views"]) <= poor):
         lines.append(f"  另有 {sum(dull.values()):,} 款也没人看,没判:{'、'.join(f'{s} {n:,}' for s, n in dull.most_common())}"
                      f"(这家店没过上面的检查,或者近 60 天停着、可卖不到 {sr.SEEN_DAYS} 天)")
     return lines + tail
